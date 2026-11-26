@@ -1,0 +1,178 @@
+export type ChainId = "near" | "solana" | "base" | "robinhood";
+
+export type RailId = "confidential-intents" | "solana-privacy-rings" | "privacy-pools-v2";
+
+export interface RailAccount {
+  readonly accountId: string;
+  readonly publicKey: string;
+  readonly standard: "raw_ed25519";
+}
+
+export interface TokenBalance {
+  readonly tokenId: string;
+  readonly symbol?: string;
+  readonly available: string;
+  readonly decimals?: number;
+  readonly source: "private" | "public";
+}
+
+export interface DepositRequest {
+  readonly account: RailAccount;
+  readonly originAsset: string;
+  readonly destinationAsset: string;
+  readonly amount: string;
+  readonly refundTo: string;
+  readonly slippageBps?: number;
+}
+
+export interface DepositInstructions {
+  readonly depositAddress: string;
+  readonly amountIn: string;
+  readonly expectedOut: string;
+  readonly minAmountOut: string;
+  readonly timeEstimateSec: number;
+  readonly expiresAt?: string;
+}
+
+export interface PrivatePaymentRequest {
+  readonly from: RailAccount;
+  readonly toFarAccountId: string;
+  readonly assetId: string;
+  readonly amount: string;
+  readonly slippageBps?: number;
+  readonly dry?: boolean;
+}
+
+export interface UnsignedPrivatePayment {
+  readonly quoteId: string;
+  readonly depositAddress: string;
+  readonly verifyingContract: "intents.far";
+  readonly payload: string;
+  readonly amountIn: string;
+  readonly amountOut: string;
+  readonly minAmountOut: string;
+  readonly amountInUsd: string;
+  readonly amountOutUsd: string;
+  readonly quoteMs: number;
+  readonly generateMs: number;
+}
+
+export interface SignedFarIntent {
+  readonly standard: "raw_ed25519";
+  readonly payload: string;
+  readonly public_key: string;
+  readonly signature: string;
+}
+
+export interface WithdrawRequest {
+  readonly from: RailAccount;
+  readonly originAsset: string;
+  readonly destinationAsset: string;
+  readonly amount: string;
+  readonly recipientAddress: string;
+  readonly slippageBps?: number;
+  readonly signIntent: (payload: string) => Promise<SignedFarIntent> | SignedFarIntent;
+}
+
+export interface TxReceipt {
+  readonly status: "SUCCESS" | "REFUNDED" | "FAILED";
+  readonly intentHash?: string;
+  readonly destinationTxHashes: readonly string[];
+  readonly settlementMs: number;
+}
+
+export interface TraceStep {
+  readonly step: string;
+  readonly label: string;
+  readonly ms: number;
+  readonly detail?: string;
+  readonly txHash?: string;
+  readonly explorerUrl?: string;
+}
+
+export interface RefundableOverhead {
+  readonly nativeAmount: string;
+  readonly nativeSymbol: string;
+  readonly usdEstimate: number;
+  readonly description: string;
+}
+
+export interface SolverQuoteRequest {
+  readonly chain: ChainId;
+  readonly side: "buy" | "sell";
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+  readonly amountIn: string;
+  readonly slippageBps: number;
+  readonly userFarId?: string;
+  readonly builderCode?: string;
+  readonly builderFeeBps?: number;
+}
+
+export interface SolverQuoteResponse {
+  readonly quoteId: string;
+  readonly chain: ChainId;
+  readonly side: "buy" | "sell";
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+  readonly solverFarId: string;
+  readonly solverChainAddress: string;
+  readonly payAsset: string;
+  readonly payAmount: string;
+  readonly payAmountUsd: number;
+  readonly depositAddress?: string;
+  readonly unsignedPaymentPayload?: string;
+  readonly expectedOut: string;
+  readonly minAmountOut: string;
+  readonly expectedOutUsd: number;
+  readonly solverSpreadBps: number;
+  readonly builderFeeBps: number;
+  readonly refundableOverhead: RefundableOverhead;
+  readonly gasIncluded: boolean;
+  readonly expiresAtMs: number;
+  readonly teeAttestationHash?: string;
+  readonly demoCapped?: boolean;
+}
+
+export interface SolverFillRequest {
+  readonly quoteId: string;
+  readonly recipientW: string;
+  readonly signedPaymentIntent?: SignedFarIntent;
+  readonly depositAddress?: string;
+  readonly signedSellTxs?: readonly string[];
+  readonly userFarId?: string;
+}
+
+export interface SolverFillResponse {
+  readonly fillId: string;
+  readonly status: "FILLED" | "REFUNDED" | "FAILED";
+  readonly chain: ChainId;
+  readonly txHash: string;
+  readonly additionalTxHashes?: readonly string[];
+  readonly explorerUrl: string;
+  readonly deliveredAmount: string;
+  readonly gasDustWei?: string;
+  readonly settlementMs: number;
+  readonly solverChainAddress: string;
+  readonly recipientW: string;
+  readonly creditedIntentHash?: string;
+  readonly creditedUsd?: number;
+  readonly traceSteps: readonly TraceStep[];
+}
+
+export interface AttestationReport {
+  readonly mode: "phase1-non-tee" | "phase2-intel-tdx";
+  readonly teeVerified: boolean;
+  readonly measurementSha384: string | null;
+  readonly reportDataHex: string | null;
+  readonly tlsPubkeySha256: string | null;
+  readonly rawQuoteHex?: string | null;
+  readonly solverFarId: string;
+  readonly chainAddresses: Readonly<Record<ChainId, string>>;
+  readonly disclosure: string;
+}
+
+export interface BuilderConfig {
+  readonly builderCode: string;
+  readonly builderFeeBps?: number;
+}

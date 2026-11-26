@@ -1,0 +1,39 @@
+{
+  "name": "@unrlzd/blindfill",
+  "version": "0.1.0",
+  "description": "Browser and Node SDK for confidential multi-chain spot execution via NEAR Confidential Intents (intents.far) and BlindFill Fast-Fill Solvers.",
+  "homepage": "https://github.com/UNRLZD/blindfill/tree/main/packages/sdk#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/UNRLZD/blindfill.git",
+    "directory": "packages/sdk"
+  },
+  "license": "MIT OR Apache-2.0",
+  "author": "UNRLZD (https://unrealized.trade)",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    }
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --minify --clean",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.0.0",
+    "@noble/hashes": "^2.0.0"
+  },
+  "devDependencies": {
+    "tsdown": "^0.20.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0"
+  }
+}
