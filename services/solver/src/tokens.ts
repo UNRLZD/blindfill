@@ -1,0 +1,469 @@
+import type { ChainId } from "@unrlzd/blindfill";
+import { isGeckoBackedOff, noteGecko429, resetGeckoBackoff, seedGeckoPoolCache } from "./candles.js";
+
+export interface CatalogToken {
+  readonly chain: ChainId;
+  readonly address: string;
+  readonly symbol: string;
+  readonly name: string;
+  readonly decimals: number;
+  readonly priceUsd: number;
+  readonly liquidityUsd: number;
+  readonly vol24hUsd: number;
+  readonly mcapUsd: number;
+  readonly change5mPct: number;
+  readonly change24hPct: number;
+  readonly icon?: string;
+  readonly venue: string;
+  readonly verifiedPool: boolean;
+}
+
+type CuratedSeed = Omit<
+  CatalogToken,
+  "priceUsd" | "liquidityUsd" | "vol24hUsd" | "mcapUsd" | "change5mPct" | "change24hPct" | "icon"
+>;
+
+const CURATED_TOKENS: readonly CuratedSeed[] = [
+  { chain: "solana", address: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", symbol: "JUP", name: "Jupiter", decimals: 6, venue: "Jupiter", verifiedPool: true },
+  { chain: "solana", address: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", symbol: "BONK", name: "Bonk", decimals: 5, venue: "Jupiter", verifiedPool: true },
+  { chain: "base", address: "0x940181a94a35a4569e4529a3cdfb74e38fd98631", symbol: "AERO", name: "Aerodrome", decimals: 18, venue: "Aerodrome", verifiedPool: true },
+  { chain: "base", address: "0x9cb41fd9dc6891bae8187029461bfaadf6cc0c69", symbol: "NOICE", name: "noice", decimals: 18, venue: "Uniswap v3", verifiedPool: true },
+  { chain: "robinhood", address: "0x020bfc650a365f8bb26819deaabf3e21291018b4", symbol: "CASHCAT", name: "CASHCAT", decimals: 18, venue: "Uniswap v3", verifiedPool: true },
+  { chain: "robinhood", address: "0x5d9144d2d017386519a7134fcc7f1e4ba22f920c", symbol: "SHRUB", name: "SHRUB", decimals: 18, venue: "Uniswap v2", verifiedPool: true },
+  { chain: "near", address: "token.rhealab.near", symbol: "RHEA", name: "Rhea Finance", decimals: 18, venue: "Rhea 24-Venue", verifiedPool: true },
+  { chain: "near", address: "nene-2250.meme-cooking.near", symbol: "NENE", name: "NENE TOKEN", decimals: 18, venue: "Rhea Pool", verifiedPool: true },
+  { chain: "near", address: "token.sweat", symbol: "SWEAT", name: "SWEAT", decimals: 18, venue: "Rhea 24-Venue", verifiedPool: true },
+];
+
+const EXCLUDED_SYMBOLS = new Set([
+  "SOL", "WSOL", "ETH", "WETH", "NEAR", "WNEAR",
+  "USDC", "USDT", "DAI", "USDBC", "USDE", "CBBTC", "CBETH", "WBTC",
+]);
+
+interface MarketStats {
+  priceUsd: number;
+  liquidityUsd: number;
+  vol24hUsd: number;
+  mcapUsd: number;
+  change5mPct: number;
+  change24hPct: number;
+  icon?: string;
+}
+
+const ZERO_STATS: MarketStats = {
+  priceUsd: 0,
+  liquidityUsd: 0,
+  vol24hUsd: 0,
+  mcapUsd: 0,
+  change5mPct: 0,
+  change24hPct: 0,
+};
+
+let cache: { at: number; list: CatalogToken[] } | null = null;
+let inFlightCatalog: Promise<readonly CatalogToken[]> | null = null;
+const lastGoodStats = new Map<string, MarketStats>();
+const lastGoodGeckoTrending = new Map<"base" | "robinhood", CatalogToken[]>();
+
+function statsKey(chain: ChainId, address: string): string {
+  return `${chain}:${address.toLowerCase()}`;
+}
+
+function rememberOrFallbackStats(chain: ChainId, address: string, fresh: MarketStats | undefined): MarketStats {
+  const key = statsKey(chain, address);
+  if (fresh && Number.isFinite(fresh.priceUsd) && fresh.priceUsd > 0) {
+    lastGoodStats.set(key, fresh);
+    return fresh;
+  }
+  return lastGoodStats.get(key) ?? ZERO_STATS;
+}
+
+/** Exposed strictly for unit tests to isolate token catalog and backoff caches. */
+export function resetTokenCatalogCaches(): void {
+  cache = null;
+  inFlightCatalog = null;
+  lastGoodStats.clear();
+  lastGoodGeckoTrending.clear();
+  resetGeckoBackoff();
+}
+
+/** Exposed strictly for unit tests to expire only the 20s catalog TTL while preserving lastGoodStats & backoff. */
+export function expireTokenCatalogCacheForTests(): void {
+  cache = null;
+}
+
+interface UnrlzdTokenRow {
+  id: string;
+  symbol?: string;
+  name?: string;
+  icon?: string;
+  decimals?: number;
+  priceUsd?: number;
+  liquidityUsd?: number;
+  vol24hUsd?: number;
+  mcapUsd?: number;
+  change5mPct?: number;
+  change24hPct?: number;
+  launchpad?: string;
+}
+
+async function fetchNearTrending(fetchFn: typeof fetch): Promise<{ byId: Map<string, MarketStats>; trending: CatalogToken[] }> {
+  const byId = new Map<string, MarketStats>();
+  const trending: CatalogToken[] = [];
+  try {
+    const r = await fetchFn("https://api.unrealized.trade/v1/trending", { signal: AbortSignal.timeout(5_000) });
+    if (r.ok) {
+      const j = (await r.json()) as { upsert?: UnrlzdTokenRow[] };
+      for (const row of j.upsert ?? []) {
+        if (!row.id) continue;
+        const stats: MarketStats = {
+          priceUsd: Number(row.priceUsd ?? 0),
+          liquidityUsd: Number(row.liquidityUsd ?? 0),
+          vol24hUsd: Number(row.vol24hUsd ?? 0),
+          mcapUsd: Number(row.mcapUsd ?? 0),
+          change5mPct: Number(row.change5mPct ?? 0),
+          change24hPct: Number(row.change24hPct ?? 0),
+          icon: row.icon || undefined,
+        };
+        byId.set(row.id, stats);
+        const sym = (row.symbol ?? "").toUpperCase();
+        if (
+          trending.length < 6 &&
+          sym &&
+          !EXCLUDED_SYMBOLS.has(sym) &&
+          stats.liquidityUsd >= 30_000 &&
+          stats.priceUsd > 0
+        ) {
+          trending.push({
+            chain: "near",
+            address: row.id,
+            symbol: row.symbol ?? sym,
+            name: row.name ?? sym,
+            decimals: row.decimals ?? 18,
+            ...stats,
+            venue: row.launchpad ? `UNRLZD · ${row.launchpad}` : "Rhea 24-Venue",
+            verifiedPool: true,
+          });
+        }
+      }
+    }
+  } catch {}
+  return { byId, trending };
+}
+
+async function fetchNearTokenSingle(id: string, fetchFn: typeof fetch): Promise<MarketStats> {
+  try {
+    const r = await fetchFn(`https://api.unrealized.trade/v1/token/${encodeURIComponent(id)}`, {
+      signal: AbortSignal.timeout(4_500),
+    });
+    if (r.ok) {
+      const j = (await r.json()) as { token?: UnrlzdTokenRow };
+      const t = j.token;
+      if (t) {
+        return {
+          priceUsd: Number(t.priceUsd ?? 0),
+          liquidityUsd: Number(t.liquidityUsd ?? 0),
+          vol24hUsd: Number(t.vol24hUsd ?? 0),
+          mcapUsd: Number(t.mcapUsd ?? 0),
+          change5mPct: Number(t.change5mPct ?? 0),
+          change24hPct: Number(t.change24hPct ?? 0),
+          icon: t.icon || undefined,
+        };
+      }
+    }
+  } catch {}
+  return ZERO_STATS;
+}
+
+interface JupTokenRow {
+  id: string;
+  symbol?: string;
+  name?: string;
+  decimals?: number;
+  icon?: string;
+  usdPrice?: number;
+  liquidity?: number;
+  mcap?: number;
+  launchpad?: string;
+  stats5m?: { priceChange?: number };
+  stats24h?: { priceChange?: number; buyVolume?: number; sellVolume?: number };
+  audit?: { mintAuthorityDisabled?: boolean; freezeAuthorityDisabled?: boolean };
+}
+
+function jupRowToStats(t: JupTokenRow): MarketStats {
+  const vol24 = Number(t.stats24h?.buyVolume ?? 0) + Number(t.stats24h?.sellVolume ?? 0);
+  return {
+    priceUsd: Number(t.usdPrice ?? 0),
+    liquidityUsd: Number(t.liquidity ?? 0),
+    vol24hUsd: vol24,
+    mcapUsd: Number(t.mcap ?? 0),
+    change5mPct: Number(t.stats5m?.priceChange ?? 0),
+    change24hPct: Number(t.stats24h?.priceChange ?? 0),
+    icon: t.icon || undefined,
+  };
+}
+
+async function fetchSolanaFeed(
+  curatedMints: string[],
+  fetchFn: typeof fetch,
+  jupKey?: string,
+): Promise<{ byId: Map<string, MarketStats>; trending: CatalogToken[] }> {
+  const byId = new Map<string, MarketStats>();
+  const trending: CatalogToken[] = [];
+  const headers: Record<string, string> = jupKey ? { "x-api-key": jupKey } : {};
+
+  await Promise.all([
+    (async () => {
+      try {
+        const r = await fetchFn(`https://api.jup.ag/tokens/v2/search?query=${encodeURIComponent(curatedMints.join(","))}`, {
+          headers,
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (r.ok) {
+          const list = (await r.json()) as JupTokenRow[];
+          for (const t of list) byId.set(t.id, jupRowToStats(t));
+        }
+      } catch {}
+    })(),
+    (async () => {
+      try {
+        const r = await fetchFn("https://api.jup.ag/tokens/v2/toptraded/5m?limit=20", {
+          headers,
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (r.ok) {
+          const list = (await r.json()) as JupTokenRow[];
+          const seen = new Set(curatedMints);
+          for (const t of list) {
+            if (!t.id || seen.has(t.id)) continue;
+            const sym = (t.symbol ?? "").toUpperCase();
+            if (!sym || EXCLUDED_SYMBOLS.has(sym)) continue;
+            const stats = jupRowToStats(t);
+            if (stats.liquidityUsd < 20_000 || stats.priceUsd <= 0) continue;
+            if (!t.audit?.mintAuthorityDisabled || !t.audit?.freezeAuthorityDisabled) continue;
+            seen.add(t.id);
+            byId.set(t.id, stats);
+            trending.push({
+              chain: "solana",
+              address: t.id,
+              symbol: t.symbol ?? sym,
+              name: t.name ?? sym,
+              decimals: t.decimals ?? 6,
+              ...stats,
+              venue: t.launchpad ? `${t.launchpad} · Jupiter` : "Jupiter",
+              verifiedPool: true,
+            });
+            if (trending.length >= 6) break;
+          }
+        }
+      } catch {}
+    })(),
+  ]);
+  return { byId, trending };
+}
+
+interface GeckoPoolResponse {
+  data?: Array<{
+    attributes?: {
+      address?: string;
+      name?: string;
+      base_token_price_usd?: string;
+      fdv_usd?: string;
+      market_cap_usd?: string;
+      reserve_in_usd?: string;
+      price_change_percentage?: { m5?: string; h24?: string };
+      volume_usd?: { h24?: string };
+    };
+    relationships?: {
+      base_token?: { data?: { id?: string } };
+      dex?: { data?: { id?: string } };
+    };
+  }>;
+  included?: Array<{
+    id?: string;
+    attributes?: {
+      address?: string;
+      symbol?: string;
+      name?: string;
+      decimals?: number;
+      image_url?: string;
+    };
+  }>;
+}
+
+async function fetchGeckoTrending(
+  network: "base" | "robinhood",
+  minLiqUsd: number,
+  fetchFn: typeof fetch,
+): Promise<{ byAddr: Map<string, MarketStats>; trending: CatalogToken[] }> {
+  const byAddr = new Map<string, MarketStats>();
+  const trending: CatalogToken[] = [];
+  if (isGeckoBackedOff()) {
+    return { byAddr, trending: lastGoodGeckoTrending.get(network) ?? trending };
+  }
+  try {
+    const r = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${network}/trending_pools?include=base_token&page=1`, {
+      signal: AbortSignal.timeout(5_500),
+    });
+    if (r.status === 429) {
+      noteGecko429();
+      return { byAddr, trending: lastGoodGeckoTrending.get(network) ?? trending };
+    }
+    if (!r.ok) return { byAddr, trending: lastGoodGeckoTrending.get(network) ?? trending };
+    const j = (await r.json()) as GeckoPoolResponse;
+    const tokMeta = new Map<string, { address: string; symbol: string; name: string; decimals: number; icon?: string }>();
+    for (const inc of j.included ?? []) {
+      const a = inc.attributes;
+      if (inc.id && a?.address) {
+        tokMeta.set(inc.id, {
+          address: a.address.toLowerCase(),
+          symbol: a.symbol ?? "TOKEN",
+          name: a.name ?? a.symbol ?? "Token",
+          decimals: a.decimals ?? 18,
+          icon: a.image_url && !a.image_url.includes("missing") ? a.image_url : undefined,
+        });
+      }
+    }
+    const seen = new Set<string>();
+    for (const pool of j.data ?? []) {
+      const baseId = pool.relationships?.base_token?.data?.id;
+      const meta = baseId ? tokMeta.get(baseId) : undefined;
+      if (!meta || seen.has(meta.address)) continue;
+      const a = pool.attributes;
+      if (a?.address) {
+        seedGeckoPoolCache(network, meta.address, a.address, "base");
+      }
+      const stats: MarketStats = {
+        priceUsd: Number(a?.base_token_price_usd ?? 0),
+        liquidityUsd: Number(a?.reserve_in_usd ?? 0),
+        vol24hUsd: Number(a?.volume_usd?.h24 ?? 0),
+        mcapUsd: Number(a?.market_cap_usd ?? a?.fdv_usd ?? 0),
+        change5mPct: Number(a?.price_change_percentage?.m5 ?? 0),
+        change24hPct: Number(a?.price_change_percentage?.h24 ?? 0),
+        icon: meta.icon,
+      };
+      byAddr.set(meta.address, stats);
+      const sym = meta.symbol.toUpperCase();
+      if (
+        trending.length < 6 &&
+        !EXCLUDED_SYMBOLS.has(sym) &&
+        stats.liquidityUsd >= minLiqUsd &&
+        stats.priceUsd > 0
+      ) {
+        seen.add(meta.address);
+        const dexId = pool.relationships?.dex?.data?.id ?? "";
+        const venue = dexId.includes("aero") ? "Aerodrome" : dexId.includes("uni") ? "Uniswap" : network === "base" ? "Base DEX" : "Robinhood DEX";
+        trending.push({
+          chain: network,
+          address: meta.address,
+          symbol: meta.symbol,
+          name: meta.name,
+          decimals: meta.decimals,
+          ...stats,
+          venue,
+          verifiedPool: true,
+        });
+      }
+    }
+    if (trending.length > 0) {
+      lastGoodGeckoTrending.set(network, trending);
+    }
+  } catch {}
+  return { byAddr, trending: trending.length > 0 ? trending : (lastGoodGeckoTrending.get(network) ?? trending) };
+}
+
+async function fetchGeckoSingle(network: "base" | "robinhood", addr: string, fetchFn: typeof fetch): Promise<MarketStats> {
+  if (isGeckoBackedOff()) return ZERO_STATS;
+  try {
+    const r = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${network}/tokens/${addr}`, {
+      signal: AbortSignal.timeout(4_500),
+    });
+    if (r.status === 429) {
+      noteGecko429();
+      return ZERO_STATS;
+    }
+    if (r.ok) {
+      const j = (await r.json()) as {
+        data?: {
+          attributes?: {
+            price_usd?: string;
+            total_reserve_in_usd?: string;
+            volume_usd?: { h24?: string };
+            fdv_usd?: string;
+            market_cap_usd?: string;
+            image_url?: string;
+          };
+        };
+      };
+      const a = j.data?.attributes;
+      if (a) {
+        return {
+          priceUsd: Number(a.price_usd ?? 0),
+          liquidityUsd: Number(a.total_reserve_in_usd ?? 0),
+          vol24hUsd: Number(a.volume_usd?.h24 ?? 0),
+          mcapUsd: Number(a.market_cap_usd ?? a.fdv_usd ?? 0),
+          change5mPct: 0,
+          change24hPct: 0,
+          icon: a.image_url && !a.image_url.includes("missing") ? a.image_url : undefined,
+        };
+      }
+    }
+  } catch {}
+  return ZERO_STATS;
+}
+
+export async function getLiveTokenCatalog(jupKey?: string, fetchFn: typeof fetch = globalThis.fetch): Promise<readonly CatalogToken[]> {
+  if (cache && Date.now() - cache.at < 20_000) return cache.list;
+  if (inFlightCatalog) return inFlightCatalog;
+
+  inFlightCatalog = (async () => {
+    const solMints = CURATED_TOKENS.filter((t) => t.chain === "solana").map((t) => t.address);
+    const [nearFeed, solFeed, baseFeed, hoodFeed] = await Promise.all([
+      fetchNearTrending(fetchFn),
+      fetchSolanaFeed(solMints, fetchFn, jupKey),
+      fetchGeckoTrending("base", 50_000, fetchFn),
+      fetchGeckoTrending("robinhood", 25_000, fetchFn),
+    ]);
+
+    const curatedResolved = await Promise.all(
+      CURATED_TOKENS.map(async (t): Promise<CatalogToken> => {
+        if (t.chain === "near") {
+          const fresh = nearFeed.byId.get(t.address) ?? (await fetchNearTokenSingle(t.address, fetchFn));
+          return { ...t, ...rememberOrFallbackStats(t.chain, t.address, fresh) };
+        }
+        if (t.chain === "solana") {
+          const fresh = solFeed.byId.get(t.address);
+          return { ...t, ...rememberOrFallbackStats(t.chain, t.address, fresh) };
+        }
+        const addrLower = t.address.toLowerCase();
+        const map = t.chain === "base" ? baseFeed.byAddr : hoodFeed.byAddr;
+        const fresh = map.get(addrLower) ?? (await fetchGeckoSingle(t.chain, addrLower, fetchFn));
+        return { ...t, ...rememberOrFallbackStats(t.chain, addrLower, fresh) };
+      }),
+    );
+
+    const seenKeys = new Set(curatedResolved.map((t) => `${t.chain}:${t.address.toLowerCase()}`));
+    const seenCuratedSymbols = new Set(curatedResolved.map((t) => `${t.chain}:${t.symbol.toUpperCase()}`));
+    const dynamicExtras: CatalogToken[] = [];
+    for (const extra of [...solFeed.trending, ...baseFeed.trending, ...hoodFeed.trending, ...nearFeed.trending]) {
+      const key = `${extra.chain}:${extra.address.toLowerCase()}`;
+      const symKey = `${extra.chain}:${extra.symbol.toUpperCase()}`;
+      // Reject address duplicates and copycat symbols matching curated tokens
+      if (seenKeys.has(key) || seenCuratedSymbols.has(symKey)) continue;
+      if (extra.vol24hUsd < 10_000 && extra.liquidityUsd < 50_000) continue;
+      seenKeys.add(key);
+      dynamicExtras.push(extra);
+    }
+
+    // Curated battle-tested tokens stay prioritized at top; dynamic hot movers rank live right beneath
+    curatedResolved.sort((a, b) => (b.vol24hUsd || b.liquidityUsd) - (a.vol24hUsd || a.liquidityUsd));
+    dynamicExtras.sort((a, b) => (b.vol24hUsd || b.liquidityUsd) - (a.vol24hUsd || a.liquidityUsd));
+    const merged = [...curatedResolved, ...dynamicExtras];
+
+    cache = { at: Date.now(), list: merged };
+    return merged;
+  })().finally(() => {
+    inFlightCatalog = null;
+  });
+
+  return inFlightCatalog;
+}
