@@ -1,0 +1,16 @@
+{
+  admin unix//config/caddy-admin.sock
+  log default {
+    output stderr
+    exclude http.log.access http.log.error http.stdlib http.handlers
+  }
+}
+
+{$SOLVER_SITE:ct-api.unrealized.trade} {
+  encode zstd gzip
+  reverse_proxy solver:8080 {
+    transport http {
+      keepalive 30s
+    }
+  }
+}

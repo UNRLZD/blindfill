@@ -1,0 +1,43 @@
+services:
+  solver:
+    build:
+      context: ../..
+      dockerfile: services/solver/Dockerfile
+    container_name: blindfill-solver
+    restart: unless-stopped
+    env_file:
+      - /opt/blindfill/solver.env
+    volumes:
+      - solver_journal:/var/lib/blindfill
+    environment:
+      JOURNAL_DIR: /var/lib/blindfill
+      DEMO_MAX_SWAPS_PER_HOUR: "30"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2.11.6-alpine
+    container_name: ct-helper-caddy-1
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - solver
+
+volumes:
+  solver_journal:
+  caddy_data:
+    external: true
+    name: ct-helper_caddy_data
+  caddy_config:
+    external: true
+    name: ct-helper_caddy_config
