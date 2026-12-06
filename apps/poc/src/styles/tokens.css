@@ -1,0 +1,54 @@
+/* UNRLZD monochrome design tokens — black & white surfaces, crisp hairlines, surgical #50e397 buy / #f16a6a sell */
+:root {
+  --bg-page: #0a0a0a;
+  --bg-canvas: #080808;
+  --bg-ticket: #0e0e0e;
+  --bg-panel: #111111;
+  --bg-raised: #161616;
+  --bg-raised-2: #1f1f1f;
+  --bg-hover: #161616;
+  --bg-floating: #141414;
+  --bg-modal: #131313;
+  --bg-drawer: #0c0c0c;
+  --border: #1e1e1e;
+  --border-panel: #1e1e1e;
+  --border-row: #171717;
+  --border-strong: #2a2a2a;
+  --border-active: #383838;
+  --hairline: rgba(255, 255, 255, 0.08);
+  --focus-hairline: rgba(255, 255, 255, 0.28);
+  --text-1: #f4f4f2;
+  --text-2: #a3a3a3;
+  --text-3: #6e6e6e;
+  --paper: #f4f4f2;
+  --paper-rgb: 244, 244, 242;
+  --on-paper: #0a0a0a;
+  --acc: #50e397;
+  --acc-hover: #72eaaa;
+  --acc-rgb: 80, 227, 151;
+  --acc-tint: rgba(80, 227, 151, 0.12);
+  --acc-border: rgba(80, 227, 151, 0.35);
+  --on-acc: #0a0a0a;
+  --sell: #f16a6a;
+  --sell-hover: #f58484;
+  --sell-rgb: 241, 106, 106;
+  --sell-tint: rgba(241, 106, 106, 0.13);
+  --sell-border: rgba(241, 106, 106, 0.4);
+  --warn: #f2b543;
+  --warn-rgb: 242, 181, 67;
+  --warn-tint: rgba(242, 181, 67, 0.13);
+  --blue: #5b8cff;
+  --blue-rgb: 91, 140, 255;
+  --blue-tint: rgba(91, 140, 255, 0.13);
+  --font-ui: "Schibsted Grotesk", system-ui, -apple-system, sans-serif;
+  --font-num: "Chivo Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --topbar-h: 56px;
+  --ticker-h: 28px;
+}
+
+@media (max-width: 768px) {
+  :root {
+    --topbar-h: 52px;
+  }
+}
