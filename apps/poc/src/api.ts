@@ -1,0 +1,1043 @@
+import {
+  BlindFillClient,
+  ConfidentialIntentsRail,
+  deriveFarAccount,
+  deriveFreshWallet,
+  planStealthSplit,
+  signEvmTransaction,
+  signNearDelegateAction,
+  signSolanaVersionedTx,
+  verifyTransferIntentPayload,
+  type AttestationReport,
+  type ChainId,
+  type SolverFillResponse,
+  type SolverQuoteResponse,
+  type TraceStep,
+} from "@unrlzd/blindfill";
+
+export const SOLVER_URL = (import.meta.env.VITE_SOLVER_URL as string | undefined) ?? "https://ct-api.unrealized.trade";
+export const FAR_USDC = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+
+export interface DemoAuthSession {
+  readonly sessionToken: string;
+  readonly inviteId: string;
+  readonly disposableRootHex: string;
+  readonly farAccountId: string;
+  readonly budgetCapUsd: number;
+  readonly maxSwapUsd: number;
+  readonly remainingUsd: number;
+  readonly fundedNote?: string;
+}
+
+export interface CatalogToken {
+  readonly chain: ChainId;
+  readonly address: string;
+  readonly symbol: string;
+  readonly name: string;
+  readonly decimals: number;
+  readonly priceUsd: number;
+  readonly liquidityUsd: number;
+  readonly vol24hUsd?: number;
+  readonly mcapUsd?: number;
+  readonly change5mPct?: number;
+  readonly change24hPct?: number;
+  readonly icon?: string;
+  readonly venue: string;
+}
+
+export interface PositionRecord {
+  readonly id: string;
+  readonly chain: ChainId;
+  readonly tokenAddress: string;
+  readonly tokenSymbol: string;
+  readonly decimals: number;
+  readonly walletIndex: number;
+  readonly walletAddressW: string;
+  readonly walletPublicKeyW: string;
+  readonly amountRaw: string;
+  readonly usdSpent: number;
+  readonly initialAmountRaw?: string;
+  readonly initialUsdSpent?: number;
+  readonly buyTxHash: string;
+  readonly buyExplorerUrl: string;
+  readonly solverChainAddress: string;
+  readonly buyMs: number;
+  readonly openedAtMs?: number;
+  readonly sold: boolean;
+  readonly sellTxHash?: string;
+  readonly sellExplorerUrl?: string;
+  readonly sellMs?: number;
+  readonly creditedUsd?: number;
+  readonly realizedUsd?: number;
+}
+
+export function computeSellSliceRaw(amountRaw: string, pct: number): {
+  readonly rawTotal: bigint;
+  readonly sellRaw: bigint;
+  readonly remainingRaw: bigint;
+  readonly effectivePct: number;
+  readonly isFull: boolean;
+} {
+  const rawTotal = BigInt(amountRaw || "0");
+  const effectivePct = Math.max(1, Math.min(100, Math.round(pct)));
+  if (rawTotal <= 0n) {
+    return { rawTotal: 0n, sellRaw: 0n, remainingRaw: 0n, effectivePct, isFull: true };
+  }
+  const sellRaw = effectivePct >= 100 ? rawTotal : (rawTotal * BigInt(effectivePct)) / 100n;
+  const remainingRaw = rawTotal - sellRaw;
+  const isFull = effectivePct >= 100 || remainingRaw <= 0n;
+  return { rawTotal, sellRaw, remainingRaw: isFull ? 0n : remainingRaw, effectivePct, isFull };
+}
+
+export function applySellFillToPosition(
+  pos: PositionRecord,
+  pct: number,
+  fill: {
+    readonly txHash: string;
+    readonly explorerUrl: string;
+    readonly settlementMs: number;
+    readonly creditedUsd?: number;
+  },
+): { readonly updated: PositionRecord; readonly isFull: boolean; readonly effectivePct: number } {
+  const { rawTotal, remainingRaw, effectivePct, isFull } = computeSellSliceRaw(pos.amountRaw, pct);
+  const addedCredited = fill.creditedUsd ?? 0;
+  const prevCredited = pos.creditedUsd ?? 0;
+  const prevRealized = pos.realizedUsd ?? prevCredited;
+  const initialUsdSpent = pos.initialUsdSpent ?? pos.usdSpent;
+  const initialAmountRaw = pos.initialAmountRaw ?? pos.amountRaw;
+
+  if (isFull) {
+    return {
+      isFull: true,
+      effectivePct,
+      updated: {
+        ...pos,
+        initialUsdSpent,
+        initialAmountRaw,
+        amountRaw: "0",
+        usdSpent: initialUsdSpent,
+        sold: true,
+        sellTxHash: fill.txHash,
+        sellExplorerUrl: fill.explorerUrl,
+        sellMs: fill.settlementMs,
+        creditedUsd: prevCredited + addedCredited,
+        realizedUsd: prevRealized + addedCredited,
+      },
+    };
+  }
+
+  const keptRatio = rawTotal > 0n ? Number(remainingRaw) / Number(rawTotal) : Math.max(0, 1 - effectivePct / 100);
+  const remainingCostUsd = Math.max(0, pos.usdSpent * keptRatio);
+
+  return {
+    isFull: false,
+    effectivePct,
+    updated: {
+      ...pos,
+      initialUsdSpent,
+      initialAmountRaw,
+      amountRaw: remainingRaw.toString(),
+      usdSpent: remainingCostUsd,
+      sold: false,
+      sellTxHash: fill.txHash,
+      sellExplorerUrl: fill.explorerUrl,
+      sellMs: fill.settlementMs,
+      creditedUsd: prevCredited + addedCredited,
+      realizedUsd: prevRealized + addedCredited,
+    },
+  };
+}
+
+export interface RebalanceRoute {
+  readonly route: string;
+  readonly provider: "relay" | "1click";
+  readonly etaSec: number;
+  readonly quoteMs: number;
+  readonly inUsd: number;
+  readonly outUsd: number;
+}
+
+export type CandleTimeframe = "1m" | "5m" | "15m" | "1H" | "4H" | "1D";
+
+export interface CandleBar {
+  readonly t: number;
+  readonly o: number;
+  readonly h: number;
+  readonly l: number;
+  readonly c: number;
+  readonly v: number;
+}
+
+export interface TickerQuote {
+  readonly symbol: string;
+  readonly priceUsd: number;
+  readonly change24hPct: number;
+}
+
+export interface TokenSecurityCheck {
+  readonly id: string;
+  readonly label: string;
+  readonly status: "pass" | "watch" | "fail";
+  readonly detail?: string;
+}
+
+export interface TokenRecentTrade {
+  readonly id: string;
+  readonly side: "buy" | "sell";
+  readonly priceUsd: number;
+  readonly amountUsd: number;
+  readonly tokenAmount: number;
+  readonly maker: string;
+  readonly timeMs: number;
+  readonly txUrl?: string;
+}
+
+export interface TokenInsightsResponse {
+  readonly changes: {
+    readonly m5: number | null;
+    readonly h1: number | null;
+    readonly h4: number | null;
+    readonly h24: number | null;
+  };
+  readonly activity24h: {
+    readonly buys: number;
+    readonly sells: number;
+    readonly buyVolUsd: number;
+    readonly sellVolUsd: number;
+    readonly buyers: number;
+    readonly sellers: number;
+  };
+  readonly security: {
+    readonly passedCount: number;
+    readonly watchCount: number;
+    readonly checks: readonly TokenSecurityCheck[];
+  };
+  readonly socials: {
+    readonly website: string | null;
+    readonly twitter: string | null;
+    readonly telegram: string | null;
+    readonly explorerUrl: string | null;
+  };
+  readonly recentTrades: readonly TokenRecentTrade[];
+  readonly holders: number | null;
+  readonly createdAtMs: number | null;
+}
+
+export function normalizeCandles(raw: unknown): CandleBar[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as { candles?: unknown }).candles)
+      ? (raw as { candles: unknown[] }).candles
+      : [];
+  const out: CandleBar[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const rawT = Number(rec.t);
+    const o = Number(rec.o);
+    const h = Number(rec.h);
+    const l = Number(rec.l);
+    const c = Number(rec.c);
+    const v = Number(rec.v ?? 0);
+    if (!Number.isFinite(rawT) || !Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) {
+      continue;
+    }
+    if (o <= 0 || h <= 0 || l <= 0 || c <= 0) continue;
+    const t = rawT > 1e12 ? Math.floor(rawT / 1000) : Math.floor(rawT);
+    out.push({ t, o, h, l, c, v: Number.isFinite(v) && v >= 0 ? v : 0 });
+  }
+  out.sort((a, b) => a.t - b.t);
+  return out;
+}
+
+export function normalizeTickers(raw: unknown): TickerQuote[] {
+  const pushValid = (arr: TickerQuote[], sym: unknown, price: unknown, chg: unknown) => {
+    const symbol = typeof sym === "string" ? sym.trim().toUpperCase() : "";
+    const priceUsd = Number(price);
+    const change24hPct = Number(chg ?? 0);
+    if (symbol && Number.isFinite(priceUsd) && priceUsd > 0) {
+      arr.push({ symbol, priceUsd, change24hPct: Number.isFinite(change24hPct) ? change24hPct : 0 });
+    }
+  };
+  const out: TickerQuote[] = [];
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as { tickers?: unknown }).tickers)
+      ? (raw as { tickers: unknown[] }).tickers
+      : null;
+  if (list) {
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      pushValid(out, rec.symbol, rec.priceUsd ?? rec.price, rec.change24hPct ?? rec.change24h ?? rec.changePct);
+    }
+    return out;
+  }
+  if (raw && typeof raw === "object") {
+    for (const [k, val] of Object.entries(raw as Record<string, unknown>)) {
+      if (!val || typeof val !== "object") continue;
+      const rec = val as Record<string, unknown>;
+      pushValid(out, rec.symbol ?? k, rec.priceUsd ?? rec.price, rec.change24hPct ?? rec.change24h ?? rec.changePct);
+    }
+  }
+  return out;
+}
+
+export function aggregateCandles(bars: readonly CandleBar[], bucketSec: number): CandleBar[] {
+  if (bars.length === 0 || bucketSec <= 0) return [];
+  const buckets = new Map<number, CandleBar>();
+  for (const b of bars) {
+    const key = Math.floor(b.t / bucketSec) * bucketSec;
+    const prev = buckets.get(key);
+    if (!prev) {
+      buckets.set(key, { t: key, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v });
+    } else {
+      buckets.set(key, {
+        t: key,
+        o: prev.o,
+        h: Math.max(prev.h, b.h),
+        l: Math.min(prev.l, b.l),
+        c: b.c,
+        v: prev.v + b.v,
+      });
+    }
+  }
+  return Array.from(buckets.values()).sort((a, b) => a.t - b.t);
+}
+
+export async function fetchCandles(
+  chain: ChainId,
+  address: string,
+  tf: CandleTimeframe,
+  signal?: AbortSignal,
+): Promise<CandleBar[]> {
+  try {
+    const url = `${SOLVER_URL}/v1/candles?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=${encodeURIComponent(tf)}`;
+    const r = await fetch(url, { signal });
+    if (r.ok) {
+      const j: unknown = await r.json();
+      const bars = normalizeCandles(j);
+      if (bars.length > 0) return bars;
+    }
+    if (tf === "4H" || tf === "1D") {
+      const fallbackUrl = `${SOLVER_URL}/v1/candles?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=1H`;
+      const fr = await fetch(fallbackUrl, { signal });
+      if (!fr.ok) return [];
+      const fj: unknown = await fr.json();
+      return aggregateCandles(normalizeCandles(fj), tf === "4H" ? 14_400 : 86_400);
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function toFiniteOrNull(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toNonNegNumber(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function cleanHref(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const trimmed = v.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return null;
+}
+
+export function logoProxyUrl(rawUrl: string): string {
+  return `${SOLVER_URL}/v1/logo-proxy?url=${encodeURIComponent(rawUrl)}`;
+}
+
+export function normalizeRecentTrades(raw: unknown): TokenRecentTrade[] {
+  const list = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? [raw] : [];
+  const out: TokenRecentTrade[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!item || typeof item !== "object") continue;
+    const tr = item as Record<string, unknown>;
+    const rawSide = typeof tr.side === "string" ? tr.side.toLowerCase() : "";
+    const side: "buy" | "sell" = rawSide === "sell" ? "sell" : "buy";
+    const priceUsd = toNonNegNumber(tr.priceUsd ?? tr.price);
+    const amountUsd = toNonNegNumber(tr.amountUsd ?? tr.usd);
+    const tokenAmount = toNonNegNumber(tr.tokenAmount ?? tr.amount);
+    const rawTime = Number(tr.timeMs ?? tr.timestamp ?? tr.ts);
+    const timeMs =
+      Number.isFinite(rawTime) && rawTime > 0 ? (rawTime < 1e12 ? rawTime * 1000 : rawTime) : Date.now();
+    const maker = typeof tr.maker === "string" ? tr.maker : typeof tr.trader === "string" ? tr.trader : "";
+    const txUrl = cleanHref(tr.txUrl ?? tr.explorerUrl) ?? undefined;
+    const txHash = typeof tr.txHash === "string" ? tr.txHash : typeof tr.hash === "string" ? tr.hash : "";
+    if (priceUsd <= 0 && amountUsd <= 0) continue;
+    out.push({
+      id: typeof tr.id === "string" && tr.id ? tr.id : txHash ? `${txHash}-${side}` : `tr-${timeMs}-${i}`,
+      side,
+      priceUsd,
+      amountUsd,
+      tokenAmount,
+      maker,
+      timeMs,
+      txUrl,
+    });
+  }
+  out.sort((a, b) => b.timeMs - a.timeMs);
+  return out;
+}
+
+export interface TokenStreamEvent {
+  readonly candles?: readonly CandleBar[];
+  readonly candle?: CandleBar;
+  readonly priceUsd?: number;
+  readonly trades?: readonly TokenRecentTrade[];
+}
+
+export function parseTokenStreamPayload(raw: unknown): TokenStreamEvent | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  const candles = Array.isArray(rec.candles) ? normalizeCandles(rec.candles) : undefined;
+  const singleCandleRaw = rec.candle ?? rec.bar;
+  const singleList = singleCandleRaw ? normalizeCandles([singleCandleRaw]) : [];
+  const candle = singleList[0];
+  const rawPrice = Number(rec.priceUsd ?? rec.price);
+  const priceUsd = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : undefined;
+  const tradesSource = rec.recentTrades ?? rec.trades ?? (rec.trade ? [rec.trade] : undefined);
+  const trades = tradesSource ? normalizeRecentTrades(tradesSource) : undefined;
+  if (!candles?.length && !candle && priceUsd === undefined && !trades?.length) return null;
+  return {
+    candles: candles?.length ? candles : undefined,
+    candle,
+    priceUsd,
+    trades: trades?.length ? trades : undefined,
+  };
+}
+
+export function subscribeTokenStream(
+  chain: ChainId,
+  address: string,
+  tf: CandleTimeframe,
+  onEvent: (ev: TokenStreamEvent) => void,
+): () => void {
+  if (typeof EventSource === "undefined") return () => {};
+  let closed = false;
+  let es: EventSource | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryMs = 3_000;
+
+  const url = `${SOLVER_URL}/v1/stream?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=${encodeURIComponent(tf)}`;
+
+  const handleRaw = (data: string) => {
+    try {
+      const parsed: unknown = JSON.parse(data);
+      const ev = parseTokenStreamPayload(parsed);
+      if (ev) onEvent(ev);
+    } catch {}
+  };
+
+  const connect = () => {
+    if (closed) return;
+    try {
+      es = new EventSource(url);
+    } catch {
+      return;
+    }
+    es.onopen = () => {
+      retryMs = 3_000;
+    };
+    const listener = (e: MessageEvent<string>) => {
+      if (typeof e.data === "string") handleRaw(e.data);
+    };
+    es.onmessage = listener;
+    es.addEventListener("snapshot", listener);
+    es.addEventListener("tick", listener);
+    es.addEventListener("candle", listener);
+    es.addEventListener("trade", listener);
+    es.addEventListener("trades", listener);
+    es.onerror = () => {
+      es?.close();
+      es = null;
+      if (closed) return;
+      retryTimer = setTimeout(() => {
+        retryMs = Math.min(30_000, Math.round(retryMs * 1.8));
+        connect();
+      }, retryMs);
+    };
+  };
+
+  connect();
+
+  return () => {
+    closed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    es?.close();
+    es = null;
+  };
+}
+
+export function normalizeTokenInsights(raw: unknown): TokenInsightsResponse | null {
+  if (!raw || typeof raw !== "object") return null;
+  const root = raw as Record<string, unknown>;
+  const src = (root.insights && typeof root.insights === "object" ? root.insights : root) as Record<string, unknown>;
+
+  const chRaw = (src.changes && typeof src.changes === "object" ? src.changes : {}) as Record<string, unknown>;
+  const actRaw = (src.activity24h && typeof src.activity24h === "object" ? src.activity24h : {}) as Record<string, unknown>;
+  const secRaw = (src.security && typeof src.security === "object" ? src.security : {}) as Record<string, unknown>;
+  const socRaw = (src.socials && typeof src.socials === "object" ? src.socials : {}) as Record<string, unknown>;
+
+  const checks: TokenSecurityCheck[] = [];
+  if (Array.isArray(secRaw.checks)) {
+    for (let i = 0; i < secRaw.checks.length; i++) {
+      const item = secRaw.checks[i];
+      if (!item || typeof item !== "object") continue;
+      const c = item as Record<string, unknown>;
+      const label = typeof c.label === "string" && c.label.trim() ? c.label.trim() : typeof c.name === "string" ? c.name.trim() : "";
+      if (!label) continue;
+      const rawStatus = typeof c.status === "string" ? c.status.toLowerCase() : "";
+      let status: "pass" | "watch" | "fail" = "pass";
+      if (rawStatus === "fail" || rawStatus === "danger" || rawStatus === "critical") status = "fail";
+      else if (rawStatus === "watch" || rawStatus === "warn" || rawStatus === "warning" || c.pass === false || c.passed === false) status = "watch";
+      const detail = typeof c.detail === "string" ? c.detail : typeof c.description === "string" ? c.description : undefined;
+      checks.push({
+        id: typeof c.id === "string" && c.id ? c.id : `chk-${i}`,
+        label,
+        status,
+        detail,
+      });
+    }
+  }
+
+  const passedCount = toFiniteOrNull(secRaw.passedCount) ?? checks.filter((c) => c.status === "pass").length;
+  const watchCount = toFiniteOrNull(secRaw.watchCount) ?? checks.filter((c) => c.status !== "pass").length;
+  const recentTrades = normalizeRecentTrades(src.recentTrades);
+
+  const rawCreated = toFiniteOrNull(src.createdAtMs);
+  const createdAtMs = rawCreated !== null && rawCreated > 0 ? (rawCreated < 1e12 ? rawCreated * 1000 : rawCreated) : null;
+
+  return {
+    changes: {
+      m5: toFiniteOrNull(chRaw.m5),
+      h1: toFiniteOrNull(chRaw.h1),
+      h4: toFiniteOrNull(chRaw.h4),
+      h24: toFiniteOrNull(chRaw.h24),
+    },
+    activity24h: {
+      buys: Math.round(toNonNegNumber(actRaw.buys)),
+      sells: Math.round(toNonNegNumber(actRaw.sells)),
+      buyVolUsd: toNonNegNumber(actRaw.buyVolUsd),
+      sellVolUsd: toNonNegNumber(actRaw.sellVolUsd),
+      buyers: Math.round(toNonNegNumber(actRaw.buyers)),
+      sellers: Math.round(toNonNegNumber(actRaw.sellers)),
+    },
+    security: {
+      passedCount,
+      watchCount,
+      checks,
+    },
+    socials: {
+      website: cleanHref(socRaw.website),
+      twitter: cleanHref(socRaw.twitter),
+      telegram: cleanHref(socRaw.telegram),
+      explorerUrl: cleanHref(socRaw.explorerUrl),
+    },
+    recentTrades,
+    holders: toFiniteOrNull(src.holders),
+    createdAtMs,
+  };
+}
+
+export async function fetchTokenInsights(
+  chain: ChainId,
+  address: string,
+  signal?: AbortSignal,
+): Promise<TokenInsightsResponse | null> {
+  try {
+    const url = `${SOLVER_URL}/v1/token-insights?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}`;
+    const r = await fetch(url, { signal });
+    if (!r.ok) return null;
+    const j: unknown = await r.json();
+    return normalizeTokenInsights(j);
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchTickers(signal?: AbortSignal): Promise<TickerQuote[]> {
+  try {
+    const r = await fetch(`${SOLVER_URL}/v1/tickers`, { signal });
+    if (!r.ok) return [];
+    const j: unknown = await r.json();
+    return normalizeTickers(j);
+  } catch {
+    return [];
+  }
+}
+
+export function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.replace(/^0x/i, "");
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+const DEMO_SEED_PREFIX = "bf_demo_root_v2:";
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+const SERVER_ROOT_HEX_RE = /^(?:[0-9a-f]{64}|[0-9a-f]{128})$/i;
+const fallbackSeedMemory = new Map<string, string>();
+
+async function sha256Hex(input: string): Promise<string> {
+  const data = new TextEncoder().encode(input);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", data);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+export interface BrowserDemoSeed {
+  readonly storageKey: string;
+  readonly rootHex: string;
+  readonly farAccountId: string;
+}
+
+/**
+ * Generates or loads a browser-local 32-byte demo seed keyed by SHA-256 of the trimmed invite code.
+ * The root stays strictly in browser storage and is never transmitted to /v1/demo/login.
+ */
+export async function getOrCreateBrowserDemoSeed(
+  inviteCode: string,
+  storage?: Pick<Storage, "getItem" | "setItem"> | null,
+): Promise<BrowserDemoSeed> {
+  const trimmed = inviteCode.trim();
+  const hash = await sha256Hex(trimmed);
+  const storageKey = `${DEMO_SEED_PREFIX}${hash}`;
+  const store = storage === undefined ? (typeof localStorage !== "undefined" ? localStorage : null) : storage;
+
+  let rootHex: string | null = null;
+  if (store) {
+    try {
+      const existing = store.getItem(storageKey);
+      if (existing && HEX_64_RE.test(existing)) {
+        rootHex = existing.toLowerCase();
+      }
+    } catch {
+      // Storage blocked (e.g. strict incognito) -> fall through to same-tab memory map
+    }
+  }
+  if (!rootHex) {
+    const mem = fallbackSeedMemory.get(storageKey);
+    if (mem && HEX_64_RE.test(mem)) {
+      rootHex = mem.toLowerCase();
+    }
+  }
+
+  if (!rootHex) {
+    const raw = new Uint8Array(32);
+    globalThis.crypto.getRandomValues(raw);
+    rootHex = bytesToHex(raw);
+    let persisted = false;
+    if (store) {
+      try {
+        store.setItem(storageKey, rootHex);
+        persisted = true;
+      } catch {
+        persisted = false;
+      }
+    }
+    if (!persisted) {
+      fallbackSeedMemory.set(storageKey, rootHex);
+    }
+  }
+
+  const far = deriveFarAccount(hexToBytes(rootHex));
+  return { storageKey, rootHex, farAccountId: far.account.accountId };
+}
+
+export function resolveDemoLoginSession(
+  raw: DemoAuthSession & { readonly boundFarAccountId?: string },
+  localSeed: BrowserDemoSeed,
+): DemoAuthSession {
+  const serverRoot = typeof raw.disposableRootHex === "string" ? raw.disposableRootHex.trim() : "";
+  if (SERVER_ROOT_HEX_RE.test(serverRoot)) {
+    return raw;
+  }
+  const boundId = typeof raw.boundFarAccountId === "string" ? raw.boundFarAccountId.trim() : "";
+  const respFarId = typeof raw.farAccountId === "string" ? raw.farAccountId.trim() : "";
+  if (
+    (boundId && boundId !== localSeed.farAccountId) ||
+    (respFarId && respFarId !== localSeed.farAccountId)
+  ) {
+    throw new Error(
+      "This invite code is already linked to a different browser session. Open it in the browser where you first redeemed it.",
+    );
+  }
+  return {
+    ...raw,
+    disposableRootHex: localSeed.rootHex,
+    farAccountId: respFarId || localSeed.farAccountId,
+  };
+}
+
+export async function loginInvite(inviteCode: string): Promise<DemoAuthSession> {
+  const trimmed = inviteCode.trim();
+  const localSeed = await getOrCreateBrowserDemoSeed(trimmed);
+  const r = await fetch(`${SOLVER_URL}/v1/demo/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      inviteCode: trimmed,
+      clientFarAccountId: localSeed.farAccountId,
+    }),
+  });
+  const j = (await r.json()) as DemoAuthSession & { error?: string; boundFarAccountId?: string };
+  if (!r.ok) throw new Error(j.error ?? `Login failed (${r.status})`);
+  return resolveDemoLoginSession(j, localSeed);
+}
+
+export async function fetchCatalog(): Promise<CatalogToken[]> {
+  const r = await fetch(`${SOLVER_URL}/v1/tokens`);
+  const j = (await r.json()) as { tokens: CatalogToken[] };
+  return j.tokens ?? [];
+}
+
+export async function fetchAttestation(): Promise<AttestationReport> {
+  const r = await fetch(`${SOLVER_URL}/v1/attestation`);
+  return (await r.json()) as AttestationReport;
+}
+
+export async function fetchRebalanceQuotes(): Promise<RebalanceRoute[]> {
+  const r = await fetch(`${SOLVER_URL}/v1/rebalance-quotes`);
+  const j = (await r.json()) as { routes: RebalanceRoute[] };
+  return j.routes ?? [];
+}
+
+export async function readFarUsdcBalance(session: DemoAuthSession): Promise<number> {
+  const root = hexToBytes(session.disposableRootHex);
+  const far = deriveFarAccount(root);
+  const rail = new ConfidentialIntentsRail({
+    baseUrl: `${SOLVER_URL}/v1/rail`,
+    headers: { "x-demo-token": session.sessionToken },
+  });
+  await rail.authenticate(far.account, (p) => far.signRawPayload(p));
+  const bals = await rail.getPrivateBalance(far.account);
+  const hit = bals.find((b) => b.tokenId === FAR_USDC || b.tokenId.endsWith(`:${FAR_USDC}`));
+  return Number(hit?.available ?? 0) / 1_000_000;
+}
+
+export interface LiveExecutionCallbacks {
+  onTraceUpdate(steps: TraceStep[], rawSignedPayload?: string): void;
+  onWalletAttempted?(index: number): void;
+  onPosition?(pos: PositionRecord): void;
+}
+
+export async function executePrivateBuy(params: {
+  readonly session: DemoAuthSession;
+  readonly token: CatalogToken;
+  readonly usdAmount: number;
+  readonly walletIndex: number;
+  readonly stealthSliceLabel?: string;
+  readonly cb: LiveExecutionCallbacks;
+}): Promise<{ fill: SolverFillResponse; quote: SolverQuoteResponse; position: PositionRecord; signedPayload: string }> {
+  const { session, token, usdAmount, walletIndex, cb } = params;
+  const root = hexToBytes(session.disposableRootHex);
+  const far = deriveFarAccount(root);
+  const w = deriveFreshWallet(root, token.chain, walletIndex);
+  const rail = new ConfidentialIntentsRail({
+    baseUrl: `${SOLVER_URL}/v1/rail`,
+    headers: { "x-demo-token": session.sessionToken },
+  });
+  const client = new BlindFillClient({
+    solverUrl: SOLVER_URL,
+    demoToken: session.sessionToken,
+    maxPriceDeviationBps: 1_500,
+    priceOracle:
+      token.priceUsd > 0
+        ? {
+            getReferenceUsd: async (_c, tokAddr, rawAmt) => {
+              if (tokAddr === FAR_USDC) return Number(rawAmt) / 1_000_000;
+              if (tokAddr.toLowerCase() === token.address.toLowerCase()) {
+                return (Number(rawAmt) / 10 ** token.decimals) * token.priceUsd;
+              }
+              return null;
+            },
+          }
+        : undefined,
+  });
+
+  const steps: TraceStep[] = [];
+  const t0 = performance.now();
+  steps.push({
+    step: "derive-w",
+    label: `Derived fresh 0-history ${token.chain.toUpperCase()} wallet W_${walletIndex}`,
+    ms: Math.round(performance.now() - t0),
+    detail: `${w.address} (${w.path})`,
+  });
+  cb.onTraceUpdate([...steps]);
+
+  const tQ = performance.now();
+  const quote = await client.quote({
+    chain: token.chain,
+    side: "buy",
+    tokenIn: FAR_USDC,
+    tokenOut: token.address,
+    amountIn: String(Math.round(usdAmount * 1_000_000)),
+    slippageBps: 350,
+    userFarId: far.account.accountId,
+    builderCode: "unrlzd-poc",
+    builderFeeBps: 10,
+  });
+  if (quote.payAmountUsd > usdAmount + 0.15 || quote.payAmountUsd > session.maxSwapUsd + 0.15) {
+    throw new Error(`Quote payAmount $${quote.payAmountUsd.toFixed(3)} exceeds safe cap`);
+  }
+  steps.push({
+    step: "solver-quote",
+    label: "Solver quote & float reservation (15 s lock)",
+    ms: Math.round(performance.now() - tQ),
+    detail: `Pay $${quote.payAmountUsd.toFixed(3)} USDC incl. ${quote.refundableOverhead.nativeSymbol} overhead ($${quote.refundableOverhead.usdEstimate.toFixed(3)})`,
+  });
+  cb.onTraceUpdate([...steps]);
+
+  let payloadToSign: string;
+  let depAddress: string;
+  let signPrepMs = 0;
+  if (quote.depositAddress && quote.unsignedPaymentPayload) {
+    depAddress = quote.depositAddress;
+    payloadToSign = quote.unsignedPaymentPayload;
+    verifyTransferIntentPayload(payloadToSign, far.account.accountId, depAddress, FAR_USDC, quote.payAmount);
+  } else {
+    const unsigned = await rail.createPaymentIntent({
+      from: far.account,
+      toFarAccountId: quote.solverFarId,
+      assetId: FAR_USDC,
+      amount: quote.payAmount,
+    });
+    depAddress = unsigned.depositAddress;
+    payloadToSign = unsigned.payload;
+    signPrepMs = unsigned.quoteMs + unsigned.generateMs;
+  }
+
+  const parsedPay = JSON.parse(payloadToSign) as {
+    intents?: Array<{ receiver_id?: string; tokens?: Record<string, string> }>;
+  };
+  let movedTotal = 0n;
+  for (const act of parsedPay.intents ?? []) {
+    for (const v of Object.values(act.tokens ?? {})) movedTotal += BigInt(v);
+  }
+  if (movedTotal !== BigInt(quote.payAmount)) {
+    throw new Error(`Local check refused mismatched intent total ${movedTotal} != ${quote.payAmount}`);
+  }
+
+  const signed = far.signRawPayload(payloadToSign);
+  steps.push({
+    step: "local-sign",
+    label: "Verified & signed intents.far private payment locally on device",
+    ms: signPrepMs,
+    detail: `verifying_contract: intents.far · signer: ${far.account.accountId.slice(0, 10)}…`,
+  });
+  cb.onTraceUpdate([...steps], payloadToSign);
+
+  cb.onWalletAttempted?.(walletIndex);
+  const fill = await client.fill({
+    quoteId: quote.quoteId,
+    recipientW: w.address,
+    signedPaymentIntent: signed,
+    depositAddress: depAddress,
+    userFarId: far.account.accountId,
+  });
+  const mergedSteps = [...steps, ...fill.traceSteps];
+  cb.onTraceUpdate(mergedSteps, payloadToSign);
+
+  const position: PositionRecord = {
+    id: `${fill.fillId}`,
+    chain: token.chain,
+    tokenAddress: token.address,
+    tokenSymbol: token.symbol,
+    decimals: token.decimals,
+    walletIndex,
+    walletAddressW: w.address,
+    walletPublicKeyW: w.publicKey,
+    amountRaw: fill.deliveredAmount,
+    initialAmountRaw: fill.deliveredAmount,
+    usdSpent: usdAmount,
+    initialUsdSpent: usdAmount,
+    buyTxHash: fill.txHash,
+    buyExplorerUrl: fill.explorerUrl,
+    solverChainAddress: fill.solverChainAddress,
+    buyMs: fill.settlementMs,
+    openedAtMs: Date.now(),
+    sold: false,
+    realizedUsd: 0,
+  };
+  cb.onPosition?.(position);
+  return { fill, quote, position, signedPayload: payloadToSign };
+}
+
+export async function executeStealthSplitBuy(params: {
+  readonly session: DemoAuthSession;
+  readonly token: CatalogToken;
+  readonly totalUsd: number;
+  readonly startWalletIndex: number;
+  readonly cb: LiveExecutionCallbacks;
+}): Promise<{ positions: PositionRecord[]; nextIndex: number }> {
+  const maxAllowedSplits = Math.min(3, Math.floor(params.totalUsd / 0.4));
+  if (maxAllowedSplits < 2) {
+    throw new Error("Stealth Split needs at least $0.80 ($0.40 minimum per slice)");
+  }
+  const plan = planStealthSplit({
+    totalAmount: BigInt(Math.round(params.totalUsd * 1_000_000)),
+    minSplits: 2,
+    maxSplits: maxAllowedSplits,
+    minStepDelayMs: 1_500,
+    maxStepDelayMs: 3_500,
+    startWalletIndex: params.startWalletIndex,
+  });
+
+  const positions: PositionRecord[] = [];
+  for (const slice of plan.slices) {
+    if (slice.delayMs > 0) {
+      const waitMs = slice.delayMs - (plan.slices[slice.sliceIndex - 1]?.delayMs ?? 0);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    const sliceUsd = Number(slice.amount) / 1_000_000;
+    if (sliceUsd < 0.15) throw new Error(`Slice USD $${sliceUsd.toFixed(2)} too small`);
+    const res = await executePrivateBuy({
+      session: params.session,
+      token: params.token,
+      usdAmount: sliceUsd,
+      walletIndex: slice.walletIndex,
+      cb: params.cb,
+    });
+    positions.push(res.position);
+  }
+  return { positions, nextIndex: params.startWalletIndex + plan.sliceCount };
+}
+
+export async function executePrivateSell(params: {
+  readonly session: DemoAuthSession;
+  readonly position: PositionRecord;
+  readonly sellAmountRaw?: string;
+  readonly cb: LiveExecutionCallbacks;
+}): Promise<SolverFillResponse> {
+  const { session, position, cb } = params;
+  const amountIn = params.sellAmountRaw ?? position.amountRaw;
+  const rawSell = BigInt(amountIn || "0");
+  const rawAvail = BigInt(position.amountRaw || "0");
+  if (rawSell <= 0n || rawSell > rawAvail) {
+    throw new Error("Sell amount must be positive and within your held balance.");
+  }
+  const root = hexToBytes(session.disposableRootHex);
+  const far = deriveFarAccount(root);
+  const w = deriveFreshWallet(root, position.chain, position.walletIndex);
+  const client = new BlindFillClient({ solverUrl: SOLVER_URL, demoToken: session.sessionToken });
+
+  const steps: TraceStep[] = [];
+  const t0 = performance.now();
+  const prep = await client.prepareSell({
+    chain: position.chain,
+    tokenAddress: position.tokenAddress,
+    amountIn,
+    walletAddressW: w.address,
+    walletPublicKeyW: w.publicKey,
+    slippageBps: 500,
+    userFarId: far.account.accountId,
+  });
+  steps.push({
+    step: "sell-prepare",
+    label: `Solver prepared allowlisted ${position.chain.toUpperCase()} sell`,
+    ms: Math.round(performance.now() - t0),
+    detail: `Expected ~$${prep.expectedOutUsd.toFixed(3)} -> intents.far`,
+  });
+  cb.onTraceUpdate([...steps]);
+
+  const tSign = performance.now();
+  let signedPayload:
+    | { kind: "solana-vtx"; signedTxBase64: string }
+    | { kind: "near-delegate"; delegateActionBase64: string; signature: string }
+    | { kind: "evm-steps"; signedTxsHex: string[] };
+
+  if (prep.signingPayload.kind === "solana-vtx") {
+    signedPayload = {
+      kind: "solana-vtx",
+      signedTxBase64: signSolanaVersionedTx(prep.signingPayload.txBase64, w.address, w.privateKey),
+    };
+  } else if (prep.signingPayload.kind === "near-delegate") {
+    if (prep.signingPayload.receiverId.toLowerCase() !== position.tokenAddress.toLowerCase()) {
+      throw new Error(`Refusing NEAR sell targeting unexpected receiver ${prep.signingPayload.receiverId}`);
+    }
+    if (!prep.signingPayload.actions.length || prep.signingPayload.actions.some((a) => a.methodName !== "ft_transfer_call")) {
+      throw new Error("Refusing NEAR DelegateAction with non-ft_transfer_call action");
+    }
+    const da = signNearDelegateAction(
+      {
+        senderId: w.address,
+        publicKey: w.publicKey,
+        nonce: BigInt(prep.signingPayload.nonce),
+        maxBlockHeight: BigInt(prep.signingPayload.maxBlockHeight),
+        receiverId: prep.signingPayload.receiverId,
+        actions: prep.signingPayload.actions.map((a) => ({
+          methodName: a.methodName,
+          argsJson: a.argsJson,
+          gas: BigInt(a.gas),
+          deposit: BigInt(a.deposit),
+        })),
+      },
+      w.privateKey,
+    );
+    signedPayload = { kind: "near-delegate", ...da };
+  } else {
+    const { chainId, steps: evmSteps } = prep.signingPayload;
+    const expectedChainId = position.chain === "base" ? 8453 : 4663;
+    if (chainId !== expectedChainId || evmSteps.length === 0 || evmSteps.length > 3) {
+      throw new Error(`Refusing EVM sell with unexpected chainId ${chainId} or step count ${evmSteps.length}`);
+    }
+    for (const s of evmSteps) {
+      if (BigInt(s.value) > 100_000_000_000_000n) {
+        throw new Error(`Refusing EVM sell step with unexpectedly large ETH value ${s.value}`);
+      }
+    }
+    signedPayload = {
+      kind: "evm-steps",
+      signedTxsHex: evmSteps.map((s) =>
+        signEvmTransaction(
+          {
+            chainId,
+            nonce: s.nonce,
+            maxPriorityFeePerGas: BigInt(s.maxPriorityFeePerGas),
+            maxFeePerGas: BigInt(s.maxFeePerGas),
+            gasLimit: BigInt(s.gasLimit),
+            to: s.to,
+            value: BigInt(s.value),
+            data: s.data,
+          },
+          w.privateKey,
+        ),
+      ),
+    };
+  }
+
+  steps.push({
+    step: "sell-sign",
+    label: `Signed locally with W_${position.walletIndex}`,
+    ms: Math.round(performance.now() - tSign),
+    detail: `Key ${w.address.slice(0, 12)}… stays strictly in browser memory`,
+  });
+  cb.onTraceUpdate([...steps]);
+
+  const fill = await client.submitSell({
+    quoteId: prep.quoteId,
+    chain: position.chain,
+    userFarId: far.account.accountId,
+    walletAddressW: w.address,
+    signedPayload,
+  });
+  cb.onTraceUpdate([...steps, ...fill.traceSteps]);
+  return fill;
+}
