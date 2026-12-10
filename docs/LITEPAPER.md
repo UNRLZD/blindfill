@@ -125,7 +125,7 @@ Resting custody on any BlindFill Solver is `$0`. Idle USDC stays inside the user
 
 Self-recovery works with zero BlindFill server dependency as long as the user retains their backed-up `deviceRoot`. Calling `scanDerivedWallets` re-derives `W_0 .. W_N` locally and reads public RPCs across every supported chain. If every UNRLZD server goes offline permanently, users recover 100% of token balances directly on-chain (moving tokens out of `W_i` without a Solver requires supplying chain gas on `W_i` unless pre-funded EVM `gasDustWei` already covers the exit).
 
-Two-phase cross-layer settlement creates a real in-flight execution window (`2-5 s` on EVM rollups and Solana, `~7-10 s` on NEAR due to sequential implicit account setup). On a buy, Layer 1 payment finalizes before the target DEX transaction lands in `W_i`. On a sell, `W_i`'s DEX swap sends native proceeds to the Solver before `intents.far` USDC credits. Active swaps are tracked in an ephemeral crash-safe obligation file (`inflight-obligations.json`) holding transient refund fields (`refundToFarId`, `broadcastTxHash`) strictly during the fill window, and the file is unlinked as soon as the swap clears. No permanent `userFarId <-> W_i` log is ever kept. In the Phase 1 non-TEE reference deployment, a crash after `BUY_STARTED` skips blind auto-refund to prevent double-spend and requires operator check of `broadcastTxHash`. Phase 2 adds automated on-chain verification inside hardware enclaves plus bonded Solver Bus settlement.
+Two-phase cross-layer settlement creates a real in-flight execution window (`2-5 s` on EVM rollups and Solana, `~7-10 s` on NEAR due to sequential implicit account setup). On a buy, Layer 1 payment finalizes before the target DEX transaction lands in `W_i`. On a sell, `W_i`'s DEX swap sends native proceeds to the Solver before `intents.far` USDC credits. Active swaps are tracked in an ephemeral crash-safe obligation file (`inflight-obligations.json`) holding transient refund fields (`refundToFarId`, `broadcastTxHash`) strictly during the fill window, and the file is unlinked as soon as the swap clears. No permanent `userFarId <-> W_i` log is ever kept. In the current reference deployment, a crash after `BUY_STARTED` skips blind auto-refund to prevent double-spend and requires operator check of `broadcastTxHash` until an automated post-`BUY_STARTED` on-chain reconciler and bonded Solver Bus settlement ship in Phase 2.
 
 ### 5.2 Hardware Isolation and Remote Attestation (Intel TDX)
 
@@ -135,16 +135,16 @@ Clients enforce hardware checks through `BlindFillClient` (`requireTeeAttestatio
 
 ### 5.3 Threat Matrix
 
-| Adversary / Vector | Protocol Target (Intel TDX + Multi-Solver Bus) | Reference Deployment (Phase 1 Mainnet) | Residual Boundary |
+| Adversary / Vector | Protocol Target (Intel TDX + Multi-Solver Bus) | Reference Deployment (Live Mainnet) | Residual Boundary |
 |---|---|---|---|
 | Public Chain Trackers (Arkham, GMGN, Cielo, Bubblemaps) | Mitigated. Multiple competing Solver float addresses deliver into fresh 0-history `W_i` with zero public link to deposit history or other tokens. | Mitigated mechanically (`Shared Solver -> Fresh W_i`). Initial single-operator reference float has a small crowd until multi-user and multi-Solver volume scales. | Trackers can tag Solver float addresses as BlindFill Solvers (showing BlindFill was used, not who traded). |
 | Timing & Exact-Size Correlation | Pre-funded `intents.far` balance + Stealth Split (2-5 odd-weighted wallets, staggered delays) + concurrent multi-user flow across Solvers. | Pre-funded `intents.far` balance + Stealth Split active on mainnet. | Depositing `$50,000` publicly and buying `$50,000` on a thin pool 4 s later remains correlatable. Traders must pre-fund ahead of execution. |
 | Single-Wallet Entry -> Exit Link | Isolated per token (`W_i` buy/sell unlinked from user treasury and other tokens). Stealth Split spreads exits across separate wallets. | Same. | On-chain AMM trades remain public. BlindFill breaks wallet-to-identity linkage rather than running a dark pool. |
 | NEAR Private Shard Committee & Transport | Direct Solver Bus WS removes HTTP intermediaries. NEAR's permissioned `intents.far` shard committee + SHIELD remain Layer 1 clearing layer. | Permissioned `intents.far` shard committee + SHIELD and 1Click HTTP relay observe Layer 1 transfers. | Compliant confidentiality relies on NEAR's permissioned shard committee rather than trustless L1 zero-knowledge proofs. |
-| Solver Operator / Host Root | Hardware-isolated in reproducible Intel TDX (`dstack`) with KMS key binding, zero mapping logs, and DCAP-verified `report_data`. | Trusted operator host (`mode: "phase1-non-tee"` disclosed on `/v1/attestation`). Root access could read live RAM. Disk `deliveredPositions` keys are HMAC-SHA256 salted. | Hardware-vendor Intel TDX side-channel risks remain standard TEE assumptions. |
-| Solver Compromise (Funds) | Enclave-sealed keys. Host root cannot extract float keys without breaking Intel TDX isolation. | Bounded to Solver working float plus swaps inside the active 2-5 s (or ~7-10 s NEAR) window. Cannot steal resting user `intents.far` cash or tokens in `W_i`. | Destination DEX router bugs remain external smart-contract risk. |
+| Solver Operator / Host Root | Hardware-isolated in reproducible Intel TDX (`dstack`) with KMS key binding, zero mapping logs, and DCAP-verified `report_data`. | Live Phala Cloud Intel TDX enclave (`dstack`, no SSH, private logs, pinned GHCR digest). `/v1/attestation` serves live 5,010-byte DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`) binding `app_cert` SPKI, `solverFarId`, and chain float addresses in `report_data`. Disk `deliveredPositions` keys are HMAC-SHA256 salted. | Hardware-vendor Intel TDX side-channel risks remain standard TEE assumptions. |
+| Solver Compromise (Funds) | Enclave-sealed keys. Host root cannot extract float keys without breaking Intel TDX isolation. | Hardware-isolated Intel TDX enclave with bounded working float and active 2-5 s (or ~7-10 s NEAR) fill window. Cannot steal resting user `intents.far` cash or tokens in `W_i`. Static Rust `solver-rs` remains Phase 2. | Destination DEX router bugs remain external smart-contract risk. |
 | Compliance & Illicit Co-Mingling | Two-layer enforcement: SHIELD screening at `intents.far` shard boundaries + closed-loop HMAC sell provenance + KYT across bonded Solvers. | SHIELD screening at `intents.far` + closed-loop HMAC sell provenance active. | Compliant confidentiality aligned with Privacy Pools' separating equilibrium, not an unscreened mixer. |
-| Network Metadata (IP / RPC) | TLS terminated inside Intel TDX enclave. Optional VPN/Tor or RPC proxy routing for read-only balance checks. | Reverse proxy suppresses request bodies and mapping logs. `/v1/rpc-proxy/:chain` shields read-only RPC calls. | Browser IP reaches the Solver endpoint unless routed through a VPN or privacy proxy. |
+| Network Metadata (IP / RPC) | TLS terminated inside Intel TDX enclave. Optional VPN/Tor or RPC proxy routing for read-only balance checks. | Public HTTPS terminates at Phala TEE Gateway ahead of custom-domain in-enclave ACME TLS (`dstack-ingress`). Enclave binds `app_cert` SPKI in `report_data` and suppresses mapping logs; `/v1/rpc-proxy/:chain` shields read-only RPC calls. | Browser IP reaches the gateway endpoint unless routed through a VPN or privacy proxy. |
 
 ## 6. Ecosystem Architecture: Confidential Solver Slot and Open SDK
 
@@ -168,7 +168,7 @@ Any trading terminal, mobile wallet, Telegram bot, or DEX aggregator can embed p
 
 ### 7.1 Live Mainnet Reference Stack and Methodology
 
-To test every protocol assumption against real liquidity instead of simulations, UNRLZD operates an open-source reference stack (`UNRLZD/blindfill`, live terminal at `confidential.unrealized.trade`) across four initial mainnets: NEAR, Solana, Base (chain ID `8453`), and Robinhood Chain (chain ID `4663`). The reference SDK (`packages/sdk`) compiles to `7.7 KB` gzipped (`21.5 KB` raw ESM), and the reference Solver (`services/solver`) runs in Phase 1 operator mode (`mode: "phase1-non-tee"`, bounded working float, configurable per-invite demo caps, and automated background rebalancing active).
+To test every protocol assumption against real liquidity instead of simulations, UNRLZD operates an open-source reference stack (`UNRLZD/blindfill`, live terminal at `confidential.unrealized.trade`) across four initial mainnets: NEAR, Solana, Base (chain ID `8453`), and Robinhood Chain (chain ID `4663`). The reference SDK (`packages/sdk`) compiles to `7.7 KB` gzipped (`21.5 KB` raw ESM). The reference Solver (`services/solver`) runs live inside an attested Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, no SSH, private logs, public TCB info, pinned GHCR digest, behind Phala's TEE Gateway). Its `GET /v1/attestation` route serves a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`) binding enclave `app_cert` SPKI SHA-256, `solverFarId`, and four chain float addresses into hardware `report_data`, with bounded working float, configurable per-invite demo caps, automated rebalancing, and Layer 1 settlement over 1Click HTTP pending Solver Bus WebSocket slot approval.
 
 All benchmarks below were collected on live production mainnets on December 9, 2026, using two freshly authenticated `raw_ed25519` `intents.far` accounts and newly derived zero-history wallets `W`. Every on-chain buy and sell transaction was verified independently across two separate public RPC providers per chain (`fastnear` + `drpc` on NEAR, `helius` + `publicnode` on Solana, `publicnode` + `mainnet.base.org` on Base, `rpc.mainnet.chain.robinhood.com` + `publicnode` on Robinhood).
 
@@ -208,21 +208,23 @@ Live rebalancing telemetry also measured `1 s` L2-to-L2 float transfers between 
 
 ### 7.4 Protocol Rollout Phases
 
-| Dimension | Phase 1: Reference Mainnet (Live) | Phase 2: Attested Enclave & Solver Slot | Phase 3: Open Multi-Solver Network |
+| Dimension | Phase 1: Reference Mainnet (Live TDX) | Phase 2: Solver Bus & Full Enclave | Phase 3: Open Multi-Solver Network |
 |---|---|---|---|
 | Settlement Transport | `1Click` HTTP (`oneclick-far-http`) | Direct Solver Bus WS (`solver-bus-ws`) | Multi-Solver Bus RFQ & auction competition |
 | Layer 1 Settlement Leg | 2.95 s median (measured, +0.99-1.54 s HTTP setup) | ~0.2-0.4 s (projected direct WS finality) | ~0.2-0.4 s (parallel Solver quotes) |
 | Settlement + Fill (EVM / Sol) | 3.51-4.80 s (sum of measured legs) | 0.76-2.25 s (projected WS + measured chain legs) | Sub-2 s EVM / ~2 s Solana with spread competition |
-| Execution Environment | Hardened operator host (disclosed on `/v1/attestation`) | Reproducible Intel TDX (`dstack` + DCAP `report_data`) | Competing attested TDX Solvers (independent operators) |
-| Liquidity & Chain Reach | 4 reference chains (NEAR, Solana, Base, Robinhood) | Deep native float (`$100K+` target) + automated reconciler | Any network NEAR Intents reaches (35+ chains) |
+| Execution Environment | Live Phala Intel TDX (`dstack`, DCAP Quote v4, pinned GHCR digest, TEE Gateway) | Intel TDX + custom-domain `dstack-ingress` ACME TLS + static Rust `solver-rs` | Competing attested TDX Solvers (independent operators) |
+| Liquidity & Chain Reach | 4 reference chains (NEAR, Solana, Base, Robinhood) | Deep native float (`$100K+` target) + automated post-`BUY_STARTED` reconciler | Any network NEAR Intents reaches (35+ chains) |
 
 ## 8. Verification Artifacts and References
 
-All source code, tests, and mainnet proofs referenced in this paper are publicly inspectable.
+All source code, hardware attestations, tests, and mainnet proofs referenced in this paper are publicly inspectable.
 
 - Live Reference Terminal & POC: `https://confidential.unrealized.trade`
-- Open-Source Repository (MIT / Apache-2.0): `https://github.com/UNRLZD/blindfill`
-- Production Terminal: `https://unrealized.trade`
+- Live Attested Intel TDX Enclave (Phala `dstack`): `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`
+- Live TDX Attestation Endpoint (`/v1/attestation`): `https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network/v1/attestation`
+- Intel TDX Quote v4 MRTD: `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70` | Pinned Reproducible Solver Image (GHCR): `ghcr.io/unrlzd/blindfill-solver@sha256:cd6a74b0a8f8fd0a83bbb60af67273b24a0631181465374078f463ddc4d592bd`
+- Open-Source Repository (MIT / Apache-2.0): `https://github.com/UNRLZD/blindfill` | Production Terminal: `https://unrealized.trade`
 - Solana Buy (`slot 479304613`): `idu7nUoenKQFzTRwZooHJkVvQYZNv3oQdswRbohheQ1JjfwpTw5Tueiox3iMmY9oDc6EGvANb4t66WaZ1GdCxXc`
 - Solana Sell + ATA Close (`slot 479304805`): `2xqeRWt1hpdcEu2d8oPNN3ZRXTGTCRDcqwZxzZTSQXEK9dzVXeWe36hCUV3fmPPe399gqDuYsc8Q1dgCjEhvNjFa`
 - Base Atomic Multicall3 Buy (`block 68046938`): `0x0b4ff720f5abdb70359dd01e11f34209ea9f9920ebffba9b32a709af836e2d16`

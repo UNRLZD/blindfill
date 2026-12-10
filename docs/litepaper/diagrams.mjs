@@ -127,7 +127,7 @@ export function renderFigure1Architecture() {
   <text x="352" y="85" font-family="${SANS}" font-size="8.1" font-weight="600" fill="#0a0a0a">Native Working Float Only: Gas Assets + USDC</text>
   <text x="352" y="99" font-family="${SANS}" font-size="7.9" fill="#4a4a4a">Zero long-tail token inventory · $0 resting custody</text>
   <text x="352" y="113" font-family="${MONO}" font-size="7.3" fill="#4a4a4a">FloatLedger (15 s quote lock) · HMAC sell provenance</text>
-  <text x="352" y="127" font-family="${MONO}" font-size="7.3" fill="#525250">Intel TDX Enclave Target · Phase 1 Ref. Live</text>
+  <text x="352" y="127" font-family="${MONO}" font-size="7.3" fill="#525250">Intel TDX Enclave (Phala dstack) · Attested Live</text>
 
   <!-- Arrow: Solver -> Multi-Chain DEX Plane -->
   <line x1="499" y1="140" x2="499" y2="165" stroke="#0a0a0a" stroke-width="1.15" marker-end="url(#f1-arr)"/>
