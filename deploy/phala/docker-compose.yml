@@ -1,0 +1,107 @@
+# Phala Cloud (dstack) Intel TDX Confidential VM stack for BlindFill Solver.
+#
+# Production reproducible builds:
+#   Pin the exact immutable digest emitted by `.github/workflows/docker.yml`:
+#     image: ghcr.io/unrlzd/blindfill-solver@sha256:<digest-from-ghcr-workflow>
+#   Every change to this file or the pinned digest changes the attested `compose_hash`
+#   and `rtmr3` reported by `GET /v1/attestation` and https://trust.phala.com/app/<appId>.
+
+services:
+  blindfill-solver:
+    # For production verifiable deployments, pin `@sha256:<immutable-digest>` instead of `:latest`.
+    image: ghcr.io/unrlzd/blindfill-solver:latest
+    container_name: blindfill-solver
+    restart: unless-stopped
+    # Bound only to the internal Docker network (not published on public host ports);
+    # `dstack-ingress` terminates TLS inside the enclave and proxies to http://blindfill-solver:8080.
+    expose:
+      - "8080"
+    networks:
+      - blindfill_internal
+    environment:
+      NODE_ENV: production
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      JOURNAL_DIR: /var/lib/blindfill
+      DSTACK_SOCKET_PATH: /var/run/dstack.sock
+      TLS_CERT_PATH: ${TLS_CERT_PATH:-/etc/dstack-tls/live/${DOMAIN:-ct-api.unrealized.trade}/fullchain.pem}
+      TLS_PUBKEY_SHA256: ${TLS_PUBKEY_SHA256:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://confidential.unrealized.trade}
+      ONECLICK_API_KEY: ${ONECLICK_API_KEY}
+      JUPITER_API_KEY: ${JUPITER_API_KEY:-}
+      HELIUS_API_KEY: ${HELIUS_API_KEY:-}
+      CODEX_API_KEY: ${CODEX_API_KEY:-}
+      SOLVER_FAR_SEED_HEX: ${SOLVER_FAR_SEED_HEX}
+      DEMO_MASTER_SECRET: ${DEMO_MASTER_SECRET}
+      DEMO_FAUCET_FAR_SEED_HEX: ${DEMO_FAUCET_FAR_SEED_HEX:-}
+      BLINDFILL_INVITE_CODES: ${BLINDFILL_INVITE_CODES}
+      FOUNDER_ADMIN_TOKEN: ${FOUNDER_ADMIN_TOKEN:-}
+      DEMO_MODE_ONLY: ${DEMO_MODE_ONLY:-true}
+      DEMO_MAX_SESSION_USD: ${DEMO_MAX_SESSION_USD:-10}
+      DEMO_MAX_SWAP_USD: ${DEMO_MAX_SWAP_USD:-2}
+      DEMO_MAX_SWAPS_PER_HOUR: ${DEMO_MAX_SWAPS_PER_HOUR:-30}
+      NEAR_FLOAT_ACCOUNT_ID: ${NEAR_FLOAT_ACCOUNT_ID:-}
+      NEAR_FLOAT_PRIVATE_KEY: ${NEAR_FLOAT_PRIVATE_KEY:-}
+      SOL_FLOAT_JSON: ${SOL_FLOAT_JSON:-}
+      BASE_FLOAT_HEX: ${BASE_FLOAT_HEX:-}
+      HOOD_FLOAT_HEX: ${HOOD_FLOAT_HEX:-}
+      REBALANCE_ENABLED: ${REBALANCE_ENABLED:-false}
+      REBALANCE_POLL_MS: ${REBALANCE_POLL_MS:-45000}
+      REBALANCE_LOW_WATERMARK_USD: ${REBALANCE_LOW_WATERMARK_USD:-14}
+      REBALANCE_TARGET_USD: ${REBALANCE_TARGET_USD:-28}
+      REBALANCE_MIN_CHUNK_USD: ${REBALANCE_MIN_CHUNK_USD:-10}
+      REBALANCE_MAX_CHUNK_USD: ${REBALANCE_MAX_CHUNK_USD:-25}
+      REBALANCE_MIN_SOLVER_USDC_RESERVE_USD: ${REBALANCE_MIN_SOLVER_USDC_RESERVE_USD:-12}
+      REBALANCE_COOLDOWN_MS: ${REBALANCE_COOLDOWN_MS:-180000}
+      REBALANCE_MAX_DAILY_USD: ${REBALANCE_MAX_DAILY_USD:-150}
+    volumes:
+      - /var/run/dstack.sock:/var/run/dstack.sock
+      - solver_journal:/var/lib/blindfill
+      - dstack_tls:/etc/dstack-tls:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8080/healthz').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  # Optional in-enclave TLS termination via Cloudflare DNS-01 ACME (`dstack-ingress`).
+  # Omit this service if terminating TLS via Phala's default gateway and provide TLS_PUBKEY_SHA256 instead.
+  dstack-ingress:
+    image: dstacktee/dstack-ingress:2.8
+    container_name: blindfill-dstack-ingress
+    restart: unless-stopped
+    depends_on:
+      blindfill-solver:
+        condition: service_healthy
+    ports:
+      - "443:443"
+    networks:
+      - blindfill_internal
+    environment:
+      DNS_PROVIDER: cloudflare
+      DOMAIN: ${DOMAIN:-ct-api.unrealized.trade}
+      TARGET_ENDPOINT: http://blindfill-solver:8080
+      CF_API_TOKEN: ${CF_API_TOKEN}
+      CLOUDFLARE_API_TOKEN: ${CF_API_TOKEN}
+      CF_ZONE_ID: ${CF_ZONE_ID}
+      CERTBOT_EMAIL: ${CERTBOT_EMAIL:-ops@unrealized.trade}
+      GATEWAY_DOMAIN: ${GATEWAY_DOMAIN:-_.dstack-prod5.phala.network}
+      SET_CAA: "true"
+    volumes:
+      - /var/run/dstack.sock:/var/run/dstack.sock
+      - dstack_tls:/etc/letsencrypt
+
+networks:
+  blindfill_internal:
+    driver: bridge
+
+volumes:
+  solver_journal:
+  dstack_tls:

@@ -167,6 +167,10 @@ export interface AttestationReport {
   readonly reportDataHex: string | null;
   readonly tlsPubkeySha256: string | null;
   readonly rawQuoteHex?: string | null;
+  readonly appId?: string | null;
+  readonly composeHash?: string | null;
+  readonly verificationUrl?: string | null;
+  readonly rtmrs?: Readonly<Record<string, string>> | null;
   readonly solverFarId: string;
   readonly chainAddresses: Readonly<Record<ChainId, string>>;
   readonly disclosure: string;

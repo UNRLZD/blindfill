@@ -19,6 +19,7 @@
   },
   "dependencies": {
     "@noble/curves": "^2.0.0",
+    "@phala/dstack-sdk": "^0.6.0",
     "@solana/spl-token": "0.4.13",
     "@solana/web3.js": "1.98.4",
     "@unrlzd/blindfill": "workspace:*",

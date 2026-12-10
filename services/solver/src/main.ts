@@ -12,6 +12,7 @@ import { FloatLedger } from "./ledger/float-ledger.js";
 import { AsyncKeyedMutex } from "./fs-atomic.js";
 import { AutoRebalancer } from "./rebalancer/auto-rebalancer.js";
 import { createSolverServer } from "./server.js";
+import { DstackAttestationProvider } from "./tee/dstack.js";
 import { fetchTokenCandles } from "./candles.js";
 import { getLiveTokenCatalog } from "./tokens.js";
 import { OneClickFarTransport } from "./settlement/oneclick-far.js";
@@ -128,6 +129,7 @@ async function main() {
     chainMutex,
   });
 
+  const attestationProvider = new DstackAttestationProvider();
   const { server, refreshFloats } = createSolverServer({
     config,
     oneClickApiKey: secrets.oneClickApiKey,
@@ -143,6 +145,7 @@ async function main() {
     executors,
     chainMutex,
     autoRebalancer,
+    attestationProvider,
   });
 
   await refreshFloats();
@@ -169,6 +172,7 @@ async function main() {
         solverFarId: settlement.getSolverFarId(),
         chains: Object.keys(executors),
         rebalanceEnabled: config.rebalance.enabled,
+        teeMode: attestationProvider.isAvailable() ? "phase2-intel-tdx" : "phase1-non-tee",
       }),
     );
     // Gently pre-warm catalog + 15m candles for top curated tokens (staggered 2.5s apart to respect GeckoTerminal 30 rpm)

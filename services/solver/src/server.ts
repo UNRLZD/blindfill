@@ -5,6 +5,7 @@ import {
   b58Decode,
   encodePayloadBytes,
   verifyTransferIntentPayload,
+  type AttestationReport,
   type ChainId,
   type SignedFarIntent,
   type SolverFillRequest,
@@ -35,7 +36,7 @@ import { fetchRebalanceQuotes } from "./rebalancer/loop.js";
 import type { AutoRebalancerStatus } from "./rebalancer/auto-rebalancer.js";
 import { OneClickFarTransport, type JournalObligation } from "./settlement/oneclick-far.js";
 import type { SettlementTransport } from "./settlement/interface.js";
-import { buildAttestationReport } from "./tee/attestation.js";
+import { DstackAttestationProvider, type AttestationRequestParams } from "./tee/dstack.js";
 import { getLiveTokenCatalog, type CatalogToken } from "./tokens.js";
 
 const MIN_SELL_USD = 0.05;
@@ -82,6 +83,9 @@ export interface SolverDependencies {
   readonly autoRebalancer?: {
     triggerCheck(chain?: ChainId): Promise<void>;
     getStatus(): AutoRebalancerStatus;
+  };
+  readonly attestationProvider?: {
+    getAttestation(params: AttestationRequestParams): Promise<AttestationReport>;
   };
 }
 
@@ -154,6 +158,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
   const activeStreams = new Set<() => void>();
   const activeStreamsByIp = new Map<string, number>();
   const chainMutex = deps.chainMutex ?? new AsyncKeyedMutex();
+  const attestationProvider = deps.attestationProvider ?? new DstackAttestationProvider();
   const { config, ledger, demoGuard, settlement, executors } = deps;
 
   async function buildStreamFrame(tok: CatalogToken, tf: CandleTf) {
@@ -275,16 +280,17 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           base: executors.base?.getSolverAddress() ?? "",
           robinhood: executors.robinhood?.getSolverAddress() ?? "",
         };
-        sendJson(
-          res,
-          200,
-          buildAttestationReport({
-            mode: "phase1-non-tee",
+        try {
+          const report = await attestationProvider.getAttestation({
             solverFarId: settlement.getSolverFarId(),
             chainAddresses: chainAddrs,
-          }),
-          cors,
-        );
+          });
+          sendJson(res, 200, report, cors);
+        } catch (e) {
+          const code = (e as NodeJS.ErrnoException)?.code ?? "ATTESTATION_ERROR";
+          logEvent(50, "attestation failed", { code });
+          sendJson(res, 503, { error: "Attestation temporarily unavailable" }, cors);
+        }
         return;
       }
 
