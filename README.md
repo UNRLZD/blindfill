@@ -1,68 +1,61 @@
 # BlindFill
 
-BlindFill executes spot buys and sells across NEAR, Solana, Base, and Robinhood Chain without linking the buyer's funding account to the receiving wallet on public blockchains.
+BlindFill is a confidential multi-chain spot execution protocol that separates private, compliant cash clearing on NEAR Confidential Intents (`intents.far`) from public DEX execution through competitive, stateless Fast-Fill Solvers.
 
-The protocol splits execution into two layers. Layer 1 holds private USDC inside NEAR Confidential Intents (`intents.far`) under device-local `raw_ed25519` keys. Layer 2 runs native-float Fast-Fill Solvers that receive payment inside `intents.far`, swap native inventory on the target chain's DEX, and deliver tokens into a fresh deterministic wallet `W_i` derived on the user's device. On-chain observers see a swap from the Solver's public float into an address with zero prior history and no link back to the user's deposit or other positions.
+A trader keeps one private stablecoin balance inside `intents.far` under device-local `raw_ed25519` keys. On a buy, Layer 1 private payment finalizes with `$0.000` fee and zero public transactions on NEAR mainnet. A stateless Solver then spends its own native chain float on the target DEX and sends swap output into a fresh, zero-history wallet `W_i` derived on the user's device. Because cash clearing runs on NEAR Intents, one private balance reaches any network NEAR Intents connects (over 35 chains across SVM, EVM, NEAR, and other ecosystems as Solvers attach chain executors). Solvers hold `$0` in resting user funds and hold zero long-tail token inventory.
 
-Live app: [confidential.unrealized.trade](https://confidential.unrealized.trade). Litepaper: [docs/BlindFill-Litepaper.pdf](docs/BlindFill-Litepaper.pdf). Updates: [@UNRLZDtrade](https://x.com/UNRLZDtrade).
+[Live Reference Terminal](https://confidential.unrealized.trade) | [Protocol Litepaper (PDF)](docs/BlindFill-Litepaper.pdf) | [Litepaper (Markdown)](docs/LITEPAPER.md) | [Updates (@UNRLZDtrade)](https://x.com/UNRLZDtrade) | [Contact](https://t.me/cudam321)
 
-## Execution Flow
+## Protocol Architecture
 
 ```text
   User Device (@unrlzd/blindfill)
-    |
-    |  1. Derives intents.far key + fresh destination wallet W_i locally
-    |  2. Signs raw_ed25519 transfer intent after local payload verification
+    |  Local SLIP-0010 / BIP-32 derivation from deviceRoot
+    |  Independent quote price check + payload verification before signing
     v
   Layer 1: NEAR Confidential Intents (intents.far)
-    |
-    |  3. Private USDC moves from user to Solver (0 public txs, $0.000 fee)
+    |  Private compliant clearing ($0.000 fee, 0 public mainnet trace)
+    |  Pluggable PrivacyRail interface (SHIELD compliance screening)
     v
-  Layer 2: BlindFill Solver (services/solver)
-    |
-    |  4. Waits for intents.far finality, pins reserved native float via FloatLedger
-    |  5. Executes native DEX swap (Rhea / Jupiter Swap v2 / Relay + Multicall3)
+  Layer 2: Competitive Stateless Fast-Fill Solvers
+    |  Native gas float + intents.far USDC only (zero long-tail inventory)
+    |  Atomic FloatLedger locking, AutoRebalancer, Intel TDX enclave target
     v
-  Target Chain DEX  --->  Fresh Wallet W_i (user-owned, zero prior history)
+  Any Supported Chain DEX (SVM / EVM / NEAR / 35+ Chains)
+    |  Public swap from Solver float straight to recipient W_i
+    v
+  Fresh Zero-History Wallet W_i (user-owned)
+       Deterministic device keys + direct public RPC self-recovery
 ```
 
-Sells run in reverse. The Solver builds an unsigned exit transaction (NEP-366 `DelegateAction` on NEAR, fee-sponsored `VersionedTransaction` on Solana, or EIP-1559 steps on Base and Robinhood). The user signs locally with `W_i`, and the Solver credits net USDC proceeds back into the user's `intents.far` account.
+Public block explorers record one event: a shared Solver address swaps native float on a public DEX and sends tokens to an address with zero prior history. No on-chain edge connects `W_i` to the trader's `intents.far` balance, deposit source, or other token wallets.
 
-## Repository Layout
+Sells run in reverse with closed-loop HMAC provenance. The Solver confirms that `W_i` received the tokens from a prior BlindFill fill and builds an unsigned exit transaction (NEP-366 `DelegateAction` on NEAR with zero gas paid by `W_i`, a fee-sponsored versioned swap on Solana that reclaims ATA and PumpSwap rent, or EIP-1559 steps on EVM chains paid by pre-funded `gasDustWei`). The user signs locally with `W_i`, and net USDC credits back to the user's `intents.far` account. For larger entries on thin pools, `planStealthSplit` breaks a buy across 2 to 5 fresh wallets with odd basis-point weights and random block delays.
+
+## Repository and Language Strategy
 
 | Path | Role |
 | --- | --- |
-| [`packages/sdk`](packages/sdk) | `@unrlzd/blindfill` browser and Node SDK (`7.7 KB` gzipped, `@noble/curves` and `@noble/hashes` only) |
-| [`services/solver`](services/solver) | Fast-Fill Solver HTTP daemon, native chain executors, `FloatLedger`, `AutoRebalancer`, and `SettlementTransport` |
-| [`apps/poc`](apps/poc) | Web terminal and protocol inspector deployed at `confidential.unrealized.trade` |
-| [`deploy/hetzner`](deploy/hetzner) | Docker Compose stack and Caddy reverse proxy config for the Solver host |
-| `docs/` | Protocol litepaper (`BlindFill-Litepaper.pdf`) |
+| [`packages/sdk`](packages/sdk) | `@unrlzd/blindfill` ESM SDK (`7.7 KB` gzipped, `@noble/curves` and `@noble/hashes` only) |
+| [`services/solver`](services/solver) | Reference Fast-Fill Solver daemon, VM executors, `FloatLedger`, `AutoRebalancer`, and `SettlementTransport` |
+| [`apps/poc`](apps/poc) | Web terminal and protocol inspector running at `confidential.unrealized.trade` |
+| [`deploy/`](deploy) | Docker Compose stack and reverse proxy configuration (`deploy/hetzner`) |
+| [`docs/`](docs) | Protocol litepaper (`BlindFill-Litepaper.pdf`, `LITEPAPER.md`) |
 
-## Verified Mainnet Measurements
-
-The numbers below come from live mainnet execution and `pnpm size-check` against this repository.
-
-| Metric | Measured Result | Notes |
-| --- | --- | --- |
-| `intents.far` private transfer | `2.95 s` median | `$0.000` protocol fee, `0` public NEAR transactions |
-| Base (8453) fill | `0.56 s` | Single `Multicall3.aggregate3Value` tx (swap + sell gas dust) |
-| Robinhood Chain (4663) fill | `1.45 s` | Single `Multicall3.aggregate3Value` tx (swap + sell gas dust) |
-| Solana fill | `1.85 s` | Jupiter Swap v2 + dual RPC/Jito broadcast, `<= 1232 B` V0 tx |
-| NEAR fill | `7.25 s` | Implicit account init, NEP-145 `storage_deposit`, and Rhea swap |
-| `@unrlzd/blindfill` bundle | `7.7 KB` gzipped | `21.5 KB` raw ESM (`pnpm size-check` enforces `< 100 KB`) |
+`@unrlzd/blindfill` (`7.7 KB` gzipped ESM, with `@noble/curves` and `@noble/hashes` as its only runtime dependencies) and `apps/poc` are written in TypeScript so trading terminals, browser wallets, and bots can import the SDK directly without WASM wrappers or native bindings. `services/solver` runs as the TypeScript reference implementation today because end-to-end swap time is dominated by external DEX routing and RPC network I/O. A native static Rust enclave binary (`solver-rs`, using `zeroize` for secret wiping and a minimal reproducible Intel TDX build footprint) is planned alongside direct Solver Bus WebSocket activation.
 
 ## Quickstart
 
-This workspace requires Node `>= 24` and pnpm `>= 10`. Run the install and full check suite from the repository root:
+This workspace requires Node `>= 24` and pnpm `>= 10`. Install dependencies and run the full build, typecheck, test, and bundle-size verification from the repository root:
 
 ```bash
 pnpm install
 pnpm check
 ```
 
-That single command builds all workspace packages, runs TypeScript typechecking, executes the Vitest suites across `packages/sdk`, `services/solver`, and `apps/poc`, and verifies the SDK gzipped bundle limit.
+### Minimal `@unrlzd/blindfill` SDK Example
 
-### Minimal SDK Example
+Integrators can embed private multi-chain spot execution and attach an optional Builder Code fee (`builderFeeBps`, capped at `100 bps`) with one package:
 
 ```ts
 import {
@@ -112,22 +105,46 @@ if (quote.unsignedPaymentPayload && quote.depositAddress) {
 }
 ```
 
-Read [packages/sdk/README.md](packages/sdk/README.md) for the full SDK API, [ARCHITECTURE.md](ARCHITECTURE.md) for wire protocol and executor internals, and [services/solver/README.md](services/solver/README.md) for operator setup.
+Full module documentation lives in [packages/sdk/README.md](packages/sdk/README.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [services/solver/README.md](services/solver/README.md).
 
-## Security and Deployment Status
+## Reference Implementation, Mainnet Telemetry, and Rollout Phases
 
-BlindFill keeps `$0` in resting custody. Idle USDC stays in the user's self-custodial `intents.far` account and withdraws directly through NEAR Intents without UNRLZD. Filled tokens land in device-derived wallets `W_i` whose keys live on the user's device, and `scanDerivedWallets` scans `W_i` balances directly against public chain RPCs even if every BlindFill server goes offline (moving tokens out of `W_i` without the Solver requires native chain gas on `W_i`).
+### Live Four-Chain Reference Stack
 
-Cross-layer settlement runs in two phases: Layer 1 private payment finalizes first, and then the Layer 2 DEX fill executes. That creates an in-flight window of 2 to 5 seconds on Base, Robinhood, and Solana, and ~7 to 10 seconds on NEAR because of sequential implicit account setup. During that window, `OneClickFarTransport` writes transient refund fields (`refundToFarId` and `broadcastTxHash`) to `inflight-obligations.json` and unlinks the file immediately once cleared. Pre-broadcast failures refund automatically on restart, while Phase 1 skips blind auto-refunds after `BUY_STARTED` (requiring operator reconciliation if the host crashes mid-broadcast so fills are never double-spent).
+UNRLZD runs an open-source reference stack on mainnet across four initial networks: NEAR, Solana, Base (chain ID `8453`), and Robinhood Chain (chain ID `4663`). Benchmarks below come from live mainnet execution on December 9, 2026, checked across two independent public RPC providers per chain, plus `pnpm size-check` on this repository.
 
-Current mainnet status and the planned hardware upgrade are separate phases.
+| Metric | Measured Mainnet Result | Details |
+| --- | --- | --- |
+| `intents.far` private transfer | `2.95 s` median (`2,951 ms`) | `$0.000` fee, `0` public NEAR txs, public `intents.near` balance `["0"]` |
+| Base (`8453`) round-trip (`NOICE`) | `0.56 s` buy / `1.14 s` sell | `$0.0056` chain fee, single `Multicall3.aggregate3Value` (swap + sell dust) |
+| Robinhood (`4663`) round-trip (`CASHCAT`) | `1.45 s` buy / `2.70 s` sell | `$0.0193` chain fee, single `Multicall3.aggregate3Value` (swap + sell dust) |
+| Solana round-trip (`Token-2022`) | `1.85 s` buy / `1.83 s` sell | `$0.0028` chain fee, Jupiter Swap v2 `<= 1,232 B` V0 tx, `0 SOL` / `0 ATAs` on full exit |
+| NEAR round-trip (`nene-2250`) | `7.25 s` buy / `FINAL` sell | `$0.0410` total chain fee incl. account init, NEP-366 sell (`0` gas paid by `W_i`) |
+| `@unrlzd/blindfill` bundle | `7.7 KB` gzipped | `21.5 KB` raw ESM (`pnpm size-check` enforces `< 100 KB`) |
 
-In Phase 1 (live now on mainnet), the Solver runs on a bounded operator host (`mode: "phase1-non-tee"` in `GET /v1/attestation`) with configurable per-invite demo caps (`DEMO_MAX_SESSION_USD`, `DEMO_MAX_SWAP_USD`, `DEMO_MAX_SWAPS_PER_HOUR`) and settles Layer 1 transfers over `OneClickFarTransport` (1Click HTTP). No permanent `userFarId` to `W_i` mapping is logged or stored; `inflight-obligations.json` keeps transient refund fields strictly while an execution is active, though the host operator can observe active requests in memory.
+### Rollout Phases
 
-In Phase 2 (planned), the Solver moves to reproducible Intel TDX enclave builds (`dstack`) that bind TLS public keys, `solverFarId`, and chain float addresses into hardware `report_data`. Clients verify that report with `verifyTdxAttestation` plus a hardware DCAP `tdxQuoteVerifier`, and Layer 1 settlement upgrades from HTTP `1Click` to `SolverBusWsTransport` once a NEAR Confidential Solver Slot is granted.
+| Dimension | Phase 1: Reference Mainnet (Live) | Phase 2: Attested Enclave and Solver Slot | Phase 3: Open Multi-Solver Network |
+| --- | --- | --- | --- |
+| Settlement transport | 1Click HTTP (`OneClickFarTransport`) | Direct Solver Bus WS (`SolverBusWsTransport`) | Multi-Solver Bus RFQ and auction competition |
+| Layer 1 settlement leg | `2.95 s` median (+`0.99-1.54 s` HTTP setup) | `~0.2-0.4 s` projected direct WS finality | `~0.2-0.4 s` parallel Solver quotes |
+| Execution host | Hardened operator host (`phase1-non-tee`) | Reproducible Intel TDX (`dstack` + DCAP `report_data`) | Independent attested TDX Solvers |
+| Chain reach | 4 reference chains (NEAR, Solana, Base, Robinhood) | Deep native float + automated rebalancing | Any chain NEAR Intents connects (35+ chains) |
 
-Security reports follow the process in [SECURITY.md](SECURITY.md).
+### Custody Boundaries and Security Disclosure
+
+Resting custody on every BlindFill Solver is `$0`. Idle USDC stays in the trader's `intents.far` account under device-local keys and withdraws directly through NEAR Intents without UNRLZD. Bought tokens sit in device-derived wallets `W_i`. As long as the user holds their backed-up `deviceRoot`, calling `scanDerivedWallets` re-derives `W_0 .. W_N` locally and reads public RPCs across supported chains even if every UNRLZD server stops operating (moving tokens out of `W_i` without a Solver requires native gas on `W_i` unless pre-funded EVM `gasDustWei` covers the exit).
+
+Two-phase cross-layer settlement introduces an active in-flight window of `2-5 s` on EVM rollups and Solana, and `~7-10 s` on NEAR because of sequential implicit account setup. During that window, the Solver writes transient refund fields (`refundToFarId` and `broadcastTxHash`) to `inflight-obligations.json` and unlinks the file as soon as the fill clears. No permanent `userFarId` to `W_i` mapping log is kept. Pre-broadcast crashes refund automatically on restart. In Phase 1, crashes after `BUY_STARTED` skip blind auto-refunds so fills are never double-spent and require operator check of `broadcastTxHash`.
+
+Current mainnet deployment and hardware isolation are separated explicitly:
+
+- Phase 1 (live now): The reference Solver runs on an operator host disclosed as `mode: "phase1-non-tee"` on `GET /v1/attestation`, with bounded working float, configurable per-invite demo caps (`DEMO_MAX_SESSION_USD`, `DEMO_MAX_SWAP_USD`, `DEMO_MAX_SWAPS_PER_HOUR`), and background `AutoRebalancer` sweeps. Layer 1 transfers settle over `OneClickFarTransport`, so the permissioned `intents.far` shard committee, SHIELD screening, and the 1Click HTTP relay observe Layer 1 transfers, and root access on the operator host could inspect active requests in RAM.
+- Phase 2 (planned): Solvers move into reproducible Intel TDX enclaves (`dstack`) that seal float keys with KMS and bind TLS public key hashes, `solverFarId`, and canonical chain float addresses inside hardware `report_data`. Clients enforce hardware verification via `BlindFillClient` (`requireTeeAttestation: true`) using `verifyTdxAttestation` paired with a DCAP `tdxQuoteVerifier`, while Layer 1 upgrades to direct `SolverBusWsTransport` once a NEAR Confidential Solver Slot is active.
+- Phase 3 (target): Multiple independent attested TDX Solvers compete on the Solver Bus across any chain NEAR Intents connects, compressing spreads and distributing public fills across distinct Solver float addresses.
+
+Vulnerability reports follow [SECURITY.md](SECURITY.md).
 
 ## License
 
-This repository is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), with zero GPL-3.0 dependencies.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), with zero GPL-3.0 dependencies.
