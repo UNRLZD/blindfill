@@ -1,13 +1,14 @@
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { Keypair, TransactionInstruction, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { parseTransaction } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { KeyPair, KeyPairSigner, actions as nearActions, buildDelegateAction, encodeDelegateAction } from "near-api-js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DemoGuard } from "./demo-guard.js";
 import { EvmExecutor } from "./executors/evm.js";
 import {
@@ -2285,7 +2286,7 @@ describe("@unrlzd/blindfill-solver", () => {
         const goodRes = await fetch(`${base}/v1/logo-proxy?url=${encodeURIComponent("https://cdn.example.com/rhea.png")}`);
         expect(goodRes.status).toBe(200);
         expect(goodRes.headers.get("access-control-allow-origin")).toBe("*");
-        expect(goodRes.headers.get("cache-control")).toBe("public, max-age=3600");
+        expect(goodRes.headers.get("cache-control")).toBe("public, max-age=86400, immutable");
         expect(goodRes.headers.get("content-type")).toBe("image/png");
         expect(Buffer.from(await goodRes.arrayBuffer()).equals(pngBytes)).toBe(true);
       } finally {
@@ -3310,5 +3311,387 @@ describe("@unrlzd/blindfill-solver", () => {
     expect(r5.skippedOptionalPost).toBe(true);
     expect(r5.tier.label).toBe("tier1:max40");
     expect(r5.rawLen).toBe(1200);
+  });
+
+  it("sets 65s Keep-Alive timeouts and gzip-compresses JSON responses >= 1024B with Vary: Accept-Encoding", async () => {
+    resetTokenCatalogCaches();
+    resetMarketDataCaches();
+    await getLiveTokenCatalog(undefined, async () => new Response("{}", { status: 503 }));
+
+    const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: "demo-123" });
+    const { server } = createSolverServer({
+      config,
+      oneClickApiKey: "fake",
+      demoModeOnly: true,
+      settlement: {
+        mode: "oneclick-far-http",
+        getSolverFarId: () => "a".repeat(64),
+        submitUserPayment: async () => ({ intentId: "i1", ackMs: 10 }),
+        waitForFinality: async () => ({ intentId: "i1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+        creditUserPrivateBalance: async () => ({ intentId: "c1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+      },
+      ledger: new FloatLedger(),
+      demoGuard: new DemoGuard({ masterSecret: "s", inviteCodes: config.inviteCodes }),
+      executors: {},
+    });
+
+    expect(server.keepAliveTimeout).toBe(65_000);
+    expect(server.headersTimeout).toBe(66_000);
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+
+    const rawGet = (path: string, headers: Record<string, string>) =>
+      new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>((resolve, reject) => {
+        const req = httpRequest({ host: "127.0.0.1", port, path, method: "GET", headers }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    try {
+      // Large payload (/v1/tokens > 1024B) with Accept-Encoding: gzip -> valid gzip + Vary: Origin, Accept-Encoding
+      const gzRes = await rawGet("/v1/tokens", {
+        "accept-encoding": "br, gzip, deflate",
+        origin: "http://localhost:5173",
+      });
+      expect(gzRes.status).toBe(200);
+      expect(gzRes.headers["content-encoding"]).toBe("gzip");
+      expect(String(gzRes.headers.vary)).toContain("Origin");
+      expect(String(gzRes.headers.vary)).toContain("Accept-Encoding");
+      // Verify gzip magic bytes and valid decompressed JSON
+      expect(gzRes.body[0]).toBe(0x1f);
+      expect(gzRes.body[1]).toBe(0x8b);
+      const decoded = gunzipSync(gzRes.body);
+      expect(decoded.length).toBeGreaterThanOrEqual(1024);
+      expect(gzRes.body.length).toBeLessThan(decoded.length);
+      const parsed = JSON.parse(decoded.toString("utf8")) as { tokens: CatalogToken[] };
+      expect(parsed.tokens.length).toBeGreaterThan(0);
+
+      // Large payload without gzip -> uncompressed JSON + Vary: Accept-Encoding
+      const plainRes = await rawGet("/v1/tokens", { "accept-encoding": "identity" });
+      expect(plainRes.status).toBe(200);
+      expect(plainRes.headers["content-encoding"]).toBeUndefined();
+      expect(String(plainRes.headers.vary)).toContain("Accept-Encoding");
+      expect(JSON.parse(plainRes.body.toString("utf8"))).toEqual(parsed);
+
+      // Small payload (/healthz < 1024B) with Accept-Encoding: gzip -> stays uncompressed
+      const smallRes = await rawGet("/healthz", { "accept-encoding": "gzip" });
+      expect(smallRes.status).toBe(200);
+      expect(smallRes.body.length).toBeLessThan(1024);
+      expect(smallRes.headers["content-encoding"]).toBeUndefined();
+    } finally {
+      server.close();
+      resetTokenCatalogCaches();
+      resetMarketDataCaches();
+    }
+  });
+
+  it("getLiveTokenCatalog returns stale cache immediately while refreshing in background (deduplicated)", async () => {
+    resetTokenCatalogCaches();
+    resetMarketDataCaches();
+
+    let nowMs = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    let trendingCalls = 0;
+    const makeTrendingResponse = (priceUsd: number) =>
+      new Response(
+        JSON.stringify({
+          upsert: [
+            {
+              id: "token.rhealab.near",
+              symbol: "RHEA",
+              priceUsd,
+              liquidityUsd: 600_000,
+              vol24hUsd: 50_000,
+              mcapUsd: 25_000_000,
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+
+    try {
+      // 1) Cold boot: awaits upstream fetch synchronously
+      const initial = await getLiveTokenCatalog(undefined, async (input) => {
+        if (String(input).includes("api.unrealized.trade/v1/trending")) {
+          trendingCalls += 1;
+          return makeTrendingResponse(0.025);
+        }
+        return new Response("{}", { status: 503 });
+      });
+      expect(trendingCalls).toBe(1);
+      expect(initial.find((t) => t.symbol === "RHEA")?.priceUsd).toBeCloseTo(0.025, 6);
+
+      // 2) Expire 20s TTL: next calls return stale 0.025 IMMEDIATELY while triggering a SINGLE background refresh
+      nowMs += 25_000;
+      let resolveRefresh!: () => void;
+      const refreshGate = new Promise<void>((r) => {
+        resolveRefresh = r;
+      });
+      let bgTrendingCalls = 0;
+      const slowFetch: typeof fetch = async (input) => {
+        if (String(input).includes("api.unrealized.trade/v1/trending")) {
+          bgTrendingCalls += 1;
+          await refreshGate;
+          return makeTrendingResponse(0.099);
+        }
+        return new Response("{}", { status: 503 });
+      };
+
+      const stale1 = await getLiveTokenCatalog(undefined, slowFetch);
+      const stale2 = await getLiveTokenCatalog(undefined, slowFetch);
+      // Both returned immediately before refreshGate resolved, with only 1 deduplicated background fetch
+      expect(stale1.find((t) => t.symbol === "RHEA")?.priceUsd).toBeCloseTo(0.025, 6);
+      expect(stale2.find((t) => t.symbol === "RHEA")?.priceUsd).toBeCloseTo(0.025, 6);
+      expect(bgTrendingCalls).toBe(1);
+
+      // Finish background refresh and confirm subsequent read gets fresh 0.099
+      resolveRefresh();
+      await new Promise((r) => setTimeout(r, 25));
+      const fresh = await getLiveTokenCatalog(undefined, slowFetch);
+      expect(fresh.find((t) => t.symbol === "RHEA")?.priceUsd).toBeCloseTo(0.099, 6);
+      expect(bgTrendingCalls).toBe(1);
+
+      // 3) Background error when stale: never rejects caller or crashes process, and allows next retry
+      nowMs += 25_000;
+      const failingFetch: typeof fetch = async () => {
+        throw new Error("simulated network outage");
+      };
+      const staleOnErr = await getLiveTokenCatalog(undefined, failingFetch);
+      expect(staleOnErr.find((t) => t.symbol === "RHEA")?.priceUsd).toBeCloseTo(0.099, 6);
+      await new Promise((r) => setTimeout(r, 15));
+    } finally {
+      nowSpy.mockRestore();
+      resetTokenCatalogCaches();
+      resetMarketDataCaches();
+    }
+  });
+
+  it("SolanaExecutor caches mint program, verifies buys via fast getSignatureStatuses (rejecting st.err != null), and fails over to backup RPC", async () => {
+    const floatKp = Keypair.generate();
+    const wKp = Keypair.generate();
+    const mint = Keypair.generate().publicKey;
+    const dummyTargetProg = Keypair.generate().publicKey;
+    const wAta = getAssociatedTokenAddressSync(mint, wKp.publicKey, true, TOKEN_PROGRAM_ID);
+    const boughtTokens = 5_000_000n;
+    const ataRent = 2_039_280;
+
+    let wAtaBal = 0n;
+    let mintAccountInfoCalls = 0;
+    let primaryGetTxCalls = 0;
+    let primarySigStatusCalls = 0;
+    let backupSigStatusCalls = 0;
+    let primaryPostBuyAtaCalls = 0;
+    let backupAtaAccountInfoCalls = 0;
+    let inPostBuyPhase = false;
+    let primaryPostBuyAtaFails = false;
+    let primarySigStatusBehavior: "ok" | "fail_on_verify" | "transport_err_on_verify" = "ok";
+
+    const encodeTokenAccount = (amount: bigint): string => {
+      const buf = Buffer.alloc(165);
+      mint.toBuffer().copy(buf, 0);
+      wKp.publicKey.toBuffer().copy(buf, 32);
+      buf.writeBigUInt64LE(amount, 64);
+      buf[108] = 1;
+      return buf.toString("base64");
+    };
+
+    const makeRpcHandler = (isBackup: boolean) => async (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string; params?: unknown[] };
+      const sendOk = (result: unknown) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+      };
+
+      if (body.method === "getAccountInfo") {
+        const pub = String(body.params?.[0] ?? "");
+        if (pub === mint.toBase58()) {
+          mintAccountInfoCalls += 1;
+          sendOk({
+            context: { slot: 1 },
+            value: { data: [Buffer.alloc(82).toString("base64"), "base64"], executable: false, lamports: 1_461_600, owner: TOKEN_PROGRAM_ID.toBase58(), rentEpoch: 0 },
+          });
+          return;
+        }
+        if (pub === wAta.toBase58()) {
+          if (isBackup) {
+            backupAtaAccountInfoCalls += 1;
+          } else if (inPostBuyPhase) {
+            primaryPostBuyAtaCalls += 1;
+            if (primaryPostBuyAtaFails) {
+              res.writeHead(502, { "content-type": "text/plain" });
+              res.end("primary post-buy ATA read 502");
+              return;
+            }
+          }
+          sendOk({
+            context: { slot: 1 },
+            value:
+              wAtaBal > 0n
+                ? { data: [encodeTokenAccount(wAtaBal), "base64"], executable: false, lamports: ataRent, owner: TOKEN_PROGRAM_ID.toBase58(), rentEpoch: 0 }
+                : null,
+          });
+          return;
+        }
+      }
+      if (body.method === "simulateTransaction") {
+        sendOk({ context: { slot: 1 }, value: { err: null, logs: [] } });
+        return;
+      }
+      if (body.method === "sendTransaction") {
+        wAtaBal += boughtTokens;
+        inPostBuyPhase = true;
+        sendOk("sig_fast_buy_check");
+        return;
+      }
+      if (body.method === "getSignatureStatuses") {
+        if (isBackup) {
+          backupSigStatusCalls += 1;
+          sendOk({ context: { slot: 3 }, value: [{ slot: 3, confirmations: null, err: null, confirmationStatus: "finalized" }] });
+          return;
+        }
+        primarySigStatusCalls += 1;
+        // Odd calls are sendAndConfirm; even calls (2nd call per buy) are verifyFinality
+        const isVerifyCall = primarySigStatusCalls % 2 === 0;
+        if (isVerifyCall && primarySigStatusBehavior === "fail_on_verify") {
+          sendOk({
+            context: { slot: 3 },
+            value: [{ slot: 3, confirmations: 1, err: { InstructionError: [0, "Custom"] }, confirmationStatus: "confirmed" }],
+          });
+          return;
+        }
+        if (isVerifyCall && primarySigStatusBehavior === "transport_err_on_verify") {
+          res.writeHead(502, { "content-type": "text/plain" });
+          res.end("upstream primary rpc 502");
+          return;
+        }
+        sendOk({ context: { slot: 2 }, value: [{ slot: 2, confirmations: 1, err: null, confirmationStatus: "confirmed" }] });
+        return;
+      }
+      if (body.method === "getTransaction") {
+        primaryGetTxCalls += 1;
+        sendOk(null);
+        return;
+      }
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: `Unexpected ${body.method}` } }));
+    };
+
+    const primaryServer = createServer(makeRpcHandler(false));
+    const backupServer = createServer(makeRpcHandler(true));
+    await new Promise<void>((r) => primaryServer.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => backupServer.listen(0, "127.0.0.1", r));
+    const primaryUrl = `http://127.0.0.1:${(primaryServer.address() as { port: number }).port}`;
+    const backupUrl = `http://127.0.0.1:${(backupServer.address() as { port: number }).port}`;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u.startsWith(primaryUrl) || u.startsWith(backupUrl)) return origFetch(input as string, init);
+      if (u.startsWith("https://api.jup.ag/swap/v2/build")) {
+        return new Response(
+          JSON.stringify({
+            outAmount: String(boughtTokens),
+            otherAmountThreshold: String(boughtTokens - 10_000n),
+            setupInstructions: [],
+            swapInstruction: {
+              programId: dummyTargetProg.toBase58(),
+              accounts: [
+                { pubkey: floatKp.publicKey.toBase58(), isSigner: true, isWritable: true },
+                { pubkey: wAta.toBase58(), isSigner: false, isWritable: true },
+              ],
+              data: Buffer.alloc(64, 1).toString("base64"),
+            },
+            computeBudgetInstructions: [],
+            blockhashWithMetadata: { blockhash: Array.from(new Uint8Array(32).fill(9)) },
+            routePlan: [{ swapInfo: { label: "Meteora" } }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("jito.wtf")) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "ok" }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${u}`);
+    }) as typeof fetch;
+
+    const quote = {
+      chain: "solana" as const,
+      tokenOut: mint.toBase58(),
+      amountInNative: "10000000",
+      amountInUsd: 1,
+      expectedOut: String(boughtTokens),
+      minAmountOut: String(boughtTokens - 10_000n),
+      expectedOutUsd: 0.99,
+      slippageBps: 350,
+      refundableOverhead: { nativeAmount: String(ataRent), nativeSymbol: "SOL", usdEstimate: 0.12, description: "" },
+      solverChainAddress: floatKp.publicKey.toBase58(),
+      rawContext: { amountLamports: "10000000", slippageBps: 350, solUsd: 60 },
+    };
+
+    try {
+      const exec = new SolanaExecutor({
+        floatSecret: Array.from(floatKp.secretKey),
+        rpcs: [primaryUrl, backupUrl],
+      });
+
+      // 1) First buy confirms fast via getSignatureStatuses without ever calling getTransaction
+      inPostBuyPhase = false;
+      const buy1 = await exec.executeBuy(quote, wKp.publicKey.toBase58());
+      expect(buy1.deliveredAmount).toBe(String(boughtTokens));
+      expect(buy1.rpcChecks).toEqual([{ rpc: primaryUrl, ok: true }]);
+      expect(primaryGetTxCalls).toBe(0);
+      expect(primarySigStatusCalls).toBe(2);
+      expect(mintAccountInfoCalls).toBe(1);
+
+      // 2) Second buy on same mint hits mintProgramCache (zero extra getAccountInfo(mint) RPC call)
+      inPostBuyPhase = false;
+      const buy2 = await exec.executeBuy(quote, wKp.publicKey.toBase58());
+      expect(buy2.deliveredAmount).toBe(String(boughtTokens));
+      expect(mintAccountInfoCalls).toBe(1);
+      expect(primaryGetTxCalls).toBe(0);
+
+      // 3) Buy verifyFinality rejects st.err != null immediately as BroadcastError
+      inPostBuyPhase = false;
+      primarySigStatusBehavior = "fail_on_verify";
+      await expect(exec.executeBuy(quote, wKp.publicKey.toBase58())).rejects.toThrow(/failed on-chain finality verification/);
+      expect(primaryGetTxCalls).toBe(0);
+
+      // 4) Primary RPC fails during verifyFinality AND on post-buy ATA read -> backup confirms & supplies post-buy ATA balance directly
+      inPostBuyPhase = false;
+      primaryPostBuyAtaCalls = 0;
+      primarySigStatusBehavior = "transport_err_on_verify";
+      primaryPostBuyAtaFails = true;
+      const buy4 = await exec.executeBuy(quote, wKp.publicKey.toBase58());
+      expect(buy4.deliveredAmount).toBe(String(boughtTokens));
+      expect(buy4.rpcChecks).toEqual([{ rpc: backupUrl, ok: true }]);
+      expect(backupSigStatusCalls).toBe(1);
+      expect(backupAtaAccountInfoCalls).toBe(1);
+      expect(primaryPostBuyAtaCalls).toBe(0);
+      expect(primaryGetTxCalls).toBe(0);
+
+      // 5) Primary confirms in verifyFinality, then throws transiently on post-buy ATA read -> falls back to backup RPC cleanly
+      inPostBuyPhase = false;
+      primaryPostBuyAtaCalls = 0;
+      primarySigStatusBehavior = "ok";
+      primaryPostBuyAtaFails = true;
+      const buy5 = await exec.executeBuy(quote, wKp.publicKey.toBase58());
+      expect(buy5.deliveredAmount).toBe(String(boughtTokens));
+      expect(buy5.rpcChecks).toEqual([{ rpc: primaryUrl, ok: true }]);
+      expect(primaryPostBuyAtaCalls).toBe(1);
+      expect(backupAtaAccountInfoCalls).toBe(2);
+      expect(primaryGetTxCalls).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      primaryServer.close();
+      backupServer.close();
+    }
   });
 });

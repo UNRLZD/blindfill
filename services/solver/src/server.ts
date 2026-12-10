@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   b58Decode,
@@ -102,19 +103,63 @@ async function readBody<T>(req: IncomingMessage): Promise<T> {
   return (text ? JSON.parse(text) : {}) as T;
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, corsOrigin?: string): void {
+const GZIP_MIN_BYTES = 1024;
+
+function acceptsGzip(header: string | string[] | undefined): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  for (const part of raw.split(",")) {
+    const [encRaw, ...params] = part.trim().toLowerCase().split(";");
+    if (encRaw?.trim() !== "gzip") continue;
+    let q = 1;
+    for (const p of params) {
+      const m = /^q\s*=\s*([0-9.]+)$/.exec(p.trim());
+      if (m) q = Number(m[1]);
+    }
+    if (q > 0) return true;
+  }
+  return false;
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  corsOrigin?: string,
+  acceptEncoding: string | string[] | undefined = res.req?.headers["accept-encoding"],
+): void {
   const headers: Record<string, string> = {
     "content-type": "application/json",
     "cache-control": "no-store",
   };
+  const varyParts: string[] = [];
   if (corsOrigin) {
     headers["access-control-allow-origin"] = corsOrigin;
     headers["access-control-allow-headers"] = "content-type, authorization, x-demo-token, x-admin-token";
     headers["access-control-allow-methods"] = "GET, POST, OPTIONS";
-    headers["vary"] = "Origin";
+    varyParts.push("Origin");
   }
+  if (status === 204) {
+    if (varyParts.length > 0) headers["vary"] = varyParts.join(", ");
+    res.writeHead(status, headers);
+    res.end();
+    return;
+  }
+  const raw = Buffer.from(JSON.stringify(body), "utf8");
+  let payload: Buffer = raw;
+  if (raw.length >= GZIP_MIN_BYTES) {
+    varyParts.push("Accept-Encoding");
+    if (acceptsGzip(acceptEncoding)) {
+      payload = gzipSync(raw);
+      headers["content-encoding"] = "gzip";
+    }
+  }
+  if (varyParts.length > 0) {
+    headers["vary"] = varyParts.join(", ");
+  }
+  headers["content-length"] = String(payload.length);
   res.writeHead(status, headers);
-  res.end(JSON.stringify(body));
+  res.end(payload);
 }
 
 function logEvent(level: number, msg: string, fields: Record<string, unknown> = {}): void {
@@ -463,7 +508,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         const proxied = await fetchProxiedLogo(normalizedTarget);
         res.writeHead(200, {
           "content-type": proxied.contentType,
-          "cache-control": "public, max-age=3600",
+          "cache-control": "public, max-age=86400, immutable",
           "access-control-allow-origin": "*",
           "x-content-type-options": "nosniff",
           "content-security-policy": "default-src 'none'; sandbox",
@@ -1068,6 +1113,10 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       sendJson(res, 400, { error: msg }, cors);
     }
   });
+
+  // Keep persistent HTTP/1.1 connections warm across enclave proxy hops (avoid 5s Node default TLS churn)
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   server.on("close", () => {
     for (const cleanup of [...activeStreams]) cleanup();

@@ -59,8 +59,11 @@ const ZERO_STATS: MarketStats = {
   change24hPct: 0,
 };
 
+const CATALOG_TTL_MS = 20_000;
+
 let cache: { at: number; list: CatalogToken[] } | null = null;
 let inFlightCatalog: Promise<readonly CatalogToken[]> | null = null;
+let cacheGeneration = 0;
 const lastGoodStats = new Map<string, MarketStats>();
 const lastGoodGeckoTrending = new Map<"base" | "robinhood", CatalogToken[]>();
 
@@ -79,6 +82,7 @@ function rememberOrFallbackStats(chain: ChainId, address: string, fresh: MarketS
 
 /** Exposed strictly for unit tests to isolate token catalog and backoff caches. */
 export function resetTokenCatalogCaches(): void {
+  cacheGeneration += 1;
   cache = null;
   inFlightCatalog = null;
   lastGoodStats.clear();
@@ -411,11 +415,11 @@ async function fetchGeckoSingle(network: "base" | "robinhood", addr: string, fet
   return ZERO_STATS;
 }
 
-export async function getLiveTokenCatalog(jupKey?: string, fetchFn: typeof fetch = globalThis.fetch): Promise<readonly CatalogToken[]> {
-  if (cache && Date.now() - cache.at < 20_000) return cache.list;
+function refreshTokenCatalog(jupKey?: string, fetchFn: typeof fetch = globalThis.fetch): Promise<readonly CatalogToken[]> {
   if (inFlightCatalog) return inFlightCatalog;
+  const gen = cacheGeneration;
 
-  inFlightCatalog = (async () => {
+  const promise = (async () => {
     const solMints = CURATED_TOKENS.filter((t) => t.chain === "solana").map((t) => t.address);
     const [nearFeed, solFeed, baseFeed, hoodFeed] = await Promise.all([
       fetchNearTrending(fetchFn),
@@ -459,11 +463,28 @@ export async function getLiveTokenCatalog(jupKey?: string, fetchFn: typeof fetch
     dynamicExtras.sort((a, b) => (b.vol24hUsd || b.liquidityUsd) - (a.vol24hUsd || a.liquidityUsd));
     const merged = [...curatedResolved, ...dynamicExtras];
 
-    cache = { at: Date.now(), list: merged };
+    if (gen === cacheGeneration) {
+      cache = { at: Date.now(), list: merged };
+    }
     return merged;
   })().finally(() => {
-    inFlightCatalog = null;
+    if (inFlightCatalog === promise) {
+      inFlightCatalog = null;
+    }
   });
 
-  return inFlightCatalog;
+  inFlightCatalog = promise;
+  return promise;
+}
+
+export async function getLiveTokenCatalog(jupKey?: string, fetchFn: typeof fetch = globalThis.fetch): Promise<readonly CatalogToken[]> {
+  if (cache && Date.now() - cache.at < CATALOG_TTL_MS) return cache.list;
+  if (cache) {
+    // Stale-while-revalidate: serve cached catalog immediately while deduplicated refresh runs in background
+    if (!inFlightCatalog) {
+      void refreshTokenCatalog(jupKey, fetchFn).catch(() => {});
+    }
+    return cache.list;
+  }
+  return refreshTokenCatalog(jupKey, fetchFn);
 }

@@ -213,6 +213,7 @@ export class SolanaExecutor implements ChainExecutor {
   private readonly conn: Connection;
   private readonly jupKey?: string;
   private readonly pendingSells = new Map<string, PendingSolSell>();
+  private readonly mintProgramCache = new Map<string, PublicKey>();
 
   constructor(opts: { readonly floatSecret: number[]; readonly rpcs: readonly [string, string]; readonly jupApiKey?: string }) {
     this.floatKp = Keypair.fromSecretKey(Uint8Array.from(opts.floatSecret));
@@ -241,6 +242,17 @@ export class SolanaExecutor implements ChainExecutor {
 
   private async getSolUsdPrice(): Promise<number> {
     return getLiveNativeUsdPrice("SOL", this.jupKey);
+  }
+
+  private async getMintProgram(mintAddress: string, mint: PublicKey): Promise<PublicKey> {
+    const key = mint.toBase58();
+    const cached = this.mintProgramCache.get(key);
+    if (cached) return cached;
+    const mintInfo = await this.conn.getAccountInfo(mint, "confirmed");
+    if (!mintInfo) throw new Error(`Solana mint ${mintAddress} not found`);
+    if (this.mintProgramCache.size >= 512) this.mintProgramCache.clear();
+    this.mintProgramCache.set(key, mintInfo.owner);
+    return mintInfo.owner;
   }
 
   async quoteBuy(tokenAddress: string, usdAmount: number, slippageBps: number, tokenUsdPrice: number): Promise<BuyQuoteResult> {
@@ -312,18 +324,40 @@ export class SolanaExecutor implements ChainExecutor {
    * Fast 1-RPC authoritative finality check on primary RPC (`this.rpcs[0]`),
    * failing over IMMEDIATELY to backup RPC (`this.rpcs[1]`) if primary throws a transport/timeout error,
    * or after primary polling if the tx is still not indexed.
+   *
+   * When `requireMeta: false` (buys, where post-buy token delta is verified directly from `getAccountInfo(wAta)`),
+   * polls fast `getSignatureStatuses([sig])` every 250 ms instead of waiting on `getTransaction` historical indexing.
+   * When `requireMeta: true` (sells), uses `getTransaction` so exact `preBalances`/`postBalances` lamport inflow is verified.
    */
-  private async verifyFinality(sig: string): Promise<{ checks: { rpc: string; ok: boolean }[]; txMeta?: { preBalances: number[]; postBalances: number[] } }> {
+  private async verifyFinality(
+    sig: string,
+    opts?: { readonly requireMeta?: boolean },
+  ): Promise<{
+    checks: { rpc: string; ok: boolean }[];
+    txMeta?: { preBalances: number[]; postBalances: number[] };
+    confirmedRpcUrl?: string;
+  }> {
+    const requireMeta = opts?.requireMeta ?? true;
     const labelOf = (url: string) => (url.includes("helius") ? "mainnet.helius-rpc.com" : url);
     const pollRpc = async (url: string, attempts: number, delayMs: number, bailOnError: boolean) => {
       const c = url === this.rpcs[0] ? this.conn : new Connection(url, "confirmed");
       for (let i = 0; i < attempts; i++) {
         try {
-          const tx = await c.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 1 });
-          if (tx) {
-            const ok = tx.meta?.err == null;
-            const txMeta = tx.meta ? { preBalances: tx.meta.preBalances, postBalances: tx.meta.postBalances } : undefined;
-            return { found: true as const, ok, txMeta };
+          if (!requireMeta) {
+            const st = (await c.getSignatureStatuses([sig])).value[0];
+            if (st?.err != null) {
+              return { found: true as const, ok: false, txMeta: undefined };
+            }
+            if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) {
+              return { found: true as const, ok: true, txMeta: undefined };
+            }
+          } else {
+            const tx = await c.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 1 });
+            if (tx) {
+              const ok = tx.meta?.err == null;
+              const txMeta = tx.meta ? { preBalances: tx.meta.preBalances, postBalances: tx.meta.postBalances } : undefined;
+              return { found: true as const, ok, txMeta };
+            }
           }
         } catch {
           // Transport/timeout error on primary: fail over immediately instead of burning retries
@@ -335,15 +369,27 @@ export class SolanaExecutor implements ChainExecutor {
     };
 
     const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
-    const primary = await pollRpc(this.rpcs[0], 16, 500, hasBackup);
+    const primaryAttempts = requireMeta ? 16 : 32;
+    const primaryDelayMs = requireMeta ? 500 : 250;
+    const primary = await pollRpc(this.rpcs[0], primaryAttempts, primaryDelayMs, hasBackup);
     if (primary.found) {
-      return { checks: [{ rpc: labelOf(this.rpcs[0]), ok: primary.ok }], txMeta: primary.txMeta };
+      return {
+        checks: [{ rpc: labelOf(this.rpcs[0]), ok: primary.ok }],
+        txMeta: primary.txMeta,
+        ...(primary.ok ? { confirmedRpcUrl: this.rpcs[0] } : {}),
+      };
     }
 
     if (hasBackup) {
       const backupUrl = this.rpcs[1]!;
-      const backup = await pollRpc(backupUrl, 14, 600, false);
-      return { checks: [{ rpc: labelOf(backupUrl), ok: backup.ok }], txMeta: backup.txMeta };
+      const backupAttempts = requireMeta ? 14 : 32;
+      const backupDelayMs = requireMeta ? 600 : 250;
+      const backup = await pollRpc(backupUrl, backupAttempts, backupDelayMs, false);
+      return {
+        checks: [{ rpc: labelOf(backupUrl), ok: backup.ok }],
+        txMeta: backup.txMeta,
+        ...(backup.found && backup.ok ? { confirmedRpcUrl: backupUrl } : {}),
+      };
     }
 
     return { checks: [{ rpc: labelOf(this.rpcs[0]), ok: false }], txMeta: undefined };
@@ -405,32 +451,31 @@ export class SolanaExecutor implements ChainExecutor {
     const t0 = performance.now();
     const ctx = quote.rawContext as { amountLamports: string; slippageBps: number };
     const mint = new PublicKey(quote.tokenOut);
-    const mintInfo = await this.conn.getAccountInfo(mint, "confirmed");
-    if (!mintInfo) throw new Error(`Solana mint ${quote.tokenOut} not found`);
-    const tp = mintInfo.owner;
+    const tp = await this.getMintProgram(quote.tokenOut, mint);
     const wPub = new PublicKey(recipientW);
     const wAta = getAssociatedTokenAddressSync(mint, wPub, true, tp);
 
-    const preAtaInfo = await this.conn.getAccountInfo(wAta, "confirmed");
+    // Fetch pre-buy ATA balance in parallel with Jupiter Swap v2 atomic buy route build
+    const [preAtaInfo, { tx: buyTx }] = await Promise.all([
+      this.conn.getAccountInfo(wAta, "confirmed"),
+      this.buildJupSwapFitting(
+        {
+          inputMint: SOL_MINT,
+          outputMint: quote.tokenOut,
+          amount: ctx.amountLamports,
+          slippageBps: String(ctx.slippageBps || 350),
+          taker: this.floatKp.publicKey.toBase58(),
+          payer: this.floatKp.publicKey.toBase58(),
+          destinationTokenAccount: wAta.toBase58(),
+          computeUnitPricePercentile: "veryHigh",
+        },
+        (built) =>
+          this.compileV0Tx(built, [
+            createAssociatedTokenAccountIdempotentInstruction(this.floatKp.publicKey, wAta, wPub, mint, tp),
+          ]),
+      ),
+    ]);
     const preBal = preAtaInfo && preAtaInfo.data.length >= 72 ? preAtaInfo.data.readBigUInt64LE(64) : 0n;
-
-    // Deterministic Jupiter Swap v2 atomic buy delivering straight into W's ATA (create wAta idempotently first)
-    const { tx: buyTx } = await this.buildJupSwapFitting(
-      {
-        inputMint: SOL_MINT,
-        outputMint: quote.tokenOut,
-        amount: ctx.amountLamports,
-        slippageBps: String(ctx.slippageBps || 350),
-        taker: this.floatKp.publicKey.toBase58(),
-        payer: this.floatKp.publicKey.toBase58(),
-        destinationTokenAccount: wAta.toBase58(),
-        computeUnitPricePercentile: "veryHigh",
-      },
-      (built) =>
-        this.compileV0Tx(built, [
-          createAssociatedTokenAccountIdempotentInstruction(this.floatKp.publicKey, wAta, wPub, mint, tp),
-        ]),
-    );
     const buySim = await this.conn.simulateTransaction(buyTx, { sigVerify: false, replaceRecentBlockhash: true });
     if (buySim.value.err) {
       throw new Error(`Solana buy pre-broadcast simulation rejected: ${JSON.stringify(buySim.value.err)}`);
@@ -442,16 +487,36 @@ export class SolanaExecutor implements ChainExecutor {
     let tokAmt = 0n;
     try {
       sig = await this.sendAndConfirm(buyTx);
-      ver = await this.verifyFinality(sig);
+      ver = await this.verifyFinality(sig, { requireMeta: false });
       if (!ver.checks.every((c) => c.ok)) throw new Error(`Solana buy tx ${sig} failed on-chain finality verification`);
 
+      // Prefer the RPC that confirmed the buy; fall back to the other RPC on lag or transient throw
+      const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
+      const backupConn = hasBackup ? new Connection(this.rpcs[1]!, "confirmed") : null;
+      const ataConns: Connection[] =
+        ver.confirmedRpcUrl && ver.confirmedRpcUrl !== this.rpcs[0]
+          ? [backupConn ?? new Connection(ver.confirmedRpcUrl, "confirmed"), this.conn]
+          : backupConn
+            ? [this.conn, backupConn]
+            : [this.conn];
+
       for (let i = 0; i < 10; i++) {
-        const info = await this.conn.getAccountInfo(wAta, "confirmed");
-        if (info && info.data.length >= 72) {
-          tokAmt = info.data.readBigUInt64LE(64);
-          if (tokAmt > preBal) break;
+        for (const c of ataConns) {
+          try {
+            const info = await c.getAccountInfo(wAta, "confirmed");
+            if (info && info.data.length >= 72) {
+              const bal = info.data.readBigUInt64LE(64);
+              if (bal > preBal) {
+                tokAmt = bal;
+                break;
+              }
+            }
+          } catch {
+            // Transient RPC failure: try alternate RPC or retry next tick
+          }
         }
-        await new Promise((r) => setTimeout(r, 250));
+        if (tokAmt > preBal) break;
+        if (i + 1 < 10) await new Promise((r) => setTimeout(r, 250));
       }
     } catch (e) {
       throw new BroadcastError((e as Error).message, rawSig);
@@ -480,9 +545,7 @@ export class SolanaExecutor implements ChainExecutor {
   }): Promise<SellPrepareResponse> {
     const solUsd = await this.getSolUsdPrice();
     const mint = new PublicKey(req.tokenAddress);
-    const mintInfo = await this.conn.getAccountInfo(mint, "confirmed");
-    if (!mintInfo) throw new Error(`Solana mint ${req.tokenAddress} not found`);
-    const tp = mintInfo.owner;
+    const tp = await this.getMintProgram(req.tokenAddress, mint);
     const wPub = new PublicKey(req.walletAddressW);
     const wAta = getAssociatedTokenAddressSync(mint, wPub, true, tp);
     const ataInfo = await this.conn.getAccountInfo(wAta, "confirmed");
@@ -595,7 +658,7 @@ export class SolanaExecutor implements ChainExecutor {
 
     tx.sign([this.floatKp]);
     const sig = await this.sendAndConfirm(tx);
-    const ver = await this.verifyFinality(sig);
+    const ver = await this.verifyFinality(sig, { requireMeta: true });
     if (!ver.checks.every((c) => c.ok) || !ver.txMeta) throw new Error(`Solana sell ${sig} failed on-chain txMeta finality verification`);
 
     const deltaLamports = BigInt(ver.txMeta.postBalances[0]! - ver.txMeta.preBalances[0]!);
