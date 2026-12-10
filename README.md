@@ -4,7 +4,7 @@ BlindFill is a confidential multi-chain spot execution protocol that separates p
 
 A trader keeps one private stablecoin balance inside `intents.far` under device-local `raw_ed25519` keys. On a buy, Layer 1 private payment finalizes with `$0.000` fee and zero public transactions on NEAR mainnet. A stateless Solver then spends its own native chain float on the target DEX and sends swap output into a fresh, zero-history wallet `W_i` derived on the user's device. Because cash clearing runs on NEAR Intents, one private balance reaches any network NEAR Intents connects (over 35 chains across SVM, EVM, NEAR, and other ecosystems as Solvers attach chain executors). Solvers hold `$0` in resting user funds and hold zero long-tail token inventory.
 
-[Live Reference Terminal](https://confidential.unrealized.trade) | [Protocol Litepaper (PDF)](docs/BlindFill-Litepaper.pdf) | [Litepaper (Markdown)](docs/LITEPAPER.md) | [Updates (@UNRLZDtrade)](https://x.com/UNRLZDtrade) | [Contact](https://t.me/cudam321)
+[Live Reference Terminal](https://confidential.unrealized.trade) | [Intel TDX Attestation](https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d) | [Protocol Litepaper (PDF)](docs/BlindFill-Litepaper.pdf) | [Litepaper (Markdown)](docs/LITEPAPER.md) | [Updates (@UNRLZDtrade)](https://x.com/UNRLZDtrade) | [Contact](https://t.me/cudam321)
 
 ## Protocol Architecture
 
@@ -19,7 +19,7 @@ A trader keeps one private stablecoin balance inside `intents.far` under device-
     v
   Layer 2: Competitive Stateless Fast-Fill Solvers
     |  Native gas float + intents.far USDC only (zero long-tail inventory)
-    |  Atomic FloatLedger locking, AutoRebalancer, Intel TDX enclave target
+    |  Atomic FloatLedger locking, AutoRebalancer, live Intel TDX enclave
     v
   Any Supported Chain DEX (SVM / EVM / NEAR / 35+ Chains)
     |  Public swap from Solver float straight to recipient W_i
@@ -39,10 +39,10 @@ Sells run in reverse with closed-loop HMAC provenance. The Solver confirms that 
 | [`packages/sdk`](packages/sdk) | `@unrlzd/blindfill` ESM SDK (`7.7 KB` gzipped, `@noble/curves` and `@noble/hashes` only) |
 | [`services/solver`](services/solver) | Reference Fast-Fill Solver daemon, VM executors, `FloatLedger`, `AutoRebalancer`, and `SettlementTransport` |
 | [`apps/poc`](apps/poc) | Web terminal and protocol inspector running at `confidential.unrealized.trade` |
-| [`deploy/`](deploy) | Docker Compose stack and reverse proxy configuration (`deploy/hetzner`) |
+| [`deploy/`](deploy) | Phala Cloud Intel TDX (`dstack`) Compose stacks (pinned GHCR digest) and reverse proxy configs |
 | [`docs/`](docs) | Protocol litepaper (`BlindFill-Litepaper.pdf`, `LITEPAPER.md`) |
 
-`@unrlzd/blindfill` (`7.7 KB` gzipped ESM, with `@noble/curves` and `@noble/hashes` as its only runtime dependencies) and `apps/poc` are written in TypeScript so trading terminals, browser wallets, and bots can import the SDK directly without WASM wrappers or native bindings. `services/solver` runs as the TypeScript reference implementation today because end-to-end swap time is dominated by external DEX routing and RPC network I/O. A native static Rust enclave binary (`solver-rs`, using `zeroize` for secret wiping and a minimal reproducible Intel TDX build footprint) is planned alongside direct Solver Bus WebSocket activation.
+`@unrlzd/blindfill` (`7.7 KB` gzipped ESM, with `@noble/curves` and `@noble/hashes` as its only runtime dependencies) and `apps/poc` are written in TypeScript so trading terminals, browser wallets, and bots can import the SDK directly without WASM wrappers or native bindings. `services/solver` runs live inside a reproducible Phala Cloud Intel TDX enclave today as the TypeScript reference implementation because end-to-end swap time is dominated by external DEX routing and RPC network I/O. A native static Rust enclave binary (`solver-rs`, using `zeroize` for secret wiping and a minimal reproducible Intel TDX build footprint) is planned alongside direct Solver Bus WebSocket activation.
 
 ## Quickstart
 
@@ -71,7 +71,9 @@ const far = deriveFarAccount(deviceRoot)
 const freshBaseWallet = deriveFreshWallet(deviceRoot, "base", 0)
 
 const client = new BlindFillClient({
-  solverUrl: "https://ct-api.unrealized.trade",
+  // Live attested Phala Cloud Intel TDX Solver (https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d)
+  solverUrl:
+    "https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network",
   builder: { builderCode: "my-app", builderFeeBps: 10 },
 })
 
@@ -111,7 +113,7 @@ Full module documentation lives in [packages/sdk/README.md](packages/sdk/README.
 
 ### Live Four-Chain Reference Stack
 
-UNRLZD runs an open-source reference stack on mainnet across four initial networks: NEAR, Solana, Base (chain ID `8453`), and Robinhood Chain (chain ID `4663`). Benchmarks below come from live mainnet execution on December 9, 2026, checked across two independent public RPC providers per chain, plus `pnpm size-check` on this repository.
+UNRLZD runs an open-source reference stack on mainnet inside a verifiable Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, public attestation at [trust.phala.com](https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d)) across four initial networks: NEAR, Solana, Base (chain ID `8453`), and Robinhood Chain (chain ID `4663`). Benchmarks below come from live mainnet execution on December 9, 2026, checked across two independent public RPC providers per chain, plus `pnpm size-check` on this repository.
 
 | Metric | Measured Mainnet Result | Details |
 | --- | --- | --- |
@@ -124,24 +126,24 @@ UNRLZD runs an open-source reference stack on mainnet across four initial networ
 
 ### Rollout Phases
 
-| Dimension | Phase 1: Reference Mainnet (Live) | Phase 2: Attested Enclave and Solver Slot | Phase 3: Open Multi-Solver Network |
+| Dimension | Phase 1: Reference Mainnet (Live TDX) | Phase 2: Solver Bus and Full Enclave | Phase 3: Open Multi-Solver Network |
 | --- | --- | --- | --- |
 | Settlement transport | 1Click HTTP (`OneClickFarTransport`) | Direct Solver Bus WS (`SolverBusWsTransport`) | Multi-Solver Bus RFQ and auction competition |
 | Layer 1 settlement leg | `2.95 s` median (+`0.99-1.54 s` HTTP setup) | `~0.2-0.4 s` projected direct WS finality | `~0.2-0.4 s` parallel Solver quotes |
-| Execution host | Hardened operator host (`phase1-non-tee`) | Reproducible Intel TDX (`dstack` + DCAP `report_data`) | Independent attested TDX Solvers |
-| Chain reach | 4 reference chains (NEAR, Solana, Base, Robinhood) | Deep native float + automated rebalancing | Any chain NEAR Intents connects (35+ chains) |
+| Execution host | Live Phala Intel TDX (`dstack`, pinned GHCR digest, TEE Gateway) | Intel TDX + custom-domain `dstack-ingress` ACME TLS + Rust `solver-rs` | Independent attested TDX Solvers |
+| Chain reach | 4 reference chains (NEAR, Solana, Base, Robinhood) | Deep native float + automated post-`BUY_STARTED` reconciler | Any chain NEAR Intents connects (35+ chains) |
 
 ### Custody Boundaries and Security Disclosure
 
 Resting custody on every BlindFill Solver is `$0`. Idle USDC stays in the trader's `intents.far` account under device-local keys and withdraws directly through NEAR Intents without UNRLZD. Bought tokens sit in device-derived wallets `W_i`. As long as the user holds their backed-up `deviceRoot`, calling `scanDerivedWallets` re-derives `W_0 .. W_N` locally and reads public RPCs across supported chains even if every UNRLZD server stops operating (moving tokens out of `W_i` without a Solver requires native gas on `W_i` unless pre-funded EVM `gasDustWei` covers the exit).
 
-Two-phase cross-layer settlement introduces an active in-flight window of `2-5 s` on EVM rollups and Solana, and `~7-10 s` on NEAR because of sequential implicit account setup. During that window, the Solver writes transient refund fields (`refundToFarId` and `broadcastTxHash`) to `inflight-obligations.json` and unlinks the file as soon as the fill clears. No permanent `userFarId` to `W_i` mapping log is kept. Pre-broadcast crashes refund automatically on restart. In Phase 1, crashes after `BUY_STARTED` skip blind auto-refunds so fills are never double-spent and require operator check of `broadcastTxHash`.
+Two-phase cross-layer settlement introduces an active in-flight window of `2-5 s` on EVM rollups and Solana, and `~7-10 s` on NEAR because of sequential implicit account setup. During that window, the Solver writes transient refund fields (`refundToFarId` and `broadcastTxHash`) to `inflight-obligations.json` and unlinks the file as soon as the fill clears. No permanent `userFarId` to `W_i` mapping log is kept. Pre-broadcast crashes refund automatically on restart. Today, crashes after `BUY_STARTED` skip blind auto-refunds so fills are never double-spent and require operator check of `broadcastTxHash` until the automated post-`BUY_STARTED` on-chain reconciler ships.
 
-Current mainnet deployment and hardware isolation are separated explicitly:
+Live hardware attestation and remaining Phase 2/3 upgrades are separated explicitly:
 
-- Phase 1 (live now): The reference Solver runs on an operator host disclosed as `mode: "phase1-non-tee"` on `GET /v1/attestation`, with bounded working float, configurable per-invite demo caps (`DEMO_MAX_SESSION_USD`, `DEMO_MAX_SWAP_USD`, `DEMO_MAX_SWAPS_PER_HOUR`), and background `AutoRebalancer` sweeps. Layer 1 transfers settle over `OneClickFarTransport`, so the permissioned `intents.far` shard committee, SHIELD screening, and the 1Click HTTP relay observe Layer 1 transfers, and root access on the operator host could inspect active requests in RAM.
-- Phase 2 (planned): Solvers move into reproducible Intel TDX enclaves (`dstack`) that seal float keys with KMS and bind TLS public key hashes, `solverFarId`, and canonical chain float addresses inside hardware `report_data`. Clients enforce hardware verification via `BlindFillClient` (`requireTeeAttestation: true`) using `verifyTdxAttestation` paired with a DCAP `tdxQuoteVerifier`, while Layer 1 upgrades to direct `SolverBusWsTransport` once a NEAR Confidential Solver Slot is active.
-- Phase 3 (target): Multiple independent attested TDX Solvers compete on the Solver Bus across any chain NEAR Intents connects, compressing spreads and distributing public fills across distinct Solver float addresses.
+- Live now (Attested Intel TDX Reference): The reference Solver executes inside a real Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, no SSH, private logs, public hardware TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`), built reproducibly via GitHub Actions and pinned by immutable digest (`ghcr.io/unrlzd/blindfill-solver@sha256:cd6a74b0a8f8fd0a83bbb60af67273b24a0631181465374078f463ddc4d592bd`). `GET /v1/attestation` serves a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, MRTD `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70`) binding enclave `app_cert` SPKI SHA-256, `solverFarId`, and all four chain float addresses inside hardware `report_data` behind Phala's TEE Gateway, with bounded working float, configurable per-invite demo caps (`DEMO_MAX_SESSION_USD`, `DEMO_MAX_SWAP_USD`, `DEMO_MAX_SWAPS_PER_HOUR`), and background `AutoRebalancer` sweeps. Layer 1 transfers currently settle over `OneClickFarTransport`, so the permissioned `intents.far` shard committee, SHIELD screening, and the 1Click HTTP relay observe Layer 1 transfers. Non-TEE or local hosts fall back honestly to `mode: "phase1-non-tee"`.
+- Phase 2 (upcoming): Direct `SolverBusWsTransport` once a NEAR Confidential Solver Slot is granted, custom-domain in-enclave ACME TLS (`dstack-ingress`), an automated post-`BUY_STARTED` on-chain reconciler, and a static Rust enclave binary (`solver-rs`). Clients enforce hardware verification via `BlindFillClient` (`requireTeeAttestation: true`) using `verifyTdxAttestation` paired with a DCAP `tdxQuoteVerifier`.
+- Phase 3 (target): Multiple independent attested TDX Solvers compete on the Solver Bus across any chain NEAR Intents connects (35+ networks), compressing spreads and distributing public fills across distinct Solver float addresses.
 
 Vulnerability reports follow [SECURITY.md](SECURITY.md).
 

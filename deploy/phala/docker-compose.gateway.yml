@@ -12,8 +12,8 @@
 
 services:
   blindfill-solver:
-    # For production verifiable deployments, pin `@sha256:<immutable-digest>` instead of `:latest`.
-    image: ghcr.io/unrlzd/blindfill-solver:latest
+    # Pinned immutable GHCR digest emitted by `.github/workflows/docker.yml`.
+    image: ghcr.io/unrlzd/blindfill-solver@sha256:cd6a74b0a8f8fd0a83bbb60af67273b24a0631181465374078f463ddc4d592bd
     container_name: blindfill-solver
     restart: unless-stopped
     ports:
@@ -30,12 +30,15 @@ services:
       JUPITER_API_KEY: ${JUPITER_API_KEY:-}
       HELIUS_API_KEY: ${HELIUS_API_KEY:-}
       CODEX_API_KEY: ${CODEX_API_KEY:-}
+      CODEX_MAX_CALLS_PER_DAY: ${CODEX_MAX_CALLS_PER_DAY:-300}
       SOLVER_FAR_SEED_HEX: ${SOLVER_FAR_SEED_HEX}
+      SOLVER_SPREAD_BPS: ${SOLVER_SPREAD_BPS:-25}
       DEMO_MASTER_SECRET: ${DEMO_MASTER_SECRET}
       DEMO_FAUCET_FAR_SEED_HEX: ${DEMO_FAUCET_FAR_SEED_HEX:-}
       BLINDFILL_INVITE_CODES: ${BLINDFILL_INVITE_CODES}
       FOUNDER_ADMIN_TOKEN: ${FOUNDER_ADMIN_TOKEN:-}
       DEMO_MODE_ONLY: ${DEMO_MODE_ONLY:-true}
+      DEMO_INITIAL_FUND_USD: ${DEMO_INITIAL_FUND_USD:-10}
       DEMO_MAX_SESSION_USD: ${DEMO_MAX_SESSION_USD:-10}
       DEMO_MAX_SWAP_USD: ${DEMO_MAX_SWAP_USD:-2}
       DEMO_MAX_SWAPS_PER_HOUR: ${DEMO_MAX_SWAPS_PER_HOUR:-30}

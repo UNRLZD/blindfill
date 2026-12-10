@@ -62,7 +62,9 @@ const oracle: IndependentPriceOracle = {
 }
 
 const client = new BlindFillClient({
-  solverUrl: "https://ct-api.unrealized.trade",
+  // Live attested Phala Cloud Intel TDX Solver (https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d)
+  solverUrl:
+    "https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network",
   builder: { builderCode: "my-terminal", builderFeeBps: 15 },
   priceOracle: oracle,
   maxPriceDeviationBps: 800,
@@ -102,17 +104,22 @@ if (quote.unsignedPaymentPayload && quote.depositAddress) {
 
 Pass `builder: { builderCode, builderFeeBps }` to `BlindFillClient` (or per-request on `quote()`) to attach integrator fee attribution. The Solver caps `builderFeeBps` between `0` and `100` and echoes it on `SolverQuoteResponse`.
 
-### Phase 2 Intel TDX Attestation Checks
+### Intel TDX Hardware Attestation Checks
 
-In Phase 1 (`mode: "phase1-non-tee"`), `requireTeeAttestation` defaults to `false`. For Phase 2 Intel TDX deployments, set `requireTeeAttestation: true` alongside `pinnedMeasurements` and a hardware DCAP `tdxQuoteVerifier` callback:
+The live reference Solver executes inside a Phala Cloud Intel TDX enclave (`https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network`, public TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`) pinned to immutable GHCR digest `ghcr.io/unrlzd/blindfill-solver@sha256:cd6a74b0a8f8fd0a83bbb60af67273b24a0631181465374078f463ddc4d592bd` and serving a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`) behind Phala's TEE Gateway. Local or non-TEE Solver hosts report `mode: "phase1-non-tee"` where `requireTeeAttestation` defaults to `false`.
+
+To enforce hardware attestation on every quote and fill, pass `requireTeeAttestation: true` alongside `pinnedMeasurements` (the enclave's Intel TDX MRTD) and a hardware DCAP `tdxQuoteVerifier` callback:
 
 ```ts
 import { BlindFillClient } from "@unrlzd/blindfill"
 
 const client = new BlindFillClient({
-  solverUrl: "https://ct-api.unrealized.trade",
+  solverUrl:
+    "https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network",
   requireTeeAttestation: true,
-  pinnedMeasurements: ["<expected-mrtd-sha384>"],
+  pinnedMeasurements: [
+    "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
+  ],
   tdxQuoteVerifier: async (report) => {
     // Verify report.rawQuoteHex against Intel DCAP collateral
     return false
@@ -120,7 +127,7 @@ const client = new BlindFillClient({
 })
 ```
 
-`verifyTdxAttestation(report, pinnedMeasurements)` verifies `mode === "phase2-intel-tdx"`, `teeVerified === true`, MRTD allowlist membership, and `SHA256(tlsPubkeySha256 || solverFarId || canonicalChainAddresses)` against `reportDataHex`.
+`verifyTdxAttestation(report, pinnedMeasurements)` verifies `mode === "phase2-intel-tdx"`, `teeVerified === true`, MRTD allowlist membership, and `SHA256(tlsPubkeySha256 || solverFarId || canonicalChainAddresses)` against `reportDataHex`. Note that Layer 1 settlement currently runs over 1Click HTTP (`OneClickFarTransport`) and public HTTPS terminates at Phala's TEE Gateway ahead of Phase 2 direct Solver Bus WebSocket (`SolverBusWsTransport`) and custom-domain in-enclave ACME TLS (`dstack-ingress`).
 
 ## Layer 1 Privacy Rail (`ConfidentialIntentsRail`)
 
