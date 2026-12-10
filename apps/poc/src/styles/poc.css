@@ -593,6 +593,7 @@
   font-size: 10.5px;
   color: var(--ep-t3);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ep-mf-row.is-done .ep-mf-meta {
@@ -602,9 +603,9 @@
 /* Flat FROM ──[venue/fee]──▶ TO Transfer Track (Zero nested boxes!) */
 .ep-mf-transfer {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(28px, 1fr) auto;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .ep-mf-node {
@@ -663,6 +664,13 @@
   gap: 8px;
   font-size: 11px;
   color: var(--ep-t3);
+  white-space: nowrap;
+}
+
+.ep-mf-sub > :first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ep-mf-rpc {
@@ -670,6 +678,7 @@
   align-items: center;
   gap: 5px;
   color: var(--ep-t2);
+  flex-shrink: 0;
 }
 
 .ep-mf-delivery {
@@ -679,6 +688,13 @@
   gap: 10px;
   font-size: 11.5px;
   color: var(--ep-t2);
+  white-space: nowrap;
+}
+
+.ep-mf-delivery > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ep-mf-log-empty {
@@ -871,8 +887,21 @@
   gap: 10px;
 }
 
-.ep-pos-row.is-sold {
-  opacity: 0.6;
+.ep-pos-row.is-sold .td-sym {
+  color: #d4d4d4;
+}
+
+.ep-pos-row.is-sold .ep-wallet-tag {
+  color: #8c8c8a;
+}
+
+.ep-pos-row.is-sold .ep-pos-meta,
+.ep-pos-row.is-sold .ep-pos-sold {
+  color: #a3a3a3;
+}
+
+.ep-pos-row.is-sold .ep-pos-id > img {
+  opacity: 0.82;
 }
 
 .ep-pos-top-line {
@@ -892,12 +921,17 @@
 .ep-wallet-tag {
   font-size: 11px;
   color: var(--ep-t3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .ep-pos-meta {
   font-size: 11.5px;
   color: var(--ep-t2);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ep-pos-sold {
@@ -2628,12 +2662,14 @@
     flex-wrap: wrap;
     row-gap: 3px;
     font-size: 10.5px;
+    white-space: normal;
   }
 
   .ep-mf-delivery {
     flex-wrap: wrap;
     row-gap: 4px;
     font-size: 11px;
+    white-space: normal;
   }
 
   /* 3. Portfolio & What Trackers See (clean 2-col side-by-side comparison) */

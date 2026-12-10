@@ -106,7 +106,7 @@ Pass `builder: { builderCode, builderFeeBps }` to `BlindFillClient` (or per-requ
 
 ### Intel TDX Hardware Attestation Checks
 
-The live reference Solver executes inside a Phala Cloud Intel TDX enclave (`https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network`, public TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`) pinned to immutable GHCR digest `ghcr.io/unrlzd/blindfill-solver@sha256:cd6a74b0a8f8fd0a83bbb60af67273b24a0631181465374078f463ddc4d592bd` and serving a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`) behind Phala's TEE Gateway. Local or non-TEE Solver hosts report `mode: "phase1-non-tee"` where `requireTeeAttestation` defaults to `false`.
+The live reference Solver executes inside a Phala Cloud Intel TDX enclave (`https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network`, public TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`) pinned to immutable GHCR digest `ghcr.io/unrlzd/blindfill-solver@sha256:60c94e3eaed7ab8308820a51f5eadd5c5c9292b05ec6fbb6d2395b48490526bf` and serving a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`) behind Phala's TEE Gateway. Local or non-TEE Solver hosts report `mode: "phase1-non-tee"` where `requireTeeAttestation` defaults to `false`.
 
 To enforce hardware attestation on every quote and fill, pass `requireTeeAttestation: true` alongside `pinnedMeasurements` (the enclave's Intel TDX MRTD) and a hardware DCAP `tdxQuoteVerifier` callback:
 

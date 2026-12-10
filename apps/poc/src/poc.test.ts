@@ -460,4 +460,32 @@ describe("BlindFill POC app", () => {
     });
     expect(cornerMax.alpha).toBeLessThanOrEqual(0.14);
   });
+
+  it("enforces true 3 even columns on desktop POC Trade view, clean column scrolling, tablet/mobile breakpoints, and legible exited rows", () => {
+    const stylesCss = readFileSync(join(import.meta.dirname, "styles.css"), "utf8");
+    const pocCss = readFileSync(join(import.meta.dirname, "styles", "poc.css"), "utf8");
+
+    // Desktop (>= 1200px) uses exact 33.3% / 33.3% / 33.3% even columns
+    expect(stylesCss).toMatch(
+      /\.poc-three-col\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/,
+    );
+    expect(stylesCss).not.toContain("clamp(256px, 20vw, 290px)");
+    expect(stylesCss).not.toContain("clamp(360px, 28vw, 440px)");
+
+    // Every direct column child has min-width: 0 and clean internal scrolling inside viewport height
+    expect(stylesCss).toMatch(/\.poc-three-col\s*>\s*\*\s*\{[^}]*min-width:\s*0;[^}]*overflow-y:\s*auto;/);
+
+    // Intermediate tablet (960px-1199px) and mobile (<= 959px) responsive layouts stay intact
+    expect(stylesCss).toContain("@media (max-width: 1199px)");
+    expect(stylesCss).toMatch(
+      /@media \(max-width: 1199px\)\s*\{\s*\.poc-three-col\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/,
+    );
+    expect(stylesCss).toContain("@media (max-width: 959px)");
+    expect(stylesCss).toContain("@media (min-width: 640px) and (max-width: 959px)");
+
+    // Exited position rows use crisp monochrome graphite legibility instead of dim opacity: 0.6
+    expect(pocCss).not.toMatch(/\.ep-pos-row\.is-sold\s*\{[^}]*opacity:\s*0\.6;/);
+    expect(pocCss).toMatch(/\.ep-pos-row\.is-sold\s+\.td-sym\s*\{[^}]*color:\s*#d4d4d4;/);
+    expect(pocCss).toMatch(/\.ep-pos-row\.is-sold\s+\.ep-pos-meta[\s\S]*?color:\s*#a3a3a3;/);
+  });
 });
