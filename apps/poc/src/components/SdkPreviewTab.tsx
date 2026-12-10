@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, ArrowUpRight, Check, Code2, Copy, ShieldCheck, Zap } from "lucide-react";
 import { toast } from "sonner";
 import type { AttestationReport } from "@unrlzd/blindfill";
-import type { RebalanceRoute } from "../api.js";
+import { evaluateLiveAttestation, type RebalanceRoute } from "../api.js";
 import { DotEnclaveRing, HalftoneDotField, InteractiveNearDots } from "./UnrlzdDotArt.js";
 import "../styles/poc.css";
 
@@ -65,18 +65,22 @@ const DESTINATION_VENUES: readonly DestinationVenue[] = [
 ];
 
 const LIVE_SPECS = [
+  { label: "Enclave", value: "Attested Intel TDX Enclave (Phala dstack) live on mainnet" },
   { label: "Execution", value: "4 chains live on mainnet (SOL, BASE, HOOD, NEAR)" },
   { label: "Settlement", value: "$0.000 private shard fee · 0 public deposit links" },
-  { label: "Measured Speed", value: "~3.8-4.4s end-to-end fills (1Click HTTP transport)" },
+  { label: "Measured Speed", value: "~3.5-4.8 s end-to-end fills (1Click HTTP transport)" },
   { label: "Custody", value: "$0 resting custody · client-derived fresh W wallets" },
   { label: "Developer SDK", value: "@unrlzd/blindfill (7.7 KB gzip, MIT/Apache-2.0)" },
 ] as const;
 
 const SLOT_UNLOCK_SPECS = [
   { label: "Chain Reach", value: "Every chain NEAR Intents reaches (35+ chains)" },
-  { label: "Direct Clearing", value: "Native Solver Bus WS removes the 1Click HTTP hop" },
-  { label: "Target Speed", value: "< 1.8s target fills (~200ms private shard finality)" },
-  { label: "Liquidity Scale", value: "Shared NEAR Intents market-maker depth ($100K+ fills)" },
+  { label: "Direct Clearing", value: "Direct Solver Bus WS removes the 1Click HTTP hop" },
+  {
+    label: "Target Speed",
+    value: "Targets 0.76-2.25 s across Base, Robinhood, and Solana (~0.2-0.4 s direct WS finality + measured chain fills)",
+  },
+  { label: "Liquidity Scale", value: "Multi-Solver Depth & shared NEAR Intents market-maker liquidity" },
   { label: "Ecosystem Flow", value: "Every NEAR Intents wallet, bot, and Builder Code partner" },
 ] as const;
 
@@ -126,6 +130,10 @@ export function SdkPreviewTab(props: {
 }) {
   const [copied, setCopied] = useState(false);
   const nearDotsSize = useNearDotsSize();
+  const attEval = evaluateLiveAttestation(props.attestation);
+  const isTdxLive = attEval.verified;
+  const enclaveNodeLabel =
+    props.attestation?.mode === "phase1-non-tee" ? "Phase 1: Non-TEE Preview" : "Live: Intel TDX Enclave";
 
   function copySnippet() {
     navigator.clipboard?.writeText(RAW_SNIPPET).then(() => {
@@ -304,7 +312,7 @@ export function SdkPreviewTab(props: {
             </text>
             <rect x="646" y="217" width="170" height="28" rx="6" fill="#0b0b0b" stroke="rgba(255,255,255,0.18)" />
             <text x="731" y="235" textAnchor="middle" fill="#c8c8c6" fontSize="9.5" fontFamily="Chivo Mono, monospace">
-              Phase 2: Intel TDX Enclave
+              {enclaveNodeLabel}
             </text>
 
             {/* RIGHT EGRESS BEZIER FAN-OUT (x=832 -> x=894) */}
@@ -459,7 +467,7 @@ export function SdkPreviewTab(props: {
                   <span className="ep-hub-sub num">Working float · $0 resting custody</span>
                 </div>
               </div>
-              <div className="ep-hub-mob-enclave num">Phase 2: Intel TDX Enclave</div>
+              <div className="ep-hub-mob-enclave num">{enclaveNodeLabel}</div>
             </div>
 
             {/* Connector: Solver -> 4 Chains */}
@@ -579,12 +587,12 @@ export function SdkPreviewTab(props: {
         </div>
 
         <div className="ep-spec-compare">
-          {/* Left Panel: Live on Mainnet Today (Showcase real shipped strengths!) */}
+          {/* Left Panel: Live Today (Attested Intel TDX Enclave + 1Click HTTP) */}
           <div className="ep-spec-panel">
             <div className="ep-spec-head">
               <div>
-                <div className="ep-spec-title">Live on Mainnet Today</div>
-                <div className="ep-spec-sub">Current BlindFill Architecture</div>
+                <div className="ep-spec-title">Live Today</div>
+                <div className="ep-spec-sub">Attested Intel TDX Enclave (Phala dstack) + 1Click HTTP (~3.5-4.8 s)</div>
               </div>
               <span className="ep-spec-tag num">SHIPPED</span>
             </div>
@@ -602,17 +610,19 @@ export function SdkPreviewTab(props: {
             </div>
           </div>
 
-          {/* Right Panel: Next Unlock · Confidential Solver Slot (Elevated monochrome + interactive enclave aperture) */}
+          {/* Right Panel: With NEAR Confidential Solver Slot (Direct Solver Bus WS + Multi-Solver Depth) */}
           <div className="ep-spec-panel is-future">
             <div className="ep-spec-head">
               <div className="ep-spec-head-enclave">
                 <DotEnclaveRing size={44} className="ep-spec-enclave-mark" />
                 <div>
-                  <div className="ep-spec-title">Next Unlock · Confidential Solver Slot</div>
-                  <div className="ep-spec-sub is-light">Roadmap · Upon Slot Approval</div>
+                  <div className="ep-spec-title">With NEAR Confidential Solver Slot</div>
+                  <div className="ep-spec-sub is-light">
+                    Direct Solver Bus WS (targets 0.76-2.25 s) + Multi-Solver Depth
+                  </div>
                 </div>
               </div>
-              <span className="ep-spec-tag is-solid num">PHASE 2 UNLOCK</span>
+              <span className="ep-spec-tag is-solid num">SOLVER SLOT</span>
             </div>
 
             <div className="ep-spec-rows">
@@ -650,11 +660,11 @@ export function SdkPreviewTab(props: {
           <article className="ep-pillar">
             <div className="ep-pillar-mark">
               <img src="/logos/near-intents.jpg" alt="NEAR Intents" width={20} height={20} className="ep-logo-sq" />
-              <span className="ep-pillar-meta num">&lt; 1.8s Target</span>
+              <span className="ep-pillar-meta num">0.76-2.25 s Target</span>
             </div>
             <div className="ep-pillar-title">Deep Solver Economics</div>
             <p className="ep-pillar-copy">
-              A Confidential Solver slot lets UNRLZD quote directly inside the NEAR Intents orderbook. Settlement drops below 1.8 seconds and turns NEAR into the private clearinghouse for retail spot flow.
+              A Confidential Solver slot lets UNRLZD quote directly inside the NEAR Intents orderbook over Direct Solver Bus WS. Projected settlement targets 0.76-2.25 s across Base, Robinhood, and Solana (~0.2-0.4 s direct WS finality + measured chain fills) with Multi-Solver Depth.
             </p>
           </article>
 
@@ -748,12 +758,20 @@ export function SdkPreviewTab(props: {
             </span>
             <span
               className={
-                props.attestation?.mode === "phase2-intel-tdx"
+                isTdxLive
                   ? "ep-state-text is-bright"
-                  : "ep-state-text is-neutral"
+                  : props.attestation?.mode === "phase1-non-tee"
+                    ? "ep-state-text is-neutral"
+                    : "ep-state-text"
               }
             >
-              {props.attestation?.mode === "phase2-intel-tdx" ? "Intel TDX Active" : "Mainnet Preview"}
+              {isTdxLive
+                ? "Intel TDX Enclave (Bound)"
+                : props.attestation?.mode === "phase1-non-tee"
+                  ? "Phase 1 Non-TEE"
+                  : props.attestation
+                    ? "Attestation Check Failed"
+                    : "Checking..."}
             </span>
           </div>
 
@@ -835,7 +853,7 @@ export function SdkPreviewTab(props: {
 
             <p className="ep-body-copy" style={{ marginTop: 18, marginBottom: 0 }}>
               {props.attestation?.disclosure ??
-                "Solver float rebalances asynchronously through NEAR Intents 1Click while production moves solver memory inside hardware-attested Intel TDX enclaves."}
+                "Solver float rebalances asynchronously through NEAR Intents 1Click while live execution runs inside a hardware-attested Intel TDX enclave (Phala dstack)."}
             </p>
           </div>
         </section>

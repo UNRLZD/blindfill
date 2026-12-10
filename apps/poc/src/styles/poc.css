@@ -335,6 +335,10 @@
   color: #8a8a8a;
 }
 
+.ep-state-text.is-warn {
+  color: #d68585;
+}
+
 .ep-action-btn {
   border: 1px solid var(--ep-line-strong);
   background: transparent;
@@ -1311,6 +1315,119 @@
   white-space: nowrap;
 }
 
+/* Live Intel TDX Hardware Enclave Band (Zero-Custody Tab) */
+.ep-tdx-band {
+  border-bottom: 1px solid var(--ep-line);
+  background: #0c0c0c;
+}
+
+.ep-tdx-head {
+  min-height: 50px;
+  padding: 10px 36px;
+  border-bottom: 1px solid var(--ep-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.ep-tdx-head-r {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.ep-tdx-verify-link {
+  text-decoration: none;
+  color: var(--ep-t1);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.ep-tdx-verify-link:hover {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.ep-tdx-verify-link:focus-visible {
+  outline: 1.5px solid rgba(244, 244, 242, 0.7);
+  outline-offset: 2px;
+}
+
+.ep-tdx-body {
+  padding: 0 36px 20px;
+}
+
+.ep-tdx-grid {
+  display: flex;
+  flex-direction: column;
+}
+
+.ep-tdx-row {
+  padding: 11px 0;
+  border-bottom: 1px solid var(--ep-line-soft);
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  align-items: center;
+  gap: 14px;
+}
+
+.ep-tdx-row:last-child {
+  border-bottom: none;
+}
+
+.ep-tdx-k {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ep-t2);
+}
+
+.ep-tdx-v {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ep-tdx-val {
+  font-size: 11.5px;
+  color: #c2c2c0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ep-tdx-val.is-bright {
+  color: var(--ep-t1);
+  font-weight: 500;
+}
+
+.ep-tdx-val.is-warn {
+  color: #d68585;
+}
+
+.ep-tdx-appid {
+  letter-spacing: -0.01em;
+}
+
+.ep-tdx-foot {
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ep-line);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ep-t3);
+}
+
+.ep-tdx-fallback {
+  padding: 16px 36px 20px;
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: var(--ep-t2);
+}
+
 /* Flat 2-Column Workspace */
 .ep-two-col {
   display: grid;
@@ -2105,6 +2222,18 @@
   .ep-pane-body {
     padding: 20px 22px 24px;
   }
+
+  .ep-tdx-head {
+    padding: 10px 24px;
+  }
+
+  .ep-tdx-body {
+    padding: 0 24px 18px;
+  }
+
+  .ep-tdx-fallback {
+    padding: 14px 24px 18px;
+  }
 }
 
 @media (max-width: 1023px) {
@@ -2724,6 +2853,24 @@
 
   .ep-pane-body {
     padding: 16px 14px 20px;
+  }
+
+  .ep-tdx-head {
+    padding: 12px 14px;
+  }
+
+  .ep-tdx-body {
+    padding: 0 14px 16px;
+  }
+
+  .ep-tdx-fallback {
+    padding: 12px 14px 16px;
+  }
+
+  .ep-tdx-row {
+    grid-template-columns: 1fr;
+    gap: 5px;
+    padding: 10px 0;
   }
 
   .ep-builder-note {

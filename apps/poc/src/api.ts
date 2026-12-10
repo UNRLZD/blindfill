@@ -7,6 +7,7 @@ import {
   signEvmTransaction,
   signNearDelegateAction,
   signSolanaVersionedTx,
+  verifyTdxAttestation,
   verifyTransferIntentPayload,
   type AttestationReport,
   type ChainId,
@@ -15,7 +16,13 @@ import {
   type TraceStep,
 } from "@unrlzd/blindfill";
 
-export const SOLVER_URL = (import.meta.env.VITE_SOLVER_URL as string | undefined) ?? "https://ct-api.unrealized.trade";
+export const DEFAULT_SOLVER_URL =
+  "https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network";
+export const PINNED_TDX_MRTD =
+  "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70";
+export const PINNED_TDX_COMPOSE_HASH =
+  "25f6f80402acc3a10ef7d1d0cc371fce179c45f26af050eedaf9da19f3775fd0";
+export const SOLVER_URL = (import.meta.env.VITE_SOLVER_URL as string | undefined) ?? DEFAULT_SOLVER_URL;
 export const FAR_USDC = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
 
 export interface DemoAuthSession {
@@ -708,8 +715,52 @@ export async function fetchCatalog(): Promise<CatalogToken[]> {
   return j.tokens ?? [];
 }
 
+export interface EvaluatedAttestation {
+  readonly isLiveTdx: boolean;
+  readonly verified: boolean;
+  readonly check: { readonly ok: boolean; readonly reason?: string } | null;
+  readonly rawQuoteBytes: number;
+  readonly verificationUrl: string | null;
+}
+
+export function evaluateLiveAttestation(
+  attestation: AttestationReport | null | undefined,
+): EvaluatedAttestation {
+  if (!attestation) {
+    return { isLiveTdx: false, verified: false, check: null, rawQuoteBytes: 0, verificationUrl: null };
+  }
+  const baseCheck = verifyTdxAttestation(attestation, [PINNED_TDX_MRTD]);
+  const composeMatches = (attestation.composeHash?.trim().toLowerCase() ?? "") === PINNED_TDX_COMPOSE_HASH;
+  const check =
+    baseCheck.ok && !composeMatches
+      ? { ok: false, reason: "TDX compose_hash does not match pinned enclave release" }
+      : baseCheck;
+  const rawHex = attestation.rawQuoteHex?.replace(/^0x/i, "").trim() ?? "";
+  const rawQuoteBytes = rawHex.length > 0 ? Math.floor(rawHex.length / 2) : 0;
+  const isLiveTdx = Boolean(attestation.teeVerified && attestation.mode === "phase2-intel-tdx");
+  let verificationUrl: string | null = null;
+  if (attestation.verificationUrl) {
+    try {
+      const parsed = new URL(attestation.verificationUrl.trim());
+      if (parsed.protocol === "https:" && parsed.hostname === "trust.phala.com") {
+        verificationUrl = parsed.toString();
+      }
+    } catch {
+      verificationUrl = null;
+    }
+  }
+  return {
+    isLiveTdx,
+    verified: isLiveTdx && check.ok,
+    check,
+    rawQuoteBytes,
+    verificationUrl,
+  };
+}
+
 export async function fetchAttestation(): Promise<AttestationReport> {
   const r = await fetch(`${SOLVER_URL}/v1/attestation`);
+  if (!r.ok) throw new Error(`Attestation HTTP ${r.status}`);
   return (await r.json()) as AttestationReport;
 }
 

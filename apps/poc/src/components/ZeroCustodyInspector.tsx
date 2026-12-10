@@ -1,24 +1,31 @@
 import { useState } from "react";
-import { Check, Copy, Download, KeyRound, ShieldCheck, Wallet } from "lucide-react";
+import { Check, Copy, Cpu, Download, KeyRound, ShieldCheck, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import {
   deriveFarAccount,
   deriveFreshWallet,
   scanDerivedWallets,
+  type AttestationReport,
   type ChainId,
   type SovereignScanReport,
 } from "@unrlzd/blindfill";
-import { hexToBytes, SOLVER_URL, type DemoAuthSession } from "../api.js";
+import { evaluateLiveAttestation, hexToBytes, SOLVER_URL, type DemoAuthSession } from "../api.js";
 import { CHAIN_META } from "./TokenFeedRail.js";
 import { DotLinkBreaker, HalftoneDotField } from "./UnrlzdDotArt.js";
 import "../styles/poc.css";
 
 const CHAINS: readonly ChainId[] = ["solana", "base", "robinhood", "near"];
 
+function shortHex(val: string, head = 14, tail = 10): string {
+  if (val.length <= head + tail + 1) return val;
+  return `${val.slice(0, head)}…${val.slice(-tail)}`;
+}
+
 export function ZeroCustodyInspector(props: {
   readonly session: DemoAuthSession;
   readonly lastSignedPayload: string | null;
   readonly walletIndex: number;
+  readonly attestation?: AttestationReport | null;
 }) {
   const [scan, setScan] = useState<SovereignScanReport | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -61,6 +68,9 @@ export function ZeroCustodyInspector(props: {
 
   const hitsByChain = (chain: ChainId) =>
     scan ? scan.nonZeroWallets.filter((w) => w.chain === chain).length : 0;
+
+  const attestation = props.attestation ?? null;
+  const attEval = evaluateLiveAttestation(attestation);
 
   return (
     <div className="ep-page">
@@ -156,6 +166,150 @@ export function ZeroCustodyInspector(props: {
             <strong className="num">$0 Resting Custody</strong>
           </div>
         </div>
+      </section>
+
+      {/* Live Hardware Enclave Attestation Band */}
+      <section
+        className="ep-tdx-band"
+        data-testid="tdx-attestation-panel"
+        aria-label="Live Intel TDX Hardware Enclave"
+      >
+        <div className="ep-tdx-head">
+          <span className="ep-pane-title">
+            <Cpu size={15} strokeWidth={1.9} aria-hidden="true" />
+            <span>
+              {attEval.isLiveTdx ? "Live Intel TDX Hardware Enclave" : "Solver Enclave Attestation"}
+            </span>
+          </span>
+          <div className="ep-tdx-head-r">
+            {attEval.isLiveTdx ? (
+              <span className={`ep-state-text ${attEval.check?.ok ? "is-bright" : "is-warn"}`}>
+                {attEval.check?.ok ? "Intel TDX · MRTD & report_data bound" : "Attestation Check Failed"}
+              </span>
+            ) : attestation?.mode === "phase1-non-tee" ? (
+              <span className="ep-state-text is-neutral">Phase 1 Non-TEE Mode</span>
+            ) : attestation ? (
+              <span className="ep-state-text is-warn">Unverified</span>
+            ) : (
+              <span className="ep-state-text">Loading</span>
+            )}
+            {attEval.isLiveTdx && attEval.verificationUrl && (
+              <a
+                href={attEval.verificationUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ep-action-btn ep-tdx-verify-link"
+                data-testid="tdx-trust-center-link"
+              >
+                <span>Verify full DCAP quote on Phala Trust Center ↗</span>
+              </a>
+            )}
+          </div>
+        </div>
+
+        {attEval.isLiveTdx && attestation ? (
+          <div className="ep-tdx-body">
+            <div className="ep-tdx-grid">
+              <div className="ep-tdx-row">
+                <span className="ep-tdx-k">MRTD</span>
+                <div className="ep-tdx-v">
+                  <span className="ep-tdx-val num" title={attestation.measurementSha384 ?? undefined}>
+                    {attestation.measurementSha384 ? shortHex(attestation.measurementSha384, 14, 10) : "Unavailable"}
+                  </span>
+                  {attestation.measurementSha384 && (
+                    <button
+                      type="button"
+                      className={`ep-action-btn ${copiedKey === "tdx-mrtd" ? "is-copied" : ""}`}
+                      onClick={() => copyValue("tdx-mrtd", attestation.measurementSha384!, "MRTD")}
+                    >
+                      {copiedKey === "tdx-mrtd" ? <Check size={10} /> : <Copy size={10} />}
+                      <span>{copiedKey === "tdx-mrtd" ? "Copied" : "Copy"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="ep-tdx-row">
+                <span className="ep-tdx-k">Compose Hash</span>
+                <div className="ep-tdx-v">
+                  <span className="ep-tdx-val num" title={attestation.composeHash ?? undefined}>
+                    {attestation.composeHash ? shortHex(attestation.composeHash, 14, 10) : "Unavailable"}
+                  </span>
+                  {attestation.composeHash && (
+                    <button
+                      type="button"
+                      className={`ep-action-btn ${copiedKey === "tdx-compose" ? "is-copied" : ""}`}
+                      onClick={() => copyValue("tdx-compose", attestation.composeHash!, "Compose hash")}
+                    >
+                      {copiedKey === "tdx-compose" ? <Check size={10} /> : <Copy size={10} />}
+                      <span>{copiedKey === "tdx-compose" ? "Copied" : "Copy"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="ep-tdx-row">
+                <span className="ep-tdx-k">App ID</span>
+                <div className="ep-tdx-v">
+                  <span className="ep-tdx-val ep-tdx-appid num" title={attestation.appId ?? undefined}>
+                    {attestation.appId ?? "Unavailable"}
+                  </span>
+                  {attestation.appId && (
+                    <button
+                      type="button"
+                      className={`ep-action-btn ${copiedKey === "tdx-appid" ? "is-copied" : ""}`}
+                      onClick={() => copyValue("tdx-appid", attestation.appId!, "App ID")}
+                    >
+                      {copiedKey === "tdx-appid" ? <Check size={10} /> : <Copy size={10} />}
+                      <span>{copiedKey === "tdx-appid" ? "Copied" : "Copy"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="ep-tdx-row">
+                <span className="ep-tdx-k">report_data Binding Check</span>
+                <div className="ep-tdx-v">
+                  <span className={`ep-tdx-val num ${attEval.check?.ok ? "is-bright" : "is-warn"}`}>
+                    {attEval.check?.ok
+                      ? "Bound · pinned MRTD, compose hash, enclave app_cert, solverFarId + 4 chain floats"
+                      : `Failed · ${attEval.check?.reason ?? "Binding mismatch"}`}
+                  </span>
+                </div>
+              </div>
+
+              <div className="ep-tdx-row">
+                <span className="ep-tdx-k">Raw DCAP Quote</span>
+                <div className="ep-tdx-v">
+                  <span className="ep-tdx-val num">
+                    {attEval.rawQuoteBytes > 0 ? `${attEval.rawQuoteBytes.toLocaleString("en-US")} bytes` : "Unavailable"}
+                  </span>
+                  {attestation.rawQuoteHex && (
+                    <button
+                      type="button"
+                      className={`ep-action-btn ${copiedKey === "tdx-quote" ? "is-copied" : ""}`}
+                      onClick={() => copyValue("tdx-quote", attestation.rawQuoteHex!, "Raw DCAP quote hex")}
+                    >
+                      {copiedKey === "tdx-quote" ? <Check size={10} /> : <Copy size={10} />}
+                      <span>{copiedKey === "tdx-quote" ? "Copied" : "Copy Quote Hex"}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {attestation.disclosure && (
+              <div className="ep-tdx-foot">{attestation.disclosure}</div>
+            )}
+          </div>
+        ) : (
+          <div className="ep-tdx-fallback">
+            {attestation
+              ? attestation.disclosure?.trim() ||
+                "Solver did not return a pinned Intel TDX attestation report."
+              : "Fetching live hardware attestation report from solver."}
+          </div>
+        )}
       </section>
 
       {/* Balanced 2-Column Workspace */}

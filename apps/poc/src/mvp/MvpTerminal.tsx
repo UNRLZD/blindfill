@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ChainId, TraceStep } from "@unrlzd/blindfill";
+import type { AttestationReport, ChainId, TraceStep } from "@unrlzd/blindfill";
 import {
   ArrowRight,
   Check,
@@ -25,6 +25,7 @@ import {
   type TickerQuote,
   type TokenInsightsResponse,
   type TokenRecentTrade,
+  evaluateLiveAttestation,
   fetchTokenInsights,
 } from "../api.js";
 import { FooterLinks } from "../components/FooterLinks.js";
@@ -133,6 +134,7 @@ export interface MvpTerminalProps {
   readonly traceSteps?: readonly TraceStep[];
   readonly positions: readonly PositionRecord[];
   readonly tickers: readonly TickerQuote[];
+  readonly attestation?: AttestationReport | null;
   readonly watchlist: ReadonlySet<string>;
   readonly onToggleWatch: (key: string) => void;
   readonly onOpenTokenPicker: () => void;
@@ -436,6 +438,47 @@ export function MvpTerminal(props: MvpTerminalProps) {
 
   const shieldPositions = tokenPositions.length > 0 ? tokenPositions : props.positions;
   const primaryShieldPos = shieldPositions[0] ?? null;
+  const tdxStatus = useMemo(() => {
+    const att = props.attestation;
+    if (!att) {
+      return {
+        verified: false,
+        solverLabel: "Pooled float",
+        valueText: "Checking...",
+        detailText: "Fetching live hardware attestation from solver.",
+        verificationUrl: null as string | null,
+      };
+    }
+    const evalRes = evaluateLiveAttestation(att);
+    if (evalRes.verified) {
+      const mrtdShort = att.measurementSha384 ? shortAddr(att.measurementSha384, 6, 4) : "";
+      return {
+        verified: true,
+        solverLabel: "Intel TDX Enclave",
+        valueText: "Intel TDX Enclave (Bound)",
+        detailText: mrtdShort
+          ? `MRTD ${mrtdShort} · MRTD & report_data bound locally.`
+          : "Pinned Intel TDX MRTD & report_data bound locally.",
+        verificationUrl: evalRes.verificationUrl,
+      };
+    }
+    if (att.mode === "phase1-non-tee") {
+      return {
+        verified: false,
+        solverLabel: "Non-TEE preview",
+        valueText: "Phase 1 Non-TEE",
+        detailText: "Non-TEE preview mode active. Solver holds bounded working float only.",
+        verificationUrl: null,
+      };
+    }
+    return {
+      verified: false,
+      solverLabel: "Pooled float",
+      valueText: "Check failed",
+      detailText: evalRes.check?.reason ?? "Attestation verification failed.",
+      verificationUrl: evalRes.verificationUrl,
+    };
+  }, [props.attestation]);
 
   return (
     <div className="mvp-terminal-shell" data-testid="mvp-terminal">
@@ -1287,7 +1330,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                           </span>
                           <div className="mvp-bc-copy">
                             <div className="mvp-bc-lbl">Shared Solver</div>
-                            <div className="mvp-bc-sub num">Pooled float</div>
+                            <div className="mvp-bc-sub num">{tdxStatus.solverLabel}</div>
                           </div>
                         </div>
 
@@ -1421,6 +1464,32 @@ export function MvpTerminal(props: MvpTerminalProps) {
                             </div>
                             <div className="mvp-sf-desc">
                               Fresh wallet W keys derive in browser memory and never leave your device.
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="mvp-sf-row" data-testid="mvp-shield-enclave-row">
+                          <Cpu size={14} className="mvp-sf-ico" />
+                          <div className="mvp-sf-body">
+                            <div className="mvp-sf-head">
+                              <span>Hardware enclave</span>
+                              <span className="mvp-sf-val num">{tdxStatus.valueText}</span>
+                            </div>
+                            <div className="mvp-sf-desc">
+                              <span>{tdxStatus.detailText}</span>
+                              {tdxStatus.verified && tdxStatus.verificationUrl && (
+                                <>
+                                  {" "}
+                                  <a
+                                    href={tdxStatus.verificationUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="mvp-sf-link"
+                                  >
+                                    Verify full DCAP quote on Phala Trust Center ↗
+                                  </a>
+                                </>
+                              )}
                             </div>
                           </div>
                         </div>

@@ -2680,6 +2680,26 @@
   flex-shrink: 0;
 }
 
+.mvp-sf-link {
+  color: #dcdcd9;
+  text-decoration: underline;
+  text-decoration-color: rgba(255, 255, 255, 0.28);
+  text-underline-offset: 2px;
+  white-space: nowrap;
+  transition: color 130ms ease, text-decoration-color 130ms ease;
+}
+
+.mvp-sf-link:hover,
+.mvp-sf-link:focus-visible {
+  color: #ffffff;
+  text-decoration-color: rgba(255, 255, 255, 0.68);
+}
+
+.mvp-sf-link:focus-visible {
+  outline: 1.5px solid rgba(244, 244, 242, 0.7);
+  outline-offset: 2px;
+}
+
 .mvp-shield-head .td-muted {
   white-space: nowrap;
   flex-shrink: 0;

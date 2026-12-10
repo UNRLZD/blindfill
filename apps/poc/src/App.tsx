@@ -799,6 +799,7 @@ export function App() {
             traceSteps={traceSteps}
             positions={positions}
             tickers={tickers}
+            attestation={attestation}
             watchlist={watchlist}
             onToggleWatch={toggleWatch}
             onOpenTokenPicker={openTokenPicker}
@@ -1019,7 +1020,12 @@ export function App() {
             )}
 
             {pocTab === "inspector" && (
-              <ZeroCustodyInspector session={session} lastSignedPayload={lastPayload} walletIndex={walletIndex} />
+              <ZeroCustodyInspector
+                session={session}
+                lastSignedPayload={lastPayload}
+                walletIndex={walletIndex}
+                attestation={attestation}
+              />
             )}
 
             {pocTab === "sdk" && <SdkPreviewTab attestation={attestation} rebalanceRoutes={rebalRoutes} />}

@@ -1,8 +1,23 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { executeStealthSplitBuy, hexToBytes, normalizeCandles, normalizeTickers, SOLVER_URL } from "./api.js";
+import type { AttestationReport } from "@unrlzd/blindfill";
+import {
+  PINNED_TDX_COMPOSE_HASH,
+  PINNED_TDX_MRTD,
+  evaluateLiveAttestation,
+  executeStealthSplitBuy,
+  hexToBytes,
+  normalizeCandles,
+  normalizeTickers,
+  SOLVER_URL,
+} from "./api.js";
 import { NEAR_DOTS_GEOMETRY, parseNearDotsSvg } from "./components/nearDotsGeometry.js";
+import { SdkPreviewTab } from "./components/SdkPreviewTab.js";
+import { ZeroCustodyInspector } from "./components/ZeroCustodyInspector.js";
 import {
   buildNearDevelopDots,
   evaluateNearDevelopDot,
@@ -12,10 +27,203 @@ import {
   sampleHalftoneDot,
 } from "./components/UnrlzdDotArt.js";
 
+const LIVE_PHALA_SOLVER_URL =
+  "https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network";
+const LIVE_PHALA_TRUST_URL = "https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d";
+
+function buildTestTdxReport(overrides: Partial<AttestationReport> = {}): AttestationReport {
+  const tlsPubkeySha256 = "5461109b95796cd9f15adb2963a0e0bcdc424f128da9d50120b36336054f424c";
+  const solverFarId = "2d39fe24bd5939b81ca7d4e290bc5ec842f175698c5aa1be965180e884281a70";
+  const chainAddresses = {
+    near: "87ea8fb0343f98d7ef9bd08bcd4e241c8b15821b46a91788b24c5f3ea12a6b6c",
+    solana: "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
+    base: "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
+    robinhood: "0x9D5c87e2Ea18F5F2C7Cf509FDced53DE5536AD77",
+  } as const;
+  const canonical = `near:${chainAddresses.near}|solana:${chainAddresses.solana}|base:${chainAddresses.base}|robinhood:${chainAddresses.robinhood}`;
+  const digest = createHash("sha256")
+    .update(tlsPubkeySha256, "utf8")
+    .update(solverFarId, "utf8")
+    .update(canonical, "utf8")
+    .digest("hex");
+
+  return {
+    mode: "phase2-intel-tdx",
+    teeVerified: true,
+    measurementSha384: PINNED_TDX_MRTD,
+    reportDataHex: `${digest}${"00".repeat(32)}`,
+    tlsPubkeySha256,
+    rawQuoteHex: "ab".repeat(5010),
+    appId: "61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
+    composeHash: PINNED_TDX_COMPOSE_HASH,
+    verificationUrl: LIVE_PHALA_TRUST_URL,
+    solverFarId,
+    chainAddresses,
+    disclosure:
+      "Attested Intel TDX enclave (Phala dstack); enclave app_cert bound in hardware report_data behind Phala TEE Gateway; zero mapping logs between userFarId and W.",
+    ...overrides,
+  };
+}
+
 describe("BlindFill POC app", () => {
-  it("converts disposable root hex cleanly and targets ct-api solver", () => {
+  it("converts disposable root hex cleanly and targets the live Phala Intel TDX solver endpoint", () => {
     expect(hexToBytes("0102ff")).toEqual(new Uint8Array([1, 2, 255]));
-    expect(SOLVER_URL).toBe("https://ct-api.unrealized.trade");
+    expect(SOLVER_URL).toBe(LIVE_PHALA_SOLVER_URL);
+  });
+
+  it("pins exact Phala enclave origin in CSP connect-src (no wildcard) and removes em-dash from index.html title", () => {
+    const headersPath = join(import.meta.dirname, "..", "public", "_headers");
+    const headers = readFileSync(headersPath, "utf8");
+    const connectSrcMatch = headers.match(/connect-src\s+([^;]+);/);
+    expect(connectSrcMatch).not.toBeNull();
+    const connectSrc = connectSrcMatch![1]!;
+    expect(connectSrc).toContain(LIVE_PHALA_SOLVER_URL);
+    expect(connectSrc).not.toContain("*.phala.network");
+
+    const indexHtml = readFileSync(join(import.meta.dirname, "..", "index.html"), "utf8");
+    expect(indexHtml).toContain(`href="${LIVE_PHALA_SOLVER_URL}"`);
+    expect(indexHtml).not.toContain("—");
+  });
+
+  it("enforces pinned MRTD, pinned composeHash, trust.phala.com link host, and honest bound UI in ZeroCustodyInspector", () => {
+    const validReport = buildTestTdxReport();
+    const evalOk = evaluateLiveAttestation(validReport);
+    expect(evalOk.isLiveTdx).toBe(true);
+    expect(evalOk.verified).toBe(true);
+    expect(evalOk.check?.ok).toBe(true);
+    expect(evalOk.rawQuoteBytes).toBe(5010);
+    expect(evalOk.verificationUrl).toBe(LIVE_PHALA_TRUST_URL);
+
+    const session = {
+      sessionToken: "tok",
+      inviteId: "inv1",
+      disposableRootHex: "11".repeat(32),
+      farAccountId: "a".repeat(64),
+      budgetCapUsd: 10,
+      maxSwapUsd: 2,
+      remainingUsd: 10,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(ZeroCustodyInspector, {
+        session,
+        lastSignedPayload: null,
+        walletIndex: 1,
+        attestation: validReport,
+      }),
+    );
+    expect(html).toContain("Live Intel TDX Hardware Enclave");
+    expect(html).toContain("Intel TDX · MRTD &amp; report_data bound");
+    expect(html).toContain(validReport.measurementSha384!);
+    expect(html).toContain(validReport.composeHash!);
+    expect(html).toContain(validReport.appId!);
+    expect(html).toContain("Bound · pinned MRTD, compose hash, enclave app_cert, solverFarId + 4 chain floats");
+    expect(html).toContain("5,010 bytes");
+    expect(html).toContain("Copy Quote Hex");
+    expect(html).toContain("Verify full DCAP quote on Phala Trust Center ↗");
+    expect(html).toContain(`href="${LIVE_PHALA_TRUST_URL}"`);
+    expect(html).not.toContain("—");
+
+    // Non-pinned MRTD MUST fail even when report_data matches
+    const wrongMrtd = buildTestTdxReport({ measurementSha384: "00".repeat(48) });
+    const wrongMrtdEval = evaluateLiveAttestation(wrongMrtd);
+    expect(wrongMrtdEval.verified).toBe(false);
+    expect(wrongMrtdEval.check?.ok).toBe(false);
+    const wrongMrtdHtml = renderToStaticMarkup(
+      createElement(ZeroCustodyInspector, {
+        session,
+        lastSignedPayload: null,
+        walletIndex: 1,
+        attestation: wrongMrtd,
+      }),
+    );
+    expect(wrongMrtdHtml).toContain("Attestation Check Failed");
+    expect(wrongMrtdHtml).not.toContain("MRTD &amp; report_data bound");
+
+    // Non-pinned composeHash MUST fail even when MRTD & report_data match
+    const wrongCompose = buildTestTdxReport({ composeHash: "ff".repeat(32) });
+    const wrongComposeEval = evaluateLiveAttestation(wrongCompose);
+    expect(wrongComposeEval.verified).toBe(false);
+    expect(wrongComposeEval.check?.ok).toBe(false);
+    expect(wrongComposeEval.check?.reason).toMatch(/compose_hash/i);
+
+    // Non-trust.phala.com verificationUrl MUST be rejected and omitted from rendered HTML
+    const badUrls = [
+      "https://evil.example.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
+      "https://trust.phala.com.evil.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
+      "http://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
+      "javascript:alert(1)",
+    ];
+    for (const badUrl of badUrls) {
+      const badLinkReport = buildTestTdxReport({ verificationUrl: badUrl });
+      expect(evaluateLiveAttestation(badLinkReport).verificationUrl).toBeNull();
+      const badLinkHtml = renderToStaticMarkup(
+        createElement(ZeroCustodyInspector, {
+          session,
+          lastSignedPayload: null,
+          walletIndex: 1,
+          attestation: badLinkReport,
+        }),
+      );
+      expect(badLinkHtml).not.toContain("tdx-trust-center-link");
+    }
+
+    // Tampered report_data MUST fail client-side verifyTdxAttestation rather than showing a hardcoded bound state
+    const tampered = buildTestTdxReport({ reportDataHex: "ff".repeat(64) });
+    const tamperedEval = evaluateLiveAttestation(tampered);
+    expect(tamperedEval.check?.ok).toBe(false);
+    const tamperedHtml = renderToStaticMarkup(
+      createElement(ZeroCustodyInspector, {
+        session,
+        lastSignedPayload: null,
+        walletIndex: 1,
+        attestation: tampered,
+      }),
+    );
+    expect(tamperedHtml).toContain("Attestation Check Failed");
+    expect(tamperedHtml).not.toContain("MRTD &amp; report_data bound");
+    expect(tamperedHtml).toContain("TDX report_data key binding mismatch");
+
+    // Honest Phase 1 non-TEE fallback (including empty disclosure fallback)
+    const phase1: AttestationReport = {
+      mode: "phase1-non-tee",
+      teeVerified: false,
+      measurementSha384: null,
+      reportDataHex: null,
+      tlsPubkeySha256: null,
+      solverFarId: validReport.solverFarId,
+      chainAddresses: validReport.chainAddresses,
+      disclosure: "",
+    };
+    const phase1Html = renderToStaticMarkup(
+      createElement(ZeroCustodyInspector, {
+        session,
+        lastSignedPayload: null,
+        walletIndex: 1,
+        attestation: phase1,
+      }),
+    );
+    expect(phase1Html).toContain("Phase 1 Non-TEE Mode");
+    expect(phase1Html).toContain("Solver did not return a pinned Intel TDX attestation report.");
+    expect(phase1Html).not.toContain("MRTD &amp; report_data bound");
+  });
+
+  it("renders accurate live Intel TDX vs projected Confidential Solver Slot comparison in SdkPreviewTab", () => {
+    const validReport = buildTestTdxReport();
+    const html = renderToStaticMarkup(
+      createElement(SdkPreviewTab, {
+        attestation: validReport,
+        rebalanceRoutes: [],
+      }),
+    );
+    expect(html).toContain("Attested Intel TDX Enclave (Phala dstack) + 1Click HTTP (~3.5-4.8 s)");
+    expect(html).toContain("Direct Solver Bus WS (targets 0.76-2.25 s) + Multi-Solver Depth");
+    expect(html).toContain(
+      "Targets 0.76-2.25 s across Base, Robinhood, and Solana (~0.2-0.4 s direct WS finality + measured chain fills)",
+    );
+    expect(html).toContain("Intel TDX Enclave (Bound)");
+    expect(html).not.toContain("Runs on non-TEE VPS today");
+    expect(html).not.toContain("—");
   });
 
   it("refuses Stealth Split under $0.80 instead of clamping slices past budget", async () => {
