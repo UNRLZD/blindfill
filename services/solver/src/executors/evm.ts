@@ -21,6 +21,12 @@ const MC_ABI = parseAbi([
 ]);
 const ERC20_ABI = parseAbi(["function balanceOf(address owner) view returns (uint256)"]);
 
+function isEvmSimulationRevert(err: { code?: number; message?: string }): boolean {
+  const msg = err.message ?? "";
+  if (/insufficient funds for (?:gas|transfer)/i.test(msg)) return false;
+  return err.code === 3 || /(?:execution reverted|CALL_EXCEPTION)/i.test(msg);
+}
+
 interface EvmBuyContext {
   readonly routerTo: string;
   readonly routerValue: string;
@@ -147,6 +153,42 @@ export class EvmExecutor implements ChainExecutor {
     return BigInt(hex || "0x0");
   }
 
+  private async simulateBuyStep(step: { to: string; value?: string; data: string }, fallbackValueWei: bigint): Promise<void> {
+    const valueHex = `0x${BigInt(step.value || fallbackValueWei.toString()).toString(16)}`;
+    const candidates = this.rpcs[1] && this.rpcs[1] !== this.rpcs[0] ? [this.rpcs[0], this.rpcs[1]] : [this.rpcs[0]];
+    for (const url of candidates) {
+      let j: { result?: string; error?: { code?: number; message?: string } } | null;
+      try {
+        const r = await fetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_estimateGas",
+            params: [{ from: this.account.address, to: step.to, value: valueHex, data: step.data }],
+          }),
+          signal: AbortSignal.timeout(4_000),
+        });
+        j = (await r.json()) as { result?: string; error?: { code?: number; message?: string } } | null;
+      } catch {
+        // Transient RPC timeout / HTTP gateway HTML / network failure: try backup or degrade gracefully
+        continue;
+      }
+      if (!j || typeof j !== "object") continue;
+      if (j.error) {
+        if (isEvmSimulationRevert(j.error)) {
+          throw new Error(
+            `Token contract reverted swap simulation on ${this.chain} (unsupported fee-on-transfer tax or honeypot)`,
+          );
+        }
+        // Non-revert RPC error (e.g. insufficient solver float balance or rate limit): do not false-reject quote
+        continue;
+      }
+      if (typeof j.result === "string") return;
+    }
+  }
+
   async quoteBuy(tokenAddress: string, usdAmount: number, slippageBps: number, _tokenUsdPrice: number): Promise<BuyQuoteResult> {
     const ethUsd = await this.getEthUsdPrice();
     const ethDecimal = (usdAmount / ethUsd).toFixed(6);
@@ -154,6 +196,7 @@ export class EvmExecutor implements ChainExecutor {
     // Quote with recipient = placeholder (re-quoted at executeBuy with recipient = W)
     const q = await this.relayQuote(this.account.address, this.account.address, NATIVE, tokenAddress, amountWei, slippageBps);
     const step = q.steps![0]!.items[0]!.data;
+    await this.simulateBuyStep(step, amountWei);
     const expectedOut = q.details!.currencyOut!.amount;
     const minOut = q.details!.currencyOut!.minimumAmount ?? ((BigInt(expectedOut) * BigInt(10_000 - slippageBps)) / 10_000n).toString();
     const parsedOutUsd = Number(q.details!.currencyOut!.amountUsd);

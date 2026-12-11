@@ -4328,10 +4328,11 @@ describe("@unrlzd/blindfill-solver", () => {
     }
   });
 
-  it("resolves SHRUB decimals=9 on curated catalog and fetches + caches missing EVM trending token decimals via on-chain eth_call (0x313ce567)", async () => {
+  it("curates PONS on Robinhood, excludes broken SHRUB from trending, and fetches + caches missing EVM trending token decimals via on-chain eth_call (0x313ce567)", async () => {
     resetTokenCatalogCaches();
     resetMarketDataCaches();
 
+    const excludedShrubAddr = "0x5d9144d2d017386519a7134fcc7f1e4ba22f920c";
     const dynamicHoodAddr = "0x1111111111111111111111111111111111111119";
     const dynamicBaseAddr = "0x2222222222222222222222222222222222222226";
     let hoodDecimalsRpcCalls = 0;
@@ -4343,6 +4344,19 @@ describe("@unrlzd/blindfill-solver", () => {
         return new Response(
           JSON.stringify({
             data: [
+              {
+                attributes: {
+                  address: "0xpoolshrub",
+                  base_token_price_usd: "0.0009",
+                  reserve_in_usd: "90000",
+                  volume_usd: { h24: "2200000" },
+                  market_cap_usd: "900000",
+                },
+                relationships: {
+                  base_token: { data: { id: `robinhood_${excludedShrubAddr}` } },
+                  dex: { data: { id: "uniswap-v2-robinhood" } },
+                },
+              },
               {
                 attributes: {
                   address: "0xpoolhood",
@@ -4359,11 +4373,20 @@ describe("@unrlzd/blindfill-solver", () => {
             ],
             included: [
               {
+                id: `robinhood_${excludedShrubAddr}`,
+                attributes: {
+                  address: excludedShrubAddr,
+                  symbol: "SHRUB",
+                  name: "Lil' Shrub",
+                  decimals: 9,
+                },
+              },
+              {
                 id: `robinhood_${dynamicHoodAddr}`,
                 attributes: {
                   address: dynamicHoodAddr,
-                  symbol: "SHRUB2",
-                  name: "Shrub Nine Dec",
+                  symbol: "NINEDEC",
+                  name: "Nine Dec Token",
                   // decimals intentionally omitted (real GeckoTerminal /trending_pools behavior)
                 },
               },
@@ -4429,10 +4452,12 @@ describe("@unrlzd/blindfill-solver", () => {
 
     try {
       const list1 = await getLiveTokenCatalog(undefined, mockFetch);
-      // Curated SHRUB has real on-chain decimals = 9
-      const curatedShrub = list1.find((t) => t.chain === "robinhood" && t.address === "0x5d9144d2d017386519a7134fcc7f1e4ba22f920c");
-      expect(curatedShrub?.decimals).toBe(9);
-      // Dynamic Robinhood & Base trending tokens resolved via eth_call(0x313ce567)
+      // Curated PONS replaces broken SHRUB on Robinhood, and EXCLUDED_ADDRESSES prevents GeckoTerminal trending from re-injecting SHRUB
+      const curatedPons = list1.find((t) => t.chain === "robinhood" && t.address === "0x39dbed3a2bd333467115de45665cc57f813c4571");
+      expect(curatedPons?.symbol).toBe("PONS");
+      expect(curatedPons?.decimals).toBe(18);
+      expect(list1.find((t) => t.chain === "robinhood" && t.address === excludedShrubAddr)).toBeUndefined();
+      // Dynamic Robinhood (9-decimal) & Base (6-decimal) trending tokens resolved via eth_call(0x313ce567)
       const dynHood = list1.find((t) => t.chain === "robinhood" && t.address === dynamicHoodAddr);
       const dynBase = list1.find((t) => t.chain === "base" && t.address === dynamicBaseAddr);
       expect(dynHood?.decimals).toBe(9);
@@ -4892,6 +4917,150 @@ describe("@unrlzd/blindfill-solver", () => {
       const hitsBefore = verifyFinalityHits;
       await expect(exec.executeBuy(validQuote, recipientW)).rejects.toThrow(/NotEnoughBalance/);
       expect(verifyFinalityHits).toBe(hitsBefore);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("EvmExecutor.quoteBuy simulates swap via eth_estimateGas: rejects contract reverts before Layer 1 payment, passes clean swaps, and degrades gracefully on transient RPC errors", async () => {
+    const floatPriv = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const floatAddr = privateKeyToAccount(floatPriv).address;
+    const shrubAddr = "0x5d9144d2d017386519a7134fcc7f1e4ba22f920c";
+    const ponsAddr = "0x39dbed3a2bd333467115de45665cc57f813c4571";
+    const origFetch = globalThis.fetch;
+
+    let simMode: "revert_code3" | "revert_call_exception" | "ok" | "http_502" | "insufficient_funds" = "revert_code3";
+    let estimateCalls = 0;
+    let lastEstimateParams: unknown = null;
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(
+          JSON.stringify({ status: { tickers: [{ symbol: "ETH", usd: 2000 }] } }),
+          { status: 200 },
+        );
+      }
+      if (u === "https://api.relay.link/quote/v2") {
+        return new Response(
+          JSON.stringify({
+            steps: [
+              {
+                id: "swap",
+                items: [
+                  {
+                    data: {
+                      to: "0xbd665831a520182e944af92b23a317791c5d8efa",
+                      value: "500000000000000",
+                      data: "0xdeadbeef",
+                    },
+                  },
+                ],
+              },
+            ],
+            details: {
+              currencyOut: {
+                amount: "9500000000000000000",
+                minimumAmount: "9215000000000000000",
+                amountUsd: "0.99",
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === "https://hood-primary.invalid" || u === "https://hood-backup.invalid") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: unknown[] };
+        expect(body.method).toBe("eth_estimateGas");
+        estimateCalls += 1;
+        lastEstimateParams = body.params;
+        if (simMode === "revert_code3") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              error: {
+                code: 3,
+                message: "execution reverted: SafeMath: subtraction overflow",
+                data: "0x08c379a0",
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (simMode === "revert_call_exception") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              error: { code: -32000, message: "CALL_EXCEPTION: router reverted" },
+            }),
+            { status: 200 },
+          );
+        }
+        if (simMode === "ok") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x45bed" }), { status: 200 });
+        }
+        if (simMode === "http_502") {
+          return new Response("Bad Gateway", { status: 502 });
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            error: { code: -32000, message: "insufficient funds for gas * price + value: have 0 want 500000000000000" },
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected fetch in quoteBuy simulation test: ${u}`);
+    }) as typeof fetch;
+
+    try {
+      const exec = new EvmExecutor({
+        chain: "robinhood",
+        chainId: 4663,
+        privateKeyHex: floatPriv,
+        rpcs: ["https://hood-primary.invalid", "https://hood-backup.invalid"],
+        dustWei: 22_000_000_000_000n,
+      });
+
+      // (a) Contract revert (execution reverted / code 3) rejects immediately before Layer 1 payment without hitting backup RPC
+      simMode = "revert_code3";
+      estimateCalls = 0;
+      await expect(exec.quoteBuy(shrubAddr, 1, 300, 0)).rejects.toThrow(
+        "Token contract reverted swap simulation on robinhood (unsupported fee-on-transfer tax or honeypot)",
+      );
+      expect(estimateCalls).toBe(1);
+      expect(lastEstimateParams).toEqual([
+        {
+          from: floatAddr,
+          to: "0xbd665831a520182e944af92b23a317791c5d8efa",
+          value: "0x1c6bf52634000",
+          data: "0xdeadbeef",
+        },
+      ]);
+
+      // Also catches CALL_EXCEPTION without code 3
+      simMode = "revert_call_exception";
+      await expect(exec.quoteBuy(shrubAddr, 1, 300, 0)).rejects.toThrow(/unsupported fee-on-transfer tax or honeypot/);
+
+      // (b) Clean eth_estimateGas simulation returns quote cleanly
+      simMode = "ok";
+      const okQuote = await exec.quoteBuy(ponsAddr, 1, 300, 0);
+      expect(okQuote.chain).toBe("robinhood");
+      expect(okQuote.tokenOut).toBe(ponsAddr);
+      expect(okQuote.expectedOut).toBe("9500000000000000000");
+
+      // (c) Transient HTTP 502 transport failure does NOT false-reject the quote
+      simMode = "http_502";
+      const degraded502 = await exec.quoteBuy(ponsAddr, 1, 300, 0);
+      expect(degraded502.expectedOut).toBe("9500000000000000000");
+
+      // Non-revert insufficient-balance RPC error also does NOT false-reject the quote
+      simMode = "insufficient_funds";
+      const degradedFunds = await exec.quoteBuy(ponsAddr, 1, 300, 0);
+      expect(degradedFunds.expectedOut).toBe("9500000000000000000");
     } finally {
       globalThis.fetch = origFetch;
     }

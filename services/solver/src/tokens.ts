@@ -29,7 +29,7 @@ const CURATED_TOKENS: readonly CuratedSeed[] = [
   { chain: "base", address: "0x940181a94a35a4569e4529a3cdfb74e38fd98631", symbol: "AERO", name: "Aerodrome", decimals: 18, venue: "Aerodrome", verifiedPool: true },
   { chain: "base", address: "0x9cb41fd9dc6891bae8187029461bfaadf6cc0c69", symbol: "NOICE", name: "noice", decimals: 18, venue: "Uniswap v3", verifiedPool: true },
   { chain: "robinhood", address: "0x020bfc650a365f8bb26819deaabf3e21291018b4", symbol: "CASHCAT", name: "CASHCAT", decimals: 18, venue: "Uniswap v3", verifiedPool: true },
-  { chain: "robinhood", address: "0x5d9144d2d017386519a7134fcc7f1e4ba22f920c", symbol: "SHRUB", name: "SHRUB", decimals: 9, venue: "Uniswap v2", verifiedPool: true },
+  { chain: "robinhood", address: "0x39dbed3a2bd333467115de45665cc57f813c4571", symbol: "PONS", name: "Pons", decimals: 18, venue: "Uniswap v3", verifiedPool: true },
   { chain: "near", address: "token.rhealab.near", symbol: "RHEA", name: "Rhea Finance", decimals: 18, venue: "Rhea 24-Venue", verifiedPool: true },
   { chain: "near", address: "nene-2250.meme-cooking.near", symbol: "NENE", name: "NENE TOKEN", decimals: 18, venue: "Rhea Pool", verifiedPool: true },
   { chain: "near", address: "token.sweat", symbol: "SWEAT", name: "SWEAT", decimals: 18, venue: "Rhea 24-Venue", verifiedPool: true },
@@ -38,6 +38,11 @@ const CURATED_TOKENS: readonly CuratedSeed[] = [
 const EXCLUDED_SYMBOLS = new Set([
   "SOL", "WSOL", "ETH", "WETH", "NEAR", "WNEAR",
   "USDC", "USDT", "DAI", "USDBC", "USDE", "CBBTC", "CBETH", "WBTC",
+]);
+
+const EXCLUDED_ADDRESSES = new Set([
+  // Broken fee-on-transfer tax token (Robinhood SHRUB) whose transfer() reverts with SafeMath subtraction overflow
+  "0x5d9144d2d017386519a7134fcc7f1e4ba22f920c",
 ]);
 
 interface MarketStats {
@@ -418,6 +423,7 @@ async function fetchGeckoTrending(
       if (
         pendingTrending.length < 6 &&
         !EXCLUDED_SYMBOLS.has(sym) &&
+        !EXCLUDED_ADDRESSES.has(meta.address) &&
         stats.liquidityUsd >= minLiqUsd &&
         stats.priceUsd > 0
       ) {
