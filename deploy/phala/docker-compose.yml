@@ -1,4 +1,5 @@
-# Phala Cloud (dstack) Intel TDX Confidential VM stack for BlindFill Solver.
+# Phala Cloud (dstack) Intel TDX Confidential VM stack for BlindFill Solver
+# with live in-enclave HTTPS via `dstack-ingress` (Cloudflare DNS-01 ACME).
 #
 # Production reproducible builds:
 #   Pin the exact immutable digest emitted by `.github/workflows/docker.yml`:
@@ -8,12 +9,12 @@
 
 services:
   blindfill-solver:
-    # For production verifiable deployments, pin `@sha256:<immutable-digest>` instead of `:latest`.
-    image: ghcr.io/unrlzd/blindfill-solver:latest
+    # Pinned immutable GHCR digest emitted by `.github/workflows/docker.yml`.
+    image: ghcr.io/unrlzd/blindfill-solver@sha256:60c94e3eaed7ab8308820a51f5eadd5c5c9292b05ec6fbb6d2395b48490526bf
     container_name: blindfill-solver
     restart: unless-stopped
     # Bound only to the internal Docker network (not published on public host ports);
-    # `dstack-ingress` terminates TLS inside the enclave and proxies to http://blindfill-solver:8080.
+    # `dstack-ingress` terminates TLS inside the enclave and proxies to blindfill-solver:8080.
     expose:
       - "8080"
     networks:
@@ -24,19 +25,22 @@ services:
       PORT: "8080"
       JOURNAL_DIR: /var/lib/blindfill
       DSTACK_SOCKET_PATH: /var/run/dstack.sock
-      TLS_CERT_PATH: ${TLS_CERT_PATH:-/etc/dstack-tls/live/${DOMAIN:-ct-api.unrealized.trade}/fullchain.pem}
+      TLS_CERT_PATH: ${TLS_CERT_PATH:-/evidences/cert-${DOMAIN:-solver.unrealized.trade}.pem}
       TLS_PUBKEY_SHA256: ${TLS_PUBKEY_SHA256:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-https://confidential.unrealized.trade}
       ONECLICK_API_KEY: ${ONECLICK_API_KEY}
       JUPITER_API_KEY: ${JUPITER_API_KEY:-}
       HELIUS_API_KEY: ${HELIUS_API_KEY:-}
       CODEX_API_KEY: ${CODEX_API_KEY:-}
+      CODEX_MAX_CALLS_PER_DAY: ${CODEX_MAX_CALLS_PER_DAY:-300}
       SOLVER_FAR_SEED_HEX: ${SOLVER_FAR_SEED_HEX}
+      SOLVER_SPREAD_BPS: ${SOLVER_SPREAD_BPS:-25}
       DEMO_MASTER_SECRET: ${DEMO_MASTER_SECRET}
       DEMO_FAUCET_FAR_SEED_HEX: ${DEMO_FAUCET_FAR_SEED_HEX:-}
       BLINDFILL_INVITE_CODES: ${BLINDFILL_INVITE_CODES}
       FOUNDER_ADMIN_TOKEN: ${FOUNDER_ADMIN_TOKEN:-}
       DEMO_MODE_ONLY: ${DEMO_MODE_ONLY:-true}
+      DEMO_INITIAL_FUND_USD: ${DEMO_INITIAL_FUND_USD:-10}
       DEMO_MAX_SESSION_USD: ${DEMO_MAX_SESSION_USD:-10}
       DEMO_MAX_SWAP_USD: ${DEMO_MAX_SWAP_USD:-2}
       DEMO_MAX_SWAPS_PER_HOUR: ${DEMO_MAX_SWAPS_PER_HOUR:-30}
@@ -57,7 +61,7 @@ services:
     volumes:
       - /var/run/dstack.sock:/var/run/dstack.sock
       - solver_journal:/var/lib/blindfill
-      - dstack_tls:/etc/dstack-tls:ro
+      - dstack_evidences:/evidences:ro
     healthcheck:
       test:
         [
@@ -71,10 +75,10 @@ services:
       start_period: 10s
       retries: 3
 
-  # Optional in-enclave TLS termination via Cloudflare DNS-01 ACME (`dstack-ingress`).
-  # Omit this service if terminating TLS via Phala's default gateway and provide TLS_PUBKEY_SHA256 instead.
+  # In-enclave TLS termination via Cloudflare DNS-01 ACME (`dstack-ingress`).
+  # Let's Encrypt private key is generated and stays strictly inside the Intel TDX CVM.
   dstack-ingress:
-    image: dstacktee/dstack-ingress:2.8
+    image: ghcr.io/dstack-tee/dstack-ingress:2.8@sha256:60e682449534715a2f2e5b72326ca4229209c8e26c931c6f34d27e02200ac086
     container_name: blindfill-dstack-ingress
     restart: unless-stopped
     depends_on:
@@ -86,17 +90,16 @@ services:
       - blindfill_internal
     environment:
       DNS_PROVIDER: cloudflare
-      DOMAIN: ${DOMAIN:-ct-api.unrealized.trade}
-      TARGET_ENDPOINT: http://blindfill-solver:8080
-      CF_API_TOKEN: ${CF_API_TOKEN}
-      CLOUDFLARE_API_TOKEN: ${CF_API_TOKEN}
-      CF_ZONE_ID: ${CF_ZONE_ID}
+      CLOUDFLARE_API_TOKEN: ${CLOUDFLARE_API_TOKEN}
+      DOMAIN: ${DOMAIN:-solver.unrealized.trade}
+      GATEWAY_DOMAIN: ${GATEWAY_DOMAIN:-gateway.dstack-pha1-prod5.phala.network}
+      TARGET_ENDPOINT: blindfill-solver:8080
       CERTBOT_EMAIL: ${CERTBOT_EMAIL:-ops@unrealized.trade}
-      GATEWAY_DOMAIN: ${GATEWAY_DOMAIN:-_.dstack-prod5.phala.network}
-      SET_CAA: "true"
+      SET_CAA: ${SET_CAA:-true}
     volumes:
       - /var/run/dstack.sock:/var/run/dstack.sock
       - dstack_tls:/etc/letsencrypt
+      - dstack_evidences:/evidences
 
 networks:
   blindfill_internal:
@@ -105,3 +108,4 @@ networks:
 volumes:
   solver_journal:
   dstack_tls:
+  dstack_evidences:

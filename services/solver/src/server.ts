@@ -162,6 +162,14 @@ function sendJson(
   res.end(payload);
 }
 
+function isValidAdminToken(req: IncomingMessage, founderAdminToken: string | undefined): boolean {
+  if (!founderAdminToken) return false;
+  const tokenHeader = typeof req.headers["x-admin-token"] === "string" ? req.headers["x-admin-token"] : "";
+  const givenBuf = Buffer.from(tokenHeader, "utf8");
+  const expectedBuf = Buffer.from(founderAdminToken, "utf8");
+  return givenBuf.length === expectedBuf.length && timingSafeEqual(givenBuf, expectedBuf);
+}
+
 function logEvent(level: number, msg: string, fields: Record<string, unknown> = {}): void {
   // Never log secrets or userFarId <-> recipientW mappings
   console.log(JSON.stringify({ t: new Date().toISOString(), level, svc: "blindfill-solver", msg, ...fields }));
@@ -575,12 +583,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       }
 
       if (req.method === "POST" && path === "/v1/demo/pause") {
-        const tokenHeader = typeof req.headers["x-admin-token"] === "string" ? req.headers["x-admin-token"] : "";
-        if (
-          !deps.founderAdminToken ||
-          tokenHeader.length !== deps.founderAdminToken.length ||
-          !timingSafeEqual(Buffer.from(tokenHeader), Buffer.from(deps.founderAdminToken))
-        ) {
+        if (!isValidAdminToken(req, deps.founderAdminToken)) {
           sendJson(res, 403, { error: "Forbidden" }, cors);
           return;
         }
@@ -588,6 +591,31 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         demoGuard.setPaused(Boolean(body.paused));
         logEvent(30, "founder pause toggled", { paused: demoGuard.isPaused() });
         sendJson(res, 200, { paused: demoGuard.isPaused() }, cors);
+        return;
+      }
+
+      if (req.method === "GET" && path === "/v1/admin/invites") {
+        if (!isValidAdminToken(req, deps.founderAdminToken)) {
+          sendJson(res, 403, { error: "Forbidden" }, cors);
+          return;
+        }
+        const invites = demoGuard.getInviteTelemetry();
+        const openedCount = invites.filter((row) => row.status !== "NOT_OPENED").length;
+        const tradedCount = invites.filter((row) => row.status === "TRADED").length;
+        sendJson(
+          res,
+          200,
+          {
+            paused: demoGuard.isPaused(),
+            maxBudgetUsd: demoGuard.maxBudgetUsd,
+            maxSwapUsd: demoGuard.maxSwapUsd,
+            totalInvites: invites.length,
+            openedCount,
+            tradedCount,
+            invites,
+          },
+          cors,
+        );
         return;
       }
 

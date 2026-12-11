@@ -20,14 +20,46 @@ export interface DemoSession {
   readonly fundedInitialUsd: number;
 }
 
+export type InviteTelemetryStatus = "NOT_OPENED" | "LOGGED_IN" | "TRADED";
+
+export interface InviteTelemetryRow {
+  readonly index: number;
+  readonly inviteId: string;
+  readonly codeHint: string;
+  readonly status: InviteTelemetryStatus;
+  readonly fundedUsd: number;
+  readonly spentUsd: number;
+  readonly budgetCapUsd: number;
+  readonly totalSwapCount: number;
+  readonly swapsLastHour: number;
+  readonly firstLoginAt: string | null;
+  readonly lastActiveAt: string | null;
+  readonly hasBoundKey: boolean;
+  readonly farAccountIdPrefix: string | null;
+}
+
 interface PersistedInviteUsage {
   spentUsd: number;
   fundedInitialUsd: number;
   swapTimestampsMs: number[];
   boundFarAccountId?: string;
+  firstLoginAtMs?: number;
+  lastActiveAtMs?: number;
+  totalSwapCount?: number;
 }
 
 const FAR_ACCOUNT_ID_RE = /^[0-9a-f]{64}$/i;
+
+function maskInviteCode(code: string): string {
+  const trimmed = code.trim();
+  if (trimmed.length >= 10) {
+    return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+  }
+  if (trimmed.length >= 8) {
+    return `${trimmed.slice(0, 2)}...${trimmed.slice(-2)}`;
+  }
+  return "***";
+}
 
 /**
  * Demo Guard:
@@ -45,6 +77,7 @@ const FAR_ACCOUNT_ID_RE = /^[0-9a-f]{64}$/i;
 export class DemoGuard {
   private readonly masterSecret: string;
   private readonly inviteHashes = new Map<string, string>();
+  private readonly configuredInvites: Array<{ readonly index: number; readonly inviteId: string; readonly codeHint: string }> = [];
   private readonly sessionsByToken = new Map<string, DemoSession>();
   private readonly sessionsByInvite = new Map<string, DemoSession>();
   private readonly sessionsByInviteAndAccount = new Map<string, DemoSession>();
@@ -73,6 +106,11 @@ export class DemoGuard {
       const code = opts.inviteCodes[i]!;
       const id = `invite-${i + 1}-${createHmac("sha256", this.masterSecret).update(code).digest("hex").slice(0, 8)}`;
       this.inviteHashes.set(code, id);
+      this.configuredInvites.push({
+        index: i + 1,
+        inviteId: id,
+        codeHint: maskInviteCode(code),
+      });
     }
     if (opts.stateDir) {
       mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
@@ -85,11 +123,25 @@ export class DemoGuard {
             typeof v.boundFarAccountId === "string" && FAR_ACCOUNT_ID_RE.test(v.boundFarAccountId.trim())
               ? v.boundFarAccountId.trim().toLowerCase()
               : undefined;
+          const swapTimestampsMs = Array.isArray(v.swapTimestampsMs)
+            ? v.swapTimestampsMs.filter((n) => typeof n === "number" && Number.isFinite(n))
+            : [];
+          const totalSwapCount =
+            typeof v.totalSwapCount === "number" && Number.isFinite(v.totalSwapCount) && v.totalSwapCount >= 0
+              ? Math.max(Math.floor(v.totalSwapCount), swapTimestampsMs.length)
+              : swapTimestampsMs.length;
+          const firstLoginAtMs =
+            typeof v.firstLoginAtMs === "number" && Number.isFinite(v.firstLoginAtMs) ? v.firstLoginAtMs : undefined;
+          const lastActiveAtMs =
+            typeof v.lastActiveAtMs === "number" && Number.isFinite(v.lastActiveAtMs) ? v.lastActiveAtMs : undefined;
           this.persistedUsage.set(k, {
             spentUsd: typeof v.spentUsd === "number" && Number.isFinite(v.spentUsd) ? v.spentUsd : 0,
             fundedInitialUsd: typeof v.fundedInitialUsd === "number" && Number.isFinite(v.fundedInitialUsd) ? v.fundedInitialUsd : 0,
-            swapTimestampsMs: Array.isArray(v.swapTimestampsMs) ? v.swapTimestampsMs.filter((n) => typeof n === "number" && Number.isFinite(n)) : [],
+            swapTimestampsMs,
+            totalSwapCount,
             ...(bound ? { boundFarAccountId: bound } : {}),
+            ...(firstLoginAtMs !== undefined ? { firstLoginAtMs } : {}),
+            ...(lastActiveAtMs !== undefined ? { lastActiveAtMs } : {}),
           });
         }
       }
@@ -109,7 +161,7 @@ export class DemoGuard {
     this.paused = next;
   }
 
-  authenticateInvite(code: string, clientFarAccountId?: string): DemoSession {
+  authenticateInvite(code: string, clientFarAccountId?: string, nowMs = Date.now()): DemoSession {
     if (this.paused) throw new Error("Demo mode is temporarily paused by operator");
     let matchedId: string | null = null;
     const givenBuf = Buffer.from(code.trim(), "utf8");
@@ -136,16 +188,18 @@ export class DemoGuard {
 
     if (trimmedClientId.length > 0 && !preserveLegacyFunded) {
       const normalizedClientId = trimmedClientId.toLowerCase();
-      let usage = existingUsage;
-      if (!usage) {
-        usage = { spentUsd: 0, fundedInitialUsd: 0, swapTimestampsMs: [], boundFarAccountId: normalizedClientId };
-        this.persistedUsage.set(matchedId, usage);
-        this.persistUsage();
-      } else if (!usage.boundFarAccountId) {
-        usage = { ...usage, boundFarAccountId: normalizedClientId };
-        this.persistedUsage.set(matchedId, usage);
-        this.persistUsage();
-      }
+      const baseSwapTimestamps = existingUsage?.swapTimestampsMs ?? [];
+      const usage: PersistedInviteUsage = {
+        spentUsd: existingUsage?.spentUsd ?? 0,
+        fundedInitialUsd: existingUsage?.fundedInitialUsd ?? 0,
+        swapTimestampsMs: baseSwapTimestamps,
+        totalSwapCount: existingUsage?.totalSwapCount ?? baseSwapTimestamps.length,
+        boundFarAccountId: existingUsage?.boundFarAccountId ?? normalizedClientId,
+        firstLoginAtMs: existingUsage?.firstLoginAtMs ?? nowMs,
+        lastActiveAtMs: nowMs,
+      };
+      this.persistedUsage.set(matchedId, usage);
+      this.persistUsage();
 
       const boundFarAccountId = usage.boundFarAccountId!;
       const isPrimaryBound = boundFarAccountId === normalizedClientId;
@@ -167,7 +221,7 @@ export class DemoGuard {
       }
 
       const sessionToken = createHmac("sha256", this.masterSecret)
-        .update(`session:${matchedId}:${normalizedClientId}:${Date.now()}`)
+        .update(`session:${matchedId}:${normalizedClientId}:${nowMs}`)
         .digest("hex");
       const session: DemoSession = {
         sessionToken,
@@ -188,15 +242,27 @@ export class DemoGuard {
       return session;
     }
 
+    const baseSwapTimestamps = existingUsage?.swapTimestampsMs ?? [];
+    const usage: PersistedInviteUsage = {
+      spentUsd: existingUsage?.spentUsd ?? 0,
+      fundedInitialUsd: existingUsage?.fundedInitialUsd ?? 0,
+      swapTimestampsMs: baseSwapTimestamps,
+      totalSwapCount: existingUsage?.totalSwapCount ?? baseSwapTimestamps.length,
+      ...(existingUsage?.boundFarAccountId ? { boundFarAccountId: existingUsage.boundFarAccountId } : {}),
+      firstLoginAtMs: existingUsage?.firstLoginAtMs ?? nowMs,
+      lastActiveAtMs: nowMs,
+    };
+    this.persistedUsage.set(matchedId, usage);
+    this.persistUsage();
+
     const existing = this.sessionsByInvite.get(matchedId);
     if (existing && existing.disposableRootHex !== "") return existing;
 
-    const usage = this.persistedUsage.get(matchedId) ?? { spentUsd: 0, fundedInitialUsd: 0, swapTimestampsMs: [] };
     // Legacy CLI / test fallback when clientFarAccountId is omitted: derive isolated disposable demo root per invite.
     const rawRoot = createHmac("sha256", this.masterSecret).update(`disposable-root:${matchedId}`).digest();
     const disposableRoot = expandRootSeed(new Uint8Array(rawRoot), "demo-invite-root");
     const far = deriveFarAccount(disposableRoot);
-    const sessionToken = createHmac("sha256", this.masterSecret).update(`session:${matchedId}:${Date.now()}`).digest("hex");
+    const sessionToken = createHmac("sha256", this.masterSecret).update(`session:${matchedId}:${nowMs}`).digest("hex");
     const isBoundElsewhere = Boolean(usage.boundFarAccountId && usage.boundFarAccountId !== far.account.accountId.toLowerCase());
 
     const session: DemoSession = {
@@ -244,7 +310,7 @@ export class DemoGuard {
     return true;
   }
 
-  finishFunding(inviteId: string, usdAmount: number, succeeded: boolean): void {
+  finishFunding(inviteId: string, usdAmount: number, succeeded: boolean, nowMs = Date.now()): void {
     this.inFlightFunding.delete(inviteId);
     if (!succeeded) return;
     const prevUsage = this.persistedUsage.get(inviteId);
@@ -252,11 +318,15 @@ export class DemoGuard {
     if (!primary && !prevUsage) return;
 
     const fundedInitialUsd = Math.max(prevUsage?.fundedInitialUsd ?? 0, primary?.fundedInitialUsd ?? 0) + usdAmount;
+    const swapTimestampsMs = prevUsage?.swapTimestampsMs ?? primary?.swapTimestampsMs ?? [];
     const nextUsage: PersistedInviteUsage = {
       spentUsd: prevUsage?.spentUsd ?? primary?.spentUsd ?? 0,
       fundedInitialUsd,
-      swapTimestampsMs: prevUsage?.swapTimestampsMs ?? primary?.swapTimestampsMs ?? [],
+      swapTimestampsMs,
+      totalSwapCount: prevUsage?.totalSwapCount ?? swapTimestampsMs.length,
       ...(prevUsage?.boundFarAccountId ? { boundFarAccountId: prevUsage.boundFarAccountId } : {}),
+      ...(prevUsage?.firstLoginAtMs !== undefined ? { firstLoginAtMs: prevUsage.firstLoginAtMs } : {}),
+      lastActiveAtMs: nowMs,
     };
     this.persistedUsage.set(inviteId, nextUsage);
     this.persistUsage();
@@ -308,11 +378,15 @@ export class DemoGuard {
     const nextSpent = (prevUsage?.spentUsd ?? s.spentUsd) + usdAmount;
     const nextFunded = Math.max(prevUsage?.fundedInitialUsd ?? 0, s.fundedInitialUsd);
     const nextTimestamps = [...recentSwaps, nowMs];
+    const prevTotalSwapCount = prevUsage?.totalSwapCount ?? sharedTimestamps.length;
     const nextUsage: PersistedInviteUsage = {
       spentUsd: nextSpent,
       fundedInitialUsd: nextFunded,
       swapTimestampsMs: nextTimestamps,
+      totalSwapCount: prevTotalSwapCount + 1,
       ...(prevUsage?.boundFarAccountId ? { boundFarAccountId: prevUsage.boundFarAccountId } : {}),
+      ...(prevUsage?.firstLoginAtMs !== undefined ? { firstLoginAtMs: prevUsage.firstLoginAtMs } : {}),
+      lastActiveAtMs: nowMs,
     };
     this.persistedUsage.set(s.inviteId, nextUsage);
     this.persistUsage();
@@ -333,6 +407,40 @@ export class DemoGuard {
       this.sessionsByInvite.set(s.inviteId, updated);
     }
     return updated;
+  }
+
+  getInviteTelemetry(nowMs = Date.now()): readonly InviteTelemetryRow[] {
+    return this.configuredInvites.map(({ index, inviteId, codeHint }) => {
+      const usage = this.persistedUsage.get(inviteId);
+      const fundedUsd = usage?.fundedInitialUsd ?? 0;
+      const spentUsd = usage?.spentUsd ?? 0;
+      const swapTimestampsMs = usage?.swapTimestampsMs ?? [];
+      const totalSwapCount = usage?.totalSwapCount ?? swapTimestampsMs.length;
+      const swapsLastHour = swapTimestampsMs.filter((t) => nowMs - t < 3_600_000).length;
+      const boundFarAccountId = usage?.boundFarAccountId;
+      const status: InviteTelemetryStatus =
+        totalSwapCount > 0 || spentUsd > 0 || swapTimestampsMs.length > 0
+          ? "TRADED"
+          : usage?.firstLoginAtMs != null || fundedUsd > 0 || Boolean(boundFarAccountId)
+            ? "LOGGED_IN"
+            : "NOT_OPENED";
+
+      return {
+        index,
+        inviteId,
+        codeHint,
+        status,
+        fundedUsd,
+        spentUsd,
+        budgetCapUsd: this.maxBudgetUsd,
+        totalSwapCount,
+        swapsLastHour,
+        firstLoginAt: usage?.firstLoginAtMs != null ? new Date(usage.firstLoginAtMs).toISOString() : null,
+        lastActiveAt: usage?.lastActiveAtMs != null ? new Date(usage.lastActiveAtMs).toISOString() : null,
+        hasBoundKey: Boolean(boundFarAccountId),
+        farAccountIdPrefix: boundFarAccountId ? boundFarAccountId.slice(0, 12) : null,
+      };
+    });
   }
 
   /** External withdrawals are strictly locked in Demo Mode (fails closed whenever demoModeOnly or demo token present). */

@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { verifyTdxAttestation, type AttestationReport, type ChainId } from "@unrlzd/blindfill";
@@ -487,6 +487,107 @@ describe("Phala dstack Intel TDX attestation provider", () => {
         chainAddresses: SAMPLE_CHAIN_ADDRESSES,
       });
       expect(quoteCalls).toBe(4);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("busts cache and follows Certbot symlinks when /etc/letsencrypt/live/<domain>/fullchain.pem transitions missing -> symlinked fullchain -> renewed symlink", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bf-tdx-certbot-"));
+    try {
+      const domain = "solver.unrealized.trade";
+      const archiveDir = join(dir, "archive", domain);
+      const liveDir = join(dir, "live", domain);
+      const liveFullchain = join(liveDir, "fullchain.pem");
+
+      const appCert = generateSelfSignedCertPem(dir, "enclave-boot.phala.network");
+      const intermediateCa = generateSelfSignedCertPem(dir, "le-intermediate.example");
+      const leafV1 = generateSelfSignedCertPem(dir, `${domain}-v1`);
+      const leafV2 = generateSelfSignedCertPem(dir, `${domain}-v2`);
+      const expectedMrtd = "91".repeat(48);
+
+      let nowMs = 1_760_000_000_000;
+      let quoteCalls = 0;
+
+      const mockClient: DstackClientLike = {
+        async getQuote(reportData) {
+          quoteCalls += 1;
+          const bytes = Buffer.isBuffer(reportData) ? reportData : Buffer.from(reportData);
+          return { quote: buildMockTdxQuoteV4Hex({ mrtdHex: expectedMrtd, reportData: bytes }) };
+        },
+        async info() {
+          return {
+            app_id: "61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
+            app_cert: appCert.certPem,
+            tcb_info: { mrtd: expectedMrtd, compose_hash: "aa".repeat(32) },
+          };
+        },
+      };
+
+      const provider = new DstackAttestationProvider({
+        client: mockClient,
+        tlsCertPath: liveFullchain,
+        cacheTtlMs: 300_000,
+        env: {},
+        now: () => nowMs,
+      });
+
+      // 1. At startup, Certbot has not yet issued the cert (live path does not exist)
+      const bootReport = await provider.getAttestation({
+        solverFarId: SAMPLE_SOLVER_FAR_ID,
+        chainAddresses: SAMPLE_CHAIN_ADDRESSES,
+      });
+      expect(quoteCalls).toBe(1);
+      expect(bootReport.tlsPubkeySha256).toBe(appCert.expectedSpkiSha256);
+      expect(bootReport.disclosure).toMatch(/enclave app_cert bound/);
+
+      // Repeated call within TTL while still missing hits cache
+      nowMs += 5_000;
+      await provider.getAttestation({
+        solverFarId: SAMPLE_SOLVER_FAR_ID,
+        chainAddresses: SAMPLE_CHAIN_ADDRESSES,
+      });
+      expect(quoteCalls).toBe(1);
+
+      // 2. Certbot completes DNS-01 and creates archive/fullchain1.pem + relative symlink live/fullchain.pem
+      mkdirSync(archiveDir, { recursive: true });
+      mkdirSync(liveDir, { recursive: true });
+      writeFileSync(join(archiveDir, "fullchain1.pem"), `${leafV1.certPem}\n${intermediateCa.certPem}`, "utf8");
+      symlinkSync(`../../archive/${domain}/fullchain1.pem`, liveFullchain);
+
+      // Within TTL: statSync follows the symlink, cacheKey changes from "missing" -> target stat signature, re-quotes immediately
+      nowMs += 5_000;
+      const liveReportV1 = await provider.getAttestation({
+        solverFarId: SAMPLE_SOLVER_FAR_ID,
+        chainAddresses: SAMPLE_CHAIN_ADDRESSES,
+      });
+      expect(quoteCalls).toBe(2);
+      expect(liveReportV1.tlsPubkeySha256).toBe(leafV1.expectedSpkiSha256);
+      expect(liveReportV1.tlsPubkeySha256).not.toBe(intermediateCa.expectedSpkiSha256);
+      expect(liveReportV1.disclosure).toMatch(/live TLS SPKI cert-bound/);
+      const expectedDigestV1 = computeReportDataHex(
+        leafV1.expectedSpkiSha256,
+        SAMPLE_SOLVER_FAR_ID,
+        SAMPLE_CHAIN_ADDRESSES,
+      );
+      expect(liveReportV1.reportDataHex).toBe(`${expectedDigestV1}${"0".repeat(64)}`);
+      expect(verifyTdxAttestation(liveReportV1, [expectedMrtd])).toEqual({ ok: true });
+
+      // 3. Certbot renewal writes archive/fullchain2.pem (distinct inode) and atomically retargets the symlink
+      writeFileSync(join(archiveDir, "fullchain2.pem"), `${leafV2.certPem}\n${intermediateCa.certPem}`, "utf8");
+      const tmpLink = join(liveDir, "fullchain.pem.tmp");
+      symlinkSync(`../../archive/${domain}/fullchain2.pem`, tmpLink);
+      renameSync(tmpLink, liveFullchain);
+
+      // Even without advancing TTL or faking mtime, target inode changed -> immediately busts cache and re-quotes
+      const liveReportV2 = await provider.getAttestation({
+        solverFarId: SAMPLE_SOLVER_FAR_ID,
+        chainAddresses: SAMPLE_CHAIN_ADDRESSES,
+      });
+      expect(quoteCalls).toBe(3);
+      expect(liveReportV2.tlsPubkeySha256).toBe(leafV2.expectedSpkiSha256);
+      expect(liveReportV2.reportDataHex).not.toBe(liveReportV1.reportDataHex);
+      expect(verifyTdxAttestation(liveReportV2, [expectedMrtd])).toEqual({ ok: true });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

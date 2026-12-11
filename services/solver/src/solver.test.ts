@@ -3694,4 +3694,231 @@ describe("@unrlzd/blindfill-solver", () => {
       backupServer.close();
     }
   });
+
+  it("gates GET /v1/admin/invites strictly by x-admin-token, tracks NOT_OPENED -> LOGGED_IN -> TRADED telemetry, persists across reload, preserves totalSwapCount past 1h, and leaks zero secrets", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bf-admin-invites-"));
+    try {
+      const masterSecret = "super-secret-demo-master-key-9999";
+      const adminToken = "founder-admin-token-42";
+      const codes = ["AGLS-4821-F39C", "BETA-9012-K88M", "short7", "EIGHTCHR"] as const;
+      const boundClientFar = "abcdef0123456789".repeat(4);
+
+      const guard = new DemoGuard({
+        masterSecret,
+        inviteCodes: codes,
+        maxBudgetUsd: 10,
+        maxSwapUsd: 2,
+        maxSwapsPerHour: 30,
+        stateDir: dir,
+      });
+
+      const makeServer = (demoGuard: DemoGuard, founderAdminToken?: string) => {
+        const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: codes.join(",") });
+        return createSolverServer({
+          config,
+          oneClickApiKey: "fake",
+          founderAdminToken,
+          demoModeOnly: true,
+          settlement: {
+            mode: "oneclick-far-http",
+            getSolverFarId: () => "a".repeat(64),
+            submitUserPayment: async () => ({ intentId: "i1", ackMs: 10 }),
+            waitForFinality: async () => ({ intentId: "i1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+            creditUserPrivateBalance: async () => ({ intentId: "c1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+          },
+          ledger: new FloatLedger(),
+          demoGuard,
+          executors: {},
+        });
+      };
+
+      // 1) Unset founderAdminToken -> always 403 even with header
+      const { server: noAdminSrv } = makeServer(guard, undefined);
+      await new Promise<void>((r) => noAdminSrv.listen(0, "127.0.0.1", r));
+      try {
+        const noAdminBase = `http://127.0.0.1:${(noAdminSrv.address() as { port: number }).port}`;
+        const rUnset = await fetch(`${noAdminBase}/v1/admin/invites`, { headers: { "x-admin-token": adminToken } });
+        expect(rUnset.status).toBe(403);
+        expect(await rUnset.json()).toEqual({ error: "Forbidden" });
+      } finally {
+        noAdminSrv.close();
+      }
+
+      const { server } = makeServer(guard, adminToken);
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      try {
+        const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+        // 2) Auth gating: missing, wrong length, wrong value, same UTF-16 length multi-byte UTF-8 -> 403
+        for (const badHeaders of [
+          {},
+          { "x-admin-token": "short" },
+          { "x-admin-token": "founder-admin-token-43" },
+          { "x-admin-token": `founder-admin-token-4é` },
+        ] as Array<Record<string, string>>) {
+          const r = await fetch(`${base}/v1/admin/invites`, { headers: badHeaders });
+          expect(r.status).toBe(403);
+          expect(await r.json()).toEqual({ error: "Forbidden" });
+        }
+
+        // 3) Initial state: all 4 NOT_OPENED, cache-control: no-store
+        const r0 = await fetch(`${base}/v1/admin/invites`, { headers: { "x-admin-token": adminToken } });
+        expect(r0.status).toBe(200);
+        expect(r0.headers.get("cache-control")).toBe("no-store");
+        const body0 = (await r0.json()) as {
+          paused: boolean;
+          maxBudgetUsd: number;
+          maxSwapUsd: number;
+          totalInvites: number;
+          openedCount: number;
+          tradedCount: number;
+          invites: Array<{
+            index: number;
+            inviteId: string;
+            codeHint: string;
+            status: string;
+            fundedUsd: number;
+            spentUsd: number;
+            budgetCapUsd: number;
+            totalSwapCount: number;
+            swapsLastHour: number;
+            firstLoginAt: string | null;
+            lastActiveAt: string | null;
+            hasBoundKey: boolean;
+            farAccountIdPrefix: string | null;
+          }>;
+        };
+        expect(body0.paused).toBe(false);
+        expect(body0.maxBudgetUsd).toBe(10);
+        expect(body0.maxSwapUsd).toBe(2);
+        expect(body0.totalInvites).toBe(4);
+        expect(body0.openedCount).toBe(0);
+        expect(body0.tradedCount).toBe(0);
+        expect(body0.invites.map((i) => i.index)).toEqual([1, 2, 3, 4]);
+        expect(body0.invites.map((i) => i.codeHint)).toEqual(["AGLS...F39C", "BETA...K88M", "***", "EI...HR"]);
+        expect(body0.invites.every((i) => i.status === "NOT_OPENED" && i.firstLoginAt === null && i.lastActiveAt === null && !i.hasBoundKey && i.farAccountIdPrefix === null)).toBe(true);
+
+        // 4) Transitions: invite 1 logs in with bound browser key -> funded -> trades; invite 2 logs in legacy (no swaps)
+        const t0 = Date.now() - 3_700_000; // > 1 hour ago
+        const sess1 = guard.authenticateInvite(codes[0], boundClientFar, t0);
+        expect(guard.tryBeginFunding(sess1.inviteId, boundClientFar)).toBe(true);
+        guard.finishFunding(sess1.inviteId, 10, true, t0 + 1_000);
+
+        const sess2 = guard.authenticateInvite(codes[1], undefined, t0 + 2_000);
+
+        // Mid-check: invite 1 & 2 are LOGGED_IN (0 traded)
+        const r1 = await fetch(`${base}/v1/admin/invites`, { headers: { "x-admin-token": adminToken } });
+        expect(r1.status).toBe(200);
+        const body1 = (await r1.json()) as typeof body0;
+        expect(body1.openedCount).toBe(2);
+        expect(body1.tradedCount).toBe(0);
+        expect(body1.invites[0]!.status).toBe("LOGGED_IN");
+        expect(body1.invites[0]!.fundedUsd).toBe(10);
+        expect(body1.invites[0]!.hasBoundKey).toBe(true);
+        expect(body1.invites[0]!.farAccountIdPrefix).toBe("abcdef012345");
+        expect(body1.invites[0]!.firstLoginAt).toBe(new Date(t0).toISOString());
+        expect(body1.invites[0]!.lastActiveAt).toBe(new Date(t0 + 1_000).toISOString());
+        expect(body1.invites[1]!.status).toBe("LOGGED_IN");
+        expect(body1.invites[1]!.hasBoundKey).toBe(false);
+        expect(body1.invites[1]!.farAccountIdPrefix).toBeNull();
+
+        // Execute 2 swaps > 1 hour ago, then 1 recent swap -> rolling window prunes first 2, totalSwapCount preserves all 3!
+        guard.assertSwapAllowed(sess1.sessionToken, 1.5, t0 + 5_000);
+        guard.assertSwapAllowed(sess1.sessionToken, 1.5, t0 + 10_000);
+        const tRecent = Date.now() - 10_000;
+        guard.assertSwapAllowed(sess1.sessionToken, 2.0, tRecent);
+
+        const r2 = await fetch(`${base}/v1/admin/invites`, { headers: { "x-admin-token": adminToken } });
+        expect(r2.status).toBe(200);
+        const rawText = await r2.text();
+        const body2 = JSON.parse(rawText) as typeof body0;
+        expect(body2.openedCount).toBe(2);
+        expect(body2.tradedCount).toBe(1);
+        expect(body2.invites[0]!.status).toBe("TRADED");
+        expect(body2.invites[0]!.spentUsd).toBe(5);
+        expect(body2.invites[0]!.totalSwapCount).toBe(3);
+        expect(body2.invites[0]!.swapsLastHour).toBe(1);
+        expect(body2.invites[0]!.firstLoginAt).toBe(new Date(t0).toISOString());
+        expect(body2.invites[0]!.lastActiveAt).toBe(new Date(tRecent).toISOString());
+
+        // Zero secret exposure anywhere in response payload
+        for (const secret of [
+          ...codes,
+          masterSecret,
+          adminToken,
+          sess1.sessionToken,
+          sess2.sessionToken,
+          sess2.disposableRootHex,
+          boundClientFar,
+        ]) {
+          expect(secret.length).toBeGreaterThan(0);
+          expect(rawText).not.toContain(secret);
+        }
+
+        // Also verify swapsLastHour drops to 0 after 1 hour while totalSwapCount stays 3 & status stays TRADED
+        const futureTelemetry = guard.getInviteTelemetry(tRecent + 3_600_001);
+        expect(futureTelemetry[0]!.totalSwapCount).toBe(3);
+        expect(futureTelemetry[0]!.swapsLastHour).toBe(0);
+        expect(futureTelemetry[0]!.status).toBe("TRADED");
+      } finally {
+        server.close();
+      }
+
+      // 5) Reload DemoGuard from disk -> preserves all telemetry accurately
+      const reloaded = new DemoGuard({
+        masterSecret,
+        inviteCodes: codes,
+        maxBudgetUsd: 10,
+        maxSwapUsd: 2,
+        stateDir: dir,
+      });
+      const reloadedRows = reloaded.getInviteTelemetry();
+      expect(reloadedRows[0]!.status).toBe("TRADED");
+      expect(reloadedRows[0]!.totalSwapCount).toBe(3);
+      expect(reloadedRows[0]!.swapsLastHour).toBe(1);
+      expect(reloadedRows[0]!.fundedUsd).toBe(10);
+      expect(reloadedRows[0]!.spentUsd).toBe(5);
+      expect(reloadedRows[0]!.hasBoundKey).toBe(true);
+      expect(reloadedRows[0]!.farAccountIdPrefix).toBe("abcdef012345");
+      expect(reloadedRows[1]!.status).toBe("LOGGED_IN");
+      expect(reloadedRows[2]!.status).toBe("NOT_OPENED");
+
+      // 6) Backward-compatibility: legacy demo-usage.json without totalSwapCount / firstLoginAtMs / lastActiveAtMs
+      const legacyDir = mkdtempSync(join(tmpdir(), "bf-admin-legacy-"));
+      try {
+        const legacyProbe = new DemoGuard({ masterSecret, inviteCodes: codes });
+        const legacyRowsProbe = legacyProbe.getInviteTelemetry();
+        const id1 = legacyRowsProbe[0]!.inviteId;
+        const id2 = legacyRowsProbe[1]!.inviteId;
+        const now = Date.now();
+        atomicWriteJson(join(legacyDir, "demo-usage.json"), {
+          [id1]: {
+            spentUsd: 3.5,
+            fundedInitialUsd: 10,
+            swapTimestampsMs: [now - 120_000, now - 60_000],
+            boundFarAccountId: boundClientFar,
+          },
+          [id2]: {
+            spentUsd: 0,
+            fundedInitialUsd: 10,
+            swapTimestampsMs: [],
+          },
+        });
+        const legacyLoaded = new DemoGuard({ masterSecret, inviteCodes: codes, stateDir: legacyDir });
+        const legacyRows = legacyLoaded.getInviteTelemetry(now);
+        expect(legacyRows[0]!.status).toBe("TRADED");
+        expect(legacyRows[0]!.totalSwapCount).toBe(2);
+        expect(legacyRows[0]!.swapsLastHour).toBe(2);
+        expect(legacyRows[0]!.firstLoginAt).toBeNull();
+        expect(legacyRows[0]!.lastActiveAt).toBeNull();
+        expect(legacyRows[1]!.status).toBe("LOGGED_IN");
+        expect(legacyRows[1]!.totalSwapCount).toBe(0);
+        expect(legacyRows[2]!.status).toBe("NOT_OPENED");
+      } finally {
+        rmSync(legacyDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
