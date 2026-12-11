@@ -4,7 +4,7 @@ Keep pull requests focused, tested, and free of unrelated formatting churn.
 
 ## Local Setup
 
-This repository requires Node `>= 24` and pnpm `>= 10`. Install dependencies and run the full check suite from the root directory:
+This repository requires Node `>= 22.12` and pnpm `>= 10.26`. Install dependencies and run the full check suite from the root directory:
 
 ```bash
 pnpm install

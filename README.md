@@ -49,7 +49,7 @@ Sells run in reverse with closed-loop HMAC provenance. The Solver confirms that 
 ### Try Live Mainnet in 15 Seconds (Human or AI Agent)
 
 - **Browser terminal:** Open [https://confidential.unrealized.trade](https://confidential.unrealized.trade) and enter your invite code.
-- **CLI / AI agent:** Verify the live Intel TDX attestation (pinned MRTD + `report_data` binding + live peer TLS SPKI check) and run a real mainnet buy + sell round-trip in one command:
+- **CLI / AI agent:** `pnpm try` verifies the binary Intel TDX Quote v4 chain to Intel's SGX Root CA, pins `MRTD`, `RTMR3`, and `composeHash`, and binds the live TLS SPKI to `report_data` (including via `--via-proxy` / `HTTPS_PROXY`). It then runs a live mainnet buy + sell round-trip and verifies the recipient wallet had 0 prior transactions:
 
 ```bash
 pnpm install && pnpm build
@@ -60,7 +60,7 @@ Add `--dry` to verify attestation, login, live quote, and local payment payload 
 
 ### Workspace Build and Verification
 
-This workspace requires Node `>= 24` and pnpm `>= 10`. Install dependencies and run the full build, typecheck, test, and bundle-size verification from the repository root:
+This workspace requires Node `>= 22.12` and pnpm `>= 10.26`. Install dependencies and run the full build, typecheck, test, and bundle-size verification from the repository root:
 
 ```bash
 pnpm install

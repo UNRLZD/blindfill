@@ -4,7 +4,7 @@ Fast-Fill Solver HTTP daemon for BlindFill across NEAR, Solana, Base (8453), and
 
 ## Local Build and Run
 
-This service requires Node `>= 24` and pnpm `>= 10`. From the repository root, build the SDK and solver, run tests, and start the daemon:
+This service requires Node `>= 22.12` and pnpm `>= 10.26`. From the repository root, build the SDK and solver, run tests, and start the daemon:
 
 ```bash
 pnpm install
