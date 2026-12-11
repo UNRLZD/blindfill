@@ -26,6 +26,8 @@ import {
   generateLinkBreakerWalletCenters,
   sampleHalftoneDot,
 } from "./components/UnrlzdDotArt.js";
+import { normalizeLinkedCandles } from "./mvp/format.js";
+import { isPlausibleLiveTick, sanitizeLiveCandle } from "./mvp/klineMath.js";
 
 const LIVE_PHALA_SOLVER_URL = "https://solver.unrealized.trade";
 const LIVE_PHALA_TRUST_URL = "https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d";
@@ -486,5 +488,97 @@ describe("BlindFill POC app", () => {
     expect(pocCss).not.toMatch(/\.ep-pos-row\.is-sold\s*\{[^}]*opacity:\s*0\.6;/);
     expect(pocCss).toMatch(/\.ep-pos-row\.is-sold\s+\.td-sym\s*\{[^}]*color:\s*#d4d4d4;/);
     expect(pocCss).toMatch(/\.ep-pos-row\.is-sold\s+\.ep-pos-meta[\s\S]*?color:\s*#a3a3a3;/);
+  });
+
+  it("rejects extreme live spikes, allows 4x memecoin swings, and clamps bogus candle wicks via sanitizeLiveCandle", () => {
+    const jupRef = 0.195;
+    // (a) Live scam-pool JUP/MM spike ($1,805.36 on a $0.195 token) must be rejected
+    expect(isPlausibleLiveTick(1805.36, jupRef)).toBe(false);
+    // Extreme downward glitch (< ref / 5) must also be rejected
+    expect(isPlausibleLiveTick(0.03, jupRef)).toBe(false);
+    expect(isPlausibleLiveTick(0.0001, jupRef)).toBe(false);
+
+    // Normal spot moves pass cleanly
+    expect(isPlausibleLiveTick(0.24, jupRef)).toBe(true);
+    expect(isPlausibleLiveTick(0.14, jupRef)).toBe(true);
+    expect(isPlausibleLiveTick(jupRef, jupRef)).toBe(true);
+
+    // (b) Real 4x memecoin pump (and -75% dump) passes cleanly without freezing the chart
+    const memeRef = 0.01;
+    expect(isPlausibleLiveTick(0.04, memeRef)).toBe(true);
+    expect(isPlausibleLiveTick(0.0025, memeRef)).toBe(true);
+    const pumpedCandle = sanitizeLiveCandle(
+      { t: 1000, o: 0.01, h: 0.044, l: 0.0095, c: 0.04, v: 9000 },
+      memeRef,
+    );
+    expect(pumpedCandle).toEqual({ t: 1000, o: 0.01, h: 0.044, l: 0.0095, c: 0.04, v: 9000 });
+
+    // Exact 5x / (1/5)x boundaries
+    expect(isPlausibleLiveTick(jupRef * 5, jupRef)).toBe(true);
+    expect(isPlausibleLiveTick(jupRef * 5 + 0.001, jupRef)).toBe(false);
+    expect(isPlausibleLiveTick(jupRef / 5, jupRef)).toBe(true);
+    expect(isPlausibleLiveTick(jupRef / 5 - 0.001, jupRef)).toBe(false);
+
+    // Non-finite or non-positive candidate prices are always rejected
+    expect(isPlausibleLiveTick(0, jupRef)).toBe(false);
+    expect(isPlausibleLiveTick(-0.195, jupRef)).toBe(false);
+    expect(isPlausibleLiveTick(Number.NaN, jupRef)).toBe(false);
+    expect(isPlausibleLiveTick(Number.POSITIVE_INFINITY, jupRef)).toBe(false);
+    expect(isPlausibleLiveTick(Number.NEGATIVE_INFINITY, jupRef)).toBe(false);
+
+    // Without a positive finite reference price, valid positive prices pass while invalid ones still fail
+    expect(isPlausibleLiveTick(0.195, 0)).toBe(true);
+    expect(isPlausibleLiveTick(0.195, Number.NaN)).toBe(true);
+    expect(isPlausibleLiveTick(0, 0)).toBe(false);
+
+    // (c) Candle with bogus close ($1,805.36) is rejected, while normal close ($0.20) + bogus wick ($1,805.36) is kept & clamped
+    expect(
+      sanitizeLiveCandle({ t: 1900, o: 0.195, h: 1805.36, l: 0.192, c: 1805.36, v: 500 }, jupRef),
+    ).toBeNull();
+    const clampedHigh = sanitizeLiveCandle(
+      { t: 1900, o: 0.195, h: 1805.36, l: 0.192, c: 0.2, v: 500 },
+      jupRef,
+    );
+    expect(clampedHigh).toEqual({ t: 1900, o: 0.195, h: 0.2, l: 0.192, c: 0.2, v: 500 });
+    const clampedLow = sanitizeLiveCandle(
+      { t: 1900, o: 0.195, h: 0.21, l: 0.0001, c: 0.2, v: 500 },
+      jupRef,
+    );
+    expect(clampedLow).toEqual({ t: 1900, o: 0.195, h: 0.21, l: 0.195, c: 0.2, v: 500 });
+  });
+
+  it("clamps single bogus outlier wicks and ignores implausible live price overrides in normalizeLinkedCandles", () => {
+    const linked = normalizeLinkedCandles(
+      [
+        { t: 1000, o: 0.194, h: 0.2, l: 0.19, c: 0.195, v: 500 },
+        // Scam pool JUP/MM high spike ($1,805.36) on a $0.195 candle
+        { t: 1900, o: 0.195, h: 1805.36, l: 0.192, c: 0.197, v: 900 },
+        // Bogus low wick ($0.0001) on a $0.197 candle
+        { t: 2800, o: 0.197, h: 0.21, l: 0.0001, c: 0.199, v: 700 },
+      ],
+      1,
+      1805.36,
+    );
+    expect(linked).toHaveLength(3);
+    expect(linked[1]!.high).toBeCloseTo(0.197, 6);
+    expect(linked[1]!.low).toBeCloseTo(0.192, 6);
+    expect(linked[2]!.low).toBeCloseTo(0.197, 6);
+    expect(linked[2]!.high).toBeCloseTo(0.21, 6);
+    // Implausible livePriceUsd ($1,805.36) is rejected so tail close stays at $0.199
+    expect(linked[2]!.close).toBeCloseTo(0.199, 6);
+
+    // Plausible livePriceUsd ($0.24) still applies cleanly, including in MCap mode (scaleFactor > 1)
+    const supply = 2_700_000_000;
+    const mcLinked = normalizeLinkedCandles(
+      [
+        { t: 1000, o: 0.194, h: 0.2, l: 0.19, c: 0.195, v: 500 },
+        { t: 1900, o: 0.195, h: 0.22, l: 0.18, c: 0.21, v: 800 },
+      ],
+      supply,
+      0.24,
+    );
+    expect(mcLinked[1]!.close).toBeCloseTo(0.24 * supply, 2);
+    expect(mcLinked[1]!.high).toBeCloseTo(0.24 * supply, 2);
+    expect(mcLinked[1]!.low).toBeCloseTo(0.18 * supply, 2);
   });
 });

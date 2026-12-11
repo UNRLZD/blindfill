@@ -120,7 +120,7 @@ function buildTdxAttestation({ tlsPubkeySha256, mrtd = PINNED_TDX_MRTD, chainAdd
     tlsPubkeySha256,
     rawQuoteHex: "ab".repeat(5010),
     appId: "61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
-    composeHash: "5afa6e654123941af4b0c9b9630744eaa013cf216a320dfa05e36f55df66fce6",
+    composeHash: "d456a738204ed2c691fa493dddb8c1f9e3578362652357da036575023e6a8c1d",
     verificationUrl: "https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
     solverFarId,
     chainAddresses,

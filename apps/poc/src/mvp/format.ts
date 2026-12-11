@@ -6,6 +6,7 @@ import type {
   TokenInsightsResponse,
   TokenSecurityCheck,
 } from "../api.js";
+import { clampOutlierWicks, isPlausibleLiveTick } from "./klineMath.js";
 
 export const CHAIN_META: Record<ChainId, { label: string; short: string; icon: string; color: string }> = {
   solana: { label: "Solana", short: "SOL", icon: "/chains/sol.png", color: "#50e397" },
@@ -294,10 +295,13 @@ export function normalizeLinkedCandles(
   for (let i = 0; i < kept.length; i++) {
     const b = kept[i]!;
     const isLast = i === kept.length - 1;
-    const closeRaw = isLast && livePriceUsd && livePriceUsd > 0 ? livePriceUsd : b.c;
+    const liveRef: number = prevClose ?? b.c;
+    const closeRaw: number =
+      isLast && livePriceUsd && livePriceUsd > 0 && isPlausibleLiveTick(livePriceUsd, liveRef)
+        ? livePriceUsd
+        : b.c;
     const openRaw = prevClose !== null ? prevClose : b.o;
-    const highRaw = Math.max(b.h, openRaw, closeRaw);
-    const lowRaw = Math.min(b.l, openRaw, closeRaw);
+    const { high: highRaw, low: lowRaw } = clampOutlierWicks(openRaw, b.h, b.l, closeRaw);
     prevClose = closeRaw;
     out.push({
       timestamp: b.t * 1000,

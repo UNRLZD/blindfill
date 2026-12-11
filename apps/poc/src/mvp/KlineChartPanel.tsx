@@ -41,6 +41,9 @@ import {
   formatTokenPrice,
   normalizeLinkedCandles,
 } from "./format.js";
+import { isPlausibleLiveTick, sanitizeLiveCandle } from "./klineMath.js";
+
+export { isPlausibleLiveTick, sanitizeLiveCandle } from "./klineMath.js";
 
 const TIMEFRAMES: readonly CandleTimeframe[] = ["1m", "5m", "15m", "1H", "4H", "1D"];
 
@@ -278,6 +281,8 @@ export function KlineChartPanel(props: {
   rawBarsRef.current = rawBars;
   const scaleFactorRef = useRef(scaleFactor);
   scaleFactorRef.current = scaleFactor;
+  const tokenPriceRef = useRef<number>(token?.priceUsd ?? 0);
+  tokenPriceRef.current = token?.priceUsd ?? 0;
   const onStreamTradesRef = useRef(props.onStreamTrades);
   onStreamTradesRef.current = props.onStreamTrades;
   const onCandlesLoadedRef = useRef(props.onCandlesLoaded);
@@ -346,32 +351,26 @@ export function KlineChartPanel(props: {
           setLoading(false);
           return;
         }
+        const prevTail = prev[prev.length - 1]!;
+        const refPriceUsd =
+          Number.isFinite(tokenPriceRef.current) && tokenPriceRef.current > 0
+            ? tokenPriceRef.current
+            : prevTail.c;
+        const sanitizedIncoming: CandleBar[] = [];
+        for (const bar of incoming) {
+          const clean = sanitizeLiveCandle(bar, refPriceUsd);
+          if (clean) sanitizedIncoming.push(clean);
+        }
+        if (sanitizedIncoming.length === 0) return;
         const byTs = new Map<number, CandleBar>();
         for (const bar of prev) byTs.set(bar.t, bar);
-        for (const bar of incoming) byTs.set(bar.t, bar);
+        for (const bar of sanitizedIncoming) byTs.set(bar.t, bar);
         const merged = Array.from(byTs.values()).sort((a, b) => a.t - b.t);
         rawBarsRef.current = merged;
         setRawBars(merged);
         if (barsRef.current.length > 0 && liveBarCbRef.current) {
           const sf = scaleFactorRef.current;
-          const b = incoming[incoming.length - 1]!;
-          const kBar: KLineData = {
-            timestamp: b.t * 1000,
-            open: b.o * sf,
-            high: b.h * sf,
-            low: b.l * sf,
-            close: b.c * sf,
-            volume: b.v,
-          };
-          liveBarCbRef.current(kBar);
-          setLiveTailBar(kBar);
-        }
-        return;
-      }
-      const sf = scaleFactorRef.current;
-      if (ev.candle) {
-        const b = ev.candle;
-        if (barsRef.current.length > 0 && liveBarCbRef.current) {
+          const b = sanitizedIncoming[sanitizedIncoming.length - 1]!;
           const cur = barsRef.current;
           const last = cur[cur.length - 1]!;
           const sameBucket = last.timestamp === b.t * 1000;
@@ -393,12 +392,56 @@ export function KlineChartPanel(props: {
           }
           liveBarCbRef.current(kBar);
           setLiveTailBar(kBar);
+        }
+        return;
+      }
+      const sf = scaleFactorRef.current;
+      if (ev.candle) {
+        const b = ev.candle;
+        if (barsRef.current.length > 0 && liveBarCbRef.current) {
+          const cur = barsRef.current;
+          const last = cur[cur.length - 1]!;
+          const sameBucket = last.timestamp === b.t * 1000;
+          const prevBar = sameBucket ? (cur.length >= 2 ? cur[cur.length - 2]! : null) : last;
+          const fallbackScaled = prevBar && prevBar.close > 0 ? prevBar.close : last.close;
+          const refPriceUsd =
+            Number.isFinite(tokenPriceRef.current) && tokenPriceRef.current > 0
+              ? tokenPriceRef.current
+              : fallbackScaled > 0 && sf > 0
+                ? fallbackScaled / sf
+                : 0;
+          const clean = sanitizeLiveCandle(b, refPriceUsd);
+          if (!clean) return;
+          const openScaled = prevBar ? prevBar.close : clean.o * sf;
+          const closeScaled = clean.c * sf;
+          const kBar: KLineData = {
+            timestamp: clean.t * 1000,
+            open: openScaled,
+            high: Math.max(clean.h * sf, openScaled, closeScaled),
+            low: Math.min(clean.l * sf, openScaled, closeScaled),
+            close: closeScaled,
+            volume: clean.v,
+          };
+          if (sameBucket) {
+            cur[cur.length - 1] = kBar;
+          } else if (kBar.timestamp > last.timestamp) {
+            cur.push(kBar);
+          }
+          liveBarCbRef.current(kBar);
+          setLiveTailBar(kBar);
         } else {
           setRawBars((prev) => {
             if (prev.length === 0) return prev;
             const last = prev[prev.length - 1]!;
-            if (last.t === b.t) return [...prev.slice(0, -1), b];
-            if (b.t > last.t) return [...prev, b];
+            const refBar = last.t === b.t && prev.length >= 2 ? prev[prev.length - 2]! : last;
+            const refPriceUsd =
+              Number.isFinite(tokenPriceRef.current) && tokenPriceRef.current > 0
+                ? tokenPriceRef.current
+                : refBar.c;
+            const clean = sanitizeLiveCandle(b, refPriceUsd);
+            if (!clean) return prev;
+            if (last.t === clean.t) return [...prev.slice(0, -1), clean];
+            if (clean.t > last.t) return [...prev, clean];
             return prev;
           });
         }
@@ -406,6 +449,13 @@ export function KlineChartPanel(props: {
       }
       if (ev.priceUsd !== undefined && ev.priceUsd > 0 && barsRef.current.length > 0) {
         const tail = barsRef.current[barsRef.current.length - 1]!;
+        const refPriceUsd =
+          Number.isFinite(tokenPriceRef.current) && tokenPriceRef.current > 0
+            ? tokenPriceRef.current
+            : tail.close > 0 && sf > 0
+              ? tail.close / sf
+              : 0;
+        if (!isPlausibleLiveTick(ev.priceUsd, refPriceUsd)) return;
         const scaledPrice = ev.priceUsd * sf;
         const updated: KLineData = {
           timestamp: tail.timestamp,
