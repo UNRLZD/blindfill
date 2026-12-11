@@ -37,6 +37,9 @@ function runCli(args, envOverrides = {}) {
     if (!("BLINDFILL_INVITE_CODE" in envOverrides)) {
       delete env.BLINDFILL_INVITE_CODE;
     }
+    if (!("BLINDFILL_DEMO_ROOT" in envOverrides)) {
+      delete env.BLINDFILL_DEMO_ROOT;
+    }
     const child = spawn(process.execPath, [CLI_PATH, ...args], {
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -222,6 +225,7 @@ function createMockHandler(sdk, state, certSpkiSha256) {
         }
         if (state.legacyRootHex) {
           const legacyFar = sdk.deriveFarAccount(new Uint8Array(Buffer.from(state.legacyRootHex, "hex")));
+          state.sessions.set(SESSION_TOKEN, { farAccountId: legacyFar.account.accountId });
           send(200, {
             sessionToken: SESSION_TOKEN,
             inviteId: "invite-legacy-mock",
@@ -238,16 +242,19 @@ function createMockHandler(sdk, state, certSpkiSha256) {
         if (!state.boundFarAccountId) {
           state.boundFarAccountId = clientId;
         }
+        const isBoundMatch = clientId === state.boundFarAccountId.toLowerCase();
+        const sessionToken = isBoundMatch ? SESSION_TOKEN : `${SESSION_TOKEN}_unbound_${clientId.slice(0, 8)}`;
+        state.sessions.set(sessionToken, { farAccountId: clientId });
         send(200, {
-          sessionToken: SESSION_TOKEN,
+          sessionToken,
           inviteId: "invite-1-mock",
           disposableRootHex: "",
           farAccountId: clientId,
           boundFarAccountId: state.boundFarAccountId,
           budgetCapUsd: 10,
           maxSwapUsd: 5,
-          remainingUsd: 6,
-          fundedNote: "funded-$4.00",
+          remainingUsd: isBoundMatch ? 6 : 0,
+          fundedNote: isBoundMatch ? "funded-$4.00" : "invite-already-bound",
         });
         return;
       }
@@ -312,7 +319,8 @@ function createMockHandler(sdk, state, certSpkiSha256) {
       }
 
       if (req.method === "POST" && path === "/v1/quote") {
-        if (req.headers["x-demo-token"] !== SESSION_TOKEN) {
+        const sess = state.sessions.get(req.headers["x-demo-token"]);
+        if (!sess) {
           send(401, { error: "Valid demo session required" });
           return;
         }
@@ -321,8 +329,10 @@ function createMockHandler(sdk, state, certSpkiSha256) {
         // If inflatedPayAmount is enabled, server lies in payAmountUsd ($1.02) while asking for 3_500_000 raw units!
         const payAmount = state.inflatedPayAmount ? amountIn * 3n + 500_000n : amountIn + 25_000n;
         const depositAddress = "d".repeat(64);
+        // Mirror live solver server.ts: expectedUserFarId = sess?.farAccountId ?? body.userFarId
+        const expectedSignerId = sess.farAccountId || body.userFarId;
         const unsignedPaymentPayload = JSON.stringify({
-          signer_id: body.userFarId,
+          signer_id: expectedSignerId,
           verifying_contract: "intents.far",
           deadline: new Date(Date.now() + 600_000).toISOString(),
           nonce: sdk.buildVersionedNonce("252812b3", Date.now() + 600_000),
@@ -368,7 +378,7 @@ function createMockHandler(sdk, state, certSpkiSha256) {
       }
 
       if (req.method === "POST" && path === "/v1/fill") {
-        if (req.headers["x-demo-token"] !== SESSION_TOKEN) {
+        if (!state.sessions.has(req.headers["x-demo-token"])) {
           send(401, { error: "Valid demo session required" });
           return;
         }
@@ -404,7 +414,7 @@ function createMockHandler(sdk, state, certSpkiSha256) {
       }
 
       if (req.method === "POST" && path === "/v1/sell-prepare") {
-        if (req.headers["x-demo-token"] !== SESSION_TOKEN) {
+        if (!state.sessions.has(req.headers["x-demo-token"])) {
           send(401, { error: "Valid demo session required" });
           return;
         }
@@ -492,7 +502,7 @@ function createMockHandler(sdk, state, certSpkiSha256) {
       }
 
       if (req.method === "POST" && path === "/v1/sell-submit") {
-        if (req.headers["x-demo-token"] !== SESSION_TOKEN) {
+        if (!state.sessions.has(req.headers["x-demo-token"])) {
           send(401, { error: "Valid demo session required" });
           return;
         }
@@ -571,6 +581,7 @@ async function startMockServers(sdk, certDir) {
     maliciousSellMode: null,
     objectError: false,
     balanceUnits: 4_000_000n,
+    sessions: new Map(),
     calls: [],
     lastBuyQuote: null,
     lastSellQuote: null,
@@ -599,6 +610,7 @@ async function startMockServers(sdk, certDir) {
       state.maliciousSellMode = null;
       state.objectError = false;
       state.balanceUnits = 4_000_000n;
+      state.sessions.clear();
       state.calls.length = 0;
       state.lastBuyQuote = null;
       state.lastSellQuote = null;
@@ -951,7 +963,7 @@ describe("scripts/try-invite.mjs CLI", () => {
     assert.match(objParsed.error, /BAD_CODE/);
     assert.equal(objParsed.error.includes("[object Object]"), false);
 
-    // Bound mismatch
+    // Live (non---dry) bound mismatch without BLINDFILL_DEMO_ROOT fails closed with BLINDFILL_DEMO_ROOT guidance
     mock.reset();
     mock.state.boundFarAccountId = "f".repeat(64);
     const mismatch = await runCli([
@@ -961,17 +973,242 @@ describe("scripts/try-invite.mjs CLI", () => {
       mock.httpUrl,
       "--key-dir",
       join(tmpRoot, "bound-mismatch"),
-      "--dry",
       "--json",
       "--allow-non-tee",
     ]);
     assert.notEqual(mismatch.code, 0);
-    assert.match(JSON.parse(mismatch.stdout).error, /already bound/i);
+    const mismatchErr = JSON.parse(mismatch.stdout).error;
+    assert.match(mismatchErr, /already bound/i);
+    assert.match(mismatchErr, /BLINDFILL_DEMO_ROOT/);
+    assert.equal(mock.state.calls.includes("POST /v1/fill"), false);
 
     // Missing --code
     const missing = await runCli(["--dry"]);
     assert.notEqual(missing.code, 0);
     assert.match(missing.stderr, /Missing required --code/i);
     assert.match(missing.stderr, /Usage:/);
+  });
+
+  it("(h) --dry --json succeeds read-only on an invite already bound to a different browser farAccountId with zero secrets leaked", async () => {
+    mock.reset();
+    const browserRootHex = "ab".repeat(32);
+    const browserFar = sdk.deriveFarAccount(new Uint8Array(Buffer.from(browserRootHex, "hex")));
+    mock.state.boundFarAccountId = browserFar.account.accountId;
+
+    const keyDir = join(tmpRoot, "browser-bound-dry");
+    const res = await runCli([
+      "--code",
+      INVITE_CODE,
+      "--solver",
+      mock.httpUrl,
+      "--key-dir",
+      keyDir,
+      "--dry",
+      "--json",
+      "--allow-non-tee",
+    ]);
+
+    assert.equal(res.code, 0, `expected exit 0, stdout=${res.stdout} stderr=${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.dryRun, true);
+    assert.equal(parsed.keyBinding, "browser-bound-readonly");
+    assert.equal(parsed.farAccountId, browserFar.account.accountId);
+    assert.equal(parsed.balanceUsd, null);
+    assert.equal(parsed.balanceSkippedReason, "invite bound to browser key (read-only dry verification)");
+    assert.equal(parsed.quote.payloadVerified, true);
+
+    // Must skip private balance auth and never touch /v1/fill
+    assert.equal(mock.state.calls.includes("POST /v1/rail/v0/auth/authenticate"), false);
+    assert.equal(mock.state.calls.includes("GET /v1/rail/v0/account/balances"), false);
+    assert.equal(mock.state.calls.includes("POST /v1/fill"), false);
+
+    // Zero secrets leaked (local key, session tokens, invite code)
+    const saved = JSON.parse(readFileSync(parsed.keyFile, "utf8"));
+    const combinedOutput = `${res.stdout}\n${res.stderr}`;
+    assert.equal(combinedOutput.includes(saved.deviceRootHex), false, "must never leak deviceRootHex");
+    assert.equal(combinedOutput.includes(SESSION_TOKEN), false, "must never leak sessionToken");
+    assert.equal(combinedOutput.includes(INVITE_CODE), false, "must never leak inviteCode");
+  });
+
+  it("(i) BLINDFILL_DEMO_ROOT matches an already-bound browser invite, runs live buy+sell, persists 0600, and leaks zero secrets", async () => {
+    for (const tc of [
+      { label: "64-hex", rootHex: "5c".repeat(32) },
+      { label: "128-hex", rootHex: "3e".repeat(64) },
+    ]) {
+      mock.reset();
+      const browserFar = sdk.deriveFarAccount(new Uint8Array(Buffer.from(tc.rootHex, "hex")));
+      mock.state.boundFarAccountId = browserFar.account.accountId;
+
+      const keyDir = join(tmpRoot, `demo-root-${tc.label}`);
+      // First run --dry without BLINDFILL_DEMO_ROOT to simulate browser-bound dry verification creating a placeholder key
+      const preDry = await runCli([
+        "--code",
+        INVITE_CODE,
+        "--solver",
+        mock.httpUrl,
+        "--key-dir",
+        keyDir,
+        "--dry",
+        "--json",
+        "--allow-non-tee",
+      ]);
+      assert.equal(preDry.code, 0, `${tc.label} pre-dry: ${preDry.stderr}`);
+      assert.equal(JSON.parse(preDry.stdout).keyBinding, "browser-bound-readonly");
+
+      // Now run live trade with BLINDFILL_DEMO_ROOT (uppercase + whitespace trimming)
+      const envVal = `  ${tc.rootHex.toUpperCase()}  `;
+      const res = await runCli(
+        [
+          "--code",
+          INVITE_CODE,
+          "--chain",
+          "solana",
+          "--solver",
+          mock.httpUrl,
+          "--key-dir",
+          keyDir,
+          "--usd",
+          "1",
+          "--json",
+          "--allow-non-tee",
+        ],
+        { BLINDFILL_DEMO_ROOT: envVal },
+      );
+
+      assert.equal(res.code, 0, `${tc.label}: stdout=${res.stdout} stderr=${res.stderr}`);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.dryRun, false);
+      assert.equal(parsed.keySource, "env-demo-root");
+      assert.equal(parsed.keyBinding, "device-bound");
+      assert.equal(parsed.farAccountId, browserFar.account.accountId);
+      assert.equal(parsed.buy.status, "FILLED");
+      assert.equal(parsed.sell.status, "FILLED");
+      assert.equal(parsed.walletIndex, 1);
+
+      const fileMode = statSync(parsed.keyFile).mode & 0o777;
+      assert.equal(fileMode, 0o600);
+      const saved = JSON.parse(readFileSync(parsed.keyFile, "utf8"));
+      assert.equal(saved.deviceRootHex, tc.rootHex);
+      assert.equal(saved.walletIndex, 1);
+
+      const combinedOutput = `${res.stdout}\n${res.stderr}`;
+      assert.equal(combinedOutput.includes(tc.rootHex), false, `${tc.label}: must never leak lowercase root`);
+      assert.equal(combinedOutput.includes(tc.rootHex.toUpperCase()), false, `${tc.label}: must never leak uppercase root`);
+      assert.equal(combinedOutput.includes(SESSION_TOKEN), false, `${tc.label}: must never leak sessionToken`);
+      assert.equal(combinedOutput.includes(INVITE_CODE), false, `${tc.label}: must never leak inviteCode`);
+
+      // Re-running with the SAME BLINDFILL_DEMO_ROOT preserves walletIndex (1 -> 2)
+      const secondLive = await runCli(
+        [
+          "--code",
+          INVITE_CODE,
+          "--chain",
+          "solana",
+          "--solver",
+          mock.httpUrl,
+          "--key-dir",
+          keyDir,
+          "--usd",
+          "1",
+          "--json",
+          "--allow-non-tee",
+        ],
+        { BLINDFILL_DEMO_ROOT: tc.rootHex },
+      );
+      assert.equal(secondLive.code, 0, `${tc.label} second live: stdout=${secondLive.stdout} stderr=${secondLive.stderr}`);
+      assert.equal(JSON.parse(secondLive.stdout).walletIndex, 2);
+
+      // Wrong BLINDFILL_DEMO_ROOT fails closed WITHOUT clobbering persisted key/walletIndex or leaking secret
+      const wrongRootHex = "77".repeat(32);
+      const wrongRes = await runCli(
+        [
+          "--code",
+          INVITE_CODE,
+          "--solver",
+          mock.httpUrl,
+          "--key-dir",
+          keyDir,
+          "--dry",
+          "--json",
+          "--allow-non-tee",
+        ],
+        { BLINDFILL_DEMO_ROOT: wrongRootHex },
+      );
+      assert.notEqual(wrongRes.code, 0, `${tc.label}: wrong BLINDFILL_DEMO_ROOT must fail closed`);
+      assert.match(JSON.parse(wrongRes.stdout).error, /BLINDFILL_DEMO_ROOT/);
+      assert.equal(`${wrongRes.stdout}\n${wrongRes.stderr}`.includes(wrongRootHex), false);
+      const afterWrongSaved = JSON.parse(readFileSync(parsed.keyFile, "utf8"));
+      assert.equal(afterWrongSaved.deviceRootHex, tc.rootHex, "wrong BLINDFILL_DEMO_ROOT must not clobber persisted key");
+      assert.equal(afterWrongSaved.walletIndex, 2, "wrong BLINDFILL_DEMO_ROOT must not clobber walletIndex");
+
+      // Subsequent run WITHOUT BLINDFILL_DEMO_ROOT reuses the persisted 0600 key cleanly (including 128-hex!)
+      const reuse = await runCli([
+        "--code",
+        INVITE_CODE,
+        "--solver",
+        mock.httpUrl,
+        "--key-dir",
+        keyDir,
+        "--dry",
+        "--json",
+        "--allow-non-tee",
+      ]);
+      assert.equal(reuse.code, 0, `${tc.label} reuse: stdout=${reuse.stdout} stderr=${reuse.stderr}`);
+      const reuseParsed = JSON.parse(reuse.stdout);
+      assert.equal(reuseParsed.ok, true);
+      assert.equal(reuseParsed.farAccountId, browserFar.account.accountId);
+      assert.equal(reuseParsed.walletIndex, 2);
+      assert.equal(reuseParsed.keyBinding, "device-bound");
+    }
+  });
+
+  it("(j) malformed BLINDFILL_DEMO_ROOT and CLI-flag attempts fail closed before any network call", async () => {
+    const badValues = [
+      "not-a-hex-root",
+      "ab".repeat(31), // 62 chars
+      "ab".repeat(33), // 66 chars
+      `0x${"ab".repeat(32)}`, // 0x prefix rejected (strict 64 or 128 hex)
+      "zz".repeat(32), // non-hex chars
+    ];
+
+    for (const bad of badValues) {
+      mock.reset();
+      const res = await runCli(
+        [
+          "--code",
+          INVITE_CODE,
+          "--solver",
+          mock.httpUrl,
+          "--key-dir",
+          join(tmpRoot, "bad-root"),
+          "--dry",
+          "--json",
+          "--allow-non-tee",
+        ],
+        { BLINDFILL_DEMO_ROOT: bad },
+      );
+      assert.notEqual(res.code, 0, `expected failure for bad root "${bad}"`);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, false);
+      assert.match(parsed.error, /BLINDFILL_DEMO_ROOT/i);
+      assert.equal(`${res.stdout}\n${res.stderr}`.includes(bad), false, "must never echo malformed root value");
+      assert.deepEqual(mock.state.calls, [], "must fail closed before any network call");
+    }
+
+    // Must never accept root as a CLI flag
+    mock.reset();
+    const flagRes = await runCli([
+      "--code",
+      INVITE_CODE,
+      "--demo-root",
+      "ab".repeat(32),
+      "--dry",
+      "--json",
+    ]);
+    assert.notEqual(flagRes.code, 0);
+    assert.match(JSON.parse(flagRes.stdout).error, /Unknown option/i);
+    assert.deepEqual(mock.state.calls, []);
   });
 });

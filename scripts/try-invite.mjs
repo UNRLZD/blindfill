@@ -55,7 +55,12 @@ Options:
   --key-dir <dir>            Device key directory (default: ~/.blindfill-cli)
   --allow-gateway-tls        Allow outer Phala TEE Gateway TLS cert mismatch (opt-in)
   --allow-non-tee            Permit non-TEE / HTTP / unpinned MRTD solver (local dev/tests only)
-  -h, --help                 Show this help message`;
+  -h, --help                 Show this help message
+
+Environment:
+  BLINDFILL_INVITE_CODE      Invite code (alternative to --code)
+  BLINDFILL_DEMO_ROOT        Optional 64- or 128-char hex root from browser session for live trades
+                             on an already-bound invite (env var only; never accepted as a CLI flag)`;
 
 class CliUsageError extends Error {
   constructor(message) {
@@ -67,6 +72,7 @@ class CliUsageError extends Error {
 function parseArgs(argv, env) {
   const opts = {
     code: typeof env.BLINDFILL_INVITE_CODE === "string" ? env.BLINDFILL_INVITE_CODE.trim() : "",
+    demoRootHex: null,
     chain: "solana",
     usd: 1,
     solver: DEFAULT_SOLVER_URL,
@@ -153,6 +159,16 @@ function parseArgs(argv, env) {
   }
 
   if (opts.help) return opts;
+
+  const rawDemoRoot = typeof env.BLINDFILL_DEMO_ROOT === "string" ? env.BLINDFILL_DEMO_ROOT.trim() : "";
+  if (rawDemoRoot) {
+    if (!SERVER_ROOT_HEX_RE.test(rawDemoRoot)) {
+      throw new CliUsageError(
+        "Invalid BLINDFILL_DEMO_ROOT env var (expected strict 64-char or 128-char hex string)",
+      );
+    }
+    opts.demoRootHex = rawDemoRoot.toLowerCase();
+  }
 
   if (!opts.code) {
     throw new CliUsageError("Missing required --code <INVITE_CODE> (or BLINDFILL_INVITE_CODE env var)");
@@ -317,16 +333,73 @@ function saveKeyState(keyFile, state) {
   chmodSync(keyFile, 0o600);
 }
 
-function loadOrCreateDeviceKey(keyDir, inviteCode) {
+function loadOrCreateDeviceKey(keyDir, inviteCode, envDemoRootHex = null) {
   mkdirSync(keyDir, { recursive: true, mode: 0o700 });
   chmodSync(keyDir, 0o700);
 
   const hash12 = createHash("sha256").update(inviteCode, "utf8").digest("hex").slice(0, 12);
   const keyFile = join(keyDir, `invite-${hash12}.json`);
 
+  if (envDemoRootHex) {
+    const normalizedRoot = envDemoRootHex.toLowerCase();
+    const nowIso = new Date().toISOString();
+    const existed = existsSync(keyFile);
+    if (existed) {
+      try {
+        const raw = JSON.parse(readFileSync(keyFile, "utf8"));
+        if (
+          typeof raw?.deviceRootHex === "string" &&
+          raw.deviceRootHex.toLowerCase() === normalizedRoot &&
+          Number.isInteger(raw.walletIndex) &&
+          raw.walletIndex >= 0
+        ) {
+          chmodSync(keyFile, 0o600);
+          return {
+            keyFile,
+            created: false,
+            updated: false,
+            pendingPersist: false,
+            state: {
+              version: 1,
+              deviceRootHex: normalizedRoot,
+              walletIndex: raw.walletIndex,
+              createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso,
+              updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : nowIso,
+            },
+          };
+        }
+      } catch {
+        // Existing file unreadable/corrupt; will overwrite atomically after binding check
+      }
+      // Defer overwriting an existing different key until /v1/demo/login confirms BLINDFILL_DEMO_ROOT matches
+      return {
+        keyFile,
+        created: false,
+        updated: true,
+        pendingPersist: true,
+        state: {
+          version: 1,
+          deviceRootHex: normalizedRoot,
+          walletIndex: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      };
+    }
+    const state = {
+      version: 1,
+      deviceRootHex: normalizedRoot,
+      walletIndex: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    saveKeyState(keyFile, state);
+    return { keyFile, created: true, updated: false, pendingPersist: false, state };
+  }
+
   if (existsSync(keyFile)) {
     const raw = JSON.parse(readFileSync(keyFile, "utf8"));
-    if (typeof raw?.deviceRootHex !== "string" || !HEX_64_RE.test(raw.deviceRootHex)) {
+    if (typeof raw?.deviceRootHex !== "string" || !SERVER_ROOT_HEX_RE.test(raw.deviceRootHex)) {
       throw new Error(`Corrupt deviceRootHex in key file ${keyFile}`);
     }
     if (!Number.isInteger(raw.walletIndex) || raw.walletIndex < 0) {
@@ -336,6 +409,8 @@ function loadOrCreateDeviceKey(keyDir, inviteCode) {
     return {
       keyFile,
       created: false,
+      updated: false,
+      pendingPersist: false,
       state: {
         version: 1,
         deviceRootHex: raw.deviceRootHex.toLowerCase(),
@@ -355,7 +430,7 @@ function loadOrCreateDeviceKey(keyDir, inviteCode) {
     updatedAt: nowIso,
   };
   saveKeyState(keyFile, state);
-  return { keyFile, created: true, state };
+  return { keyFile, created: true, updated: false, pendingPersist: false, state };
 }
 
 function selectToken(tokens, chain) {
@@ -663,6 +738,14 @@ async function readPrivateUsdcBalance(rail, far) {
 async function main() {
   const startedAt = performance.now();
   const secrets = new Set();
+  if (typeof process.env.BLINDFILL_DEMO_ROOT === "string") {
+    const rawEnvRoot = process.env.BLINDFILL_DEMO_ROOT.trim();
+    if (rawEnvRoot) {
+      secrets.add(rawEnvRoot);
+      secrets.add(rawEnvRoot.toLowerCase());
+      secrets.add(rawEnvRoot.toUpperCase());
+    }
+  }
   const rawArgv = process.argv.slice(2);
   const jsonRequested = rawArgv.includes("--json");
 
@@ -670,7 +753,10 @@ async function main() {
   try {
     opts = parseArgs(rawArgv, process.env);
   } catch (err) {
-    const msg = formatErrorValue(err instanceof Error ? err.message : err, "Invalid CLI arguments");
+    const msg = redactSecrets(
+      formatErrorValue(err instanceof Error ? err.message : err, "Invalid CLI arguments"),
+      secrets,
+    );
     if (jsonRequested) {
       process.stdout.write(`${JSON.stringify({ ok: false, error: msg }, null, 2)}\n`);
       process.stderr.write(`${USAGE}\n`);
@@ -779,13 +865,19 @@ async function main() {
 
     // Step 2: Persistent Device-Local Key Storage (saved BEFORE calling /v1/demo/login)
     log(`[2/5] Loading device-local key (${opts.keyDir})`);
-    const keyRecord = loadOrCreateDeviceKey(opts.keyDir, opts.code);
+    const keyRecord = loadOrCreateDeviceKey(opts.keyDir, opts.code, opts.demoRootHex);
     secrets.add(keyRecord.state.deviceRootHex);
+    secrets.add(keyRecord.state.deviceRootHex.toUpperCase());
     const localRootBytes = hexToBytes(keyRecord.state.deviceRootHex);
     const localFar = sdk.deriveFarAccount(localRootBytes);
-    log(
-      `      keyFile=${keyRecord.keyFile} (${keyRecord.created ? "created 0600" : "reused"}) walletIndex=${keyRecord.state.walletIndex}`,
-    );
+    const keyStatus = keyRecord.created
+      ? opts.demoRootHex
+        ? "created 0600 from BLINDFILL_DEMO_ROOT"
+        : "created 0600"
+      : keyRecord.updated
+        ? "updated 0600 from BLINDFILL_DEMO_ROOT"
+        : "reused";
+    log(`      keyFile=${keyRecord.keyFile} (${keyStatus}) walletIndex=${keyRecord.state.walletIndex}`);
 
     // Step 3: Authenticate & Auto-Fund Invite
     log("[3/5] Authenticating invite & reading private intents.far balance");
@@ -805,16 +897,27 @@ async function main() {
       secrets.add(login.sessionToken);
     }
     const serverRoot = typeof login.disposableRootHex === "string" ? login.disposableRootHex.trim() : "";
-    if (serverRoot) secrets.add(serverRoot);
+    if (serverRoot) {
+      secrets.add(serverRoot);
+      secrets.add(serverRoot.toLowerCase());
+      secrets.add(serverRoot.toUpperCase());
+    }
 
-    let activeRootBytes;
-    let activeFar;
+    let activeRootBytes = null;
+    let activeFar = null;
+    let quoteFarId;
+    let quoteSessionToken = login.sessionToken;
+    let quoteMaxSwapUsd = login.maxSwapUsd;
     let keySource;
+    let keyBinding;
+    let balanceSkippedReason = null;
 
     if (SERVER_ROOT_HEX_RE.test(serverRoot)) {
       activeRootBytes = hexToBytes(serverRoot);
       activeFar = sdk.deriveFarAccount(activeRootBytes);
+      quoteFarId = activeFar.account.accountId;
       keySource = "legacy-invite-root";
+      keyBinding = "legacy-server-root";
       if (
         typeof login.farAccountId === "string" &&
         login.farAccountId.trim() &&
@@ -825,33 +928,86 @@ async function main() {
     } else {
       const boundId = typeof login.boundFarAccountId === "string" ? login.boundFarAccountId.trim() : "";
       const respFarId = typeof login.farAccountId === "string" ? login.farAccountId.trim() : "";
-      if (
+      const boundMismatch = Boolean(
         (boundId && boundId.toLowerCase() !== localFar.account.accountId.toLowerCase()) ||
-        (respFarId && respFarId.toLowerCase() !== localFar.account.accountId.toLowerCase())
-      ) {
+          (respFarId && respFarId.toLowerCase() !== localFar.account.accountId.toLowerCase()),
+      );
+
+      if (!boundMismatch) {
+        if (keyRecord.pendingPersist) {
+          saveKeyState(keyRecord.keyFile, keyRecord.state);
+          keyRecord.pendingPersist = false;
+        }
+        activeRootBytes = localRootBytes;
+        activeFar = localFar;
+        quoteFarId = activeFar.account.accountId;
+        keySource = opts.demoRootHex ? "env-demo-root" : "device-local";
+        keyBinding = "device-bound";
+      } else if (opts.dry && !opts.demoRootHex) {
+        const expectedBound = (boundId || respFarId).toLowerCase();
+        if (!HEX_64_RE.test(expectedBound)) {
+          throw new Error(`Server returned malformed boundFarAccountId "${expectedBound}"`);
+        }
+        // Obtain a read-only demo session bound to expectedBound so POST /v1/quote mints unsignedPaymentPayload for expectedBound
+        if (respFarId.toLowerCase() !== expectedBound) {
+          const boundLogin = await fetchJson(
+            `${opts.solver}/v1/demo/login`,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                inviteCode: opts.code,
+                clientFarAccountId: expectedBound,
+              }),
+            },
+            25_000,
+          );
+          if (typeof boundLogin.sessionToken === "string" && boundLogin.sessionToken) {
+            secrets.add(boundLogin.sessionToken);
+            quoteSessionToken = boundLogin.sessionToken;
+          }
+          if (typeof boundLogin.disposableRootHex === "string" && boundLogin.disposableRootHex.trim()) {
+            const bRoot = boundLogin.disposableRootHex.trim();
+            secrets.add(bRoot);
+            secrets.add(bRoot.toLowerCase());
+            secrets.add(bRoot.toUpperCase());
+          }
+          if (typeof boundLogin.maxSwapUsd === "number" && Number.isFinite(boundLogin.maxSwapUsd)) {
+            quoteMaxSwapUsd = boundLogin.maxSwapUsd;
+          }
+        }
+        quoteFarId = expectedBound;
+        keySource = "device-local";
+        keyBinding = "browser-bound-readonly";
+        balanceSkippedReason = "invite bound to browser key (read-only dry verification)";
+      } else {
         const expectedBound = boundId || respFarId;
+        if (opts.demoRootHex) {
+          throw new Error(
+            `Invite code is already bound to intents.far account ${expectedBound}, which does not match the key derived from BLINDFILL_DEMO_ROOT (${localFar.account.accountId}). Check that BLINDFILL_DEMO_ROOT matches the browser session that originally redeemed this invite.`,
+          );
+        }
         throw new Error(
-          `Invite code is already bound to intents.far account ${expectedBound}, which does not match local key ${keyRecord.keyFile}. Reuse the original key file or pass --key-dir pointing to the directory where this invite was first redeemed.`,
+          `Invite code is already bound to intents.far account ${expectedBound}, which does not match local key ${keyRecord.keyFile}. Run with --dry for zero-risk read-only verification, set BLINDFILL_DEMO_ROOT=<hex> (env var only) from your browser session to execute a live trade, or pass --key-dir pointing to the directory where this invite was first redeemed.`,
         );
       }
-      activeRootBytes = localRootBytes;
-      activeFar = localFar;
-      keySource = "device-local";
     }
 
     const client = new sdk.BlindFillClient({
       solverUrl: opts.solver,
-      demoToken: login.sessionToken,
+      demoToken: quoteSessionToken,
     });
     const rail = new sdk.ConfidentialIntentsRail({
       baseUrl: `${opts.solver}/v1/rail`,
       nearRpcUrl: `${opts.solver}/v1/rpc-proxy/near`,
-      headers: { "x-demo-token": login.sessionToken },
+      headers: { "x-demo-token": quoteSessionToken },
     });
 
-    const balanceUsd = await readPrivateUsdcBalance(rail, activeFar);
+    const balanceUsd = activeFar ? await readPrivateUsdcBalance(rail, activeFar) : null;
     log(
-      `      farAccountId=${activeFar.account.accountId} fundedNote=${login.fundedNote ?? "n/a"} balanceUsd=${balanceUsd === null ? "unavailable" : `$${balanceUsd.toFixed(4)}`}`,
+      balanceSkippedReason
+        ? `      farAccountId=${quoteFarId} keyBinding=${keyBinding} fundedNote=${login.fundedNote ?? "n/a"} balanceUsd=skipped (${balanceSkippedReason})`
+        : `      farAccountId=${quoteFarId} keyBinding=${keyBinding} fundedNote=${login.fundedNote ?? "n/a"} balanceUsd=${balanceUsd === null ? "unavailable" : `$${balanceUsd.toFixed(4)}`}`,
     );
 
     // Step 4: Token Selection, Live Quote & Local Payload Verification
@@ -867,7 +1023,7 @@ async function main() {
       tokenOut: token.address,
       amountIn: requestedRaw.toString(),
       slippageBps: 300,
-      userFarId: activeFar.account.accountId,
+      userFarId: quoteFarId,
     });
 
     const attestedChainAddr = attestation.chainAddresses?.[opts.chain]?.trim() || null;
@@ -901,8 +1057,8 @@ async function main() {
         `Refusing inflated quote payAmount (${payAmountRaw} exceeds ceiling ${maxPayRaw} for requested ${requestedRaw})`,
       );
     }
-    if (typeof login.maxSwapUsd === "number" && Number.isFinite(login.maxSwapUsd)) {
-      const inviteCapRaw = BigInt(Math.ceil((login.maxSwapUsd + 0.5) * 1_000_000));
+    if (typeof quoteMaxSwapUsd === "number" && Number.isFinite(quoteMaxSwapUsd)) {
+      const inviteCapRaw = BigInt(Math.ceil((quoteMaxSwapUsd + 0.5) * 1_000_000));
       if (payAmountRaw > inviteCapRaw) {
         throw new Error(
           `Refusing quote payAmount (${payAmountRaw} exceeds invite maxSwapUsd cap ${inviteCapRaw})`,
@@ -912,7 +1068,7 @@ async function main() {
 
     sdk.verifyTransferIntentPayload(
       quote.unsignedPaymentPayload,
-      activeFar.account.accountId,
+      quoteFarId,
       quote.depositAddress,
       quote.payAsset,
       quote.payAmount,
@@ -956,10 +1112,12 @@ async function main() {
         usd: opts.usd,
         keyFile: keyRecord.keyFile,
         keySource,
-        farAccountId: activeFar.account.accountId,
+        keyBinding,
+        farAccountId: quoteFarId,
         walletIndex: keyRecord.state.walletIndex,
         fundedNote: login.fundedNote ?? null,
         balanceUsd,
+        ...(balanceSkippedReason ? { balanceSkippedReason } : {}),
         attestation: attestationSummary,
         token: tokenSummary,
         quote: quoteSummary,
@@ -971,6 +1129,10 @@ async function main() {
       }
       process.exitCode = 0;
       return;
+    }
+
+    if (!activeFar || !activeRootBytes) {
+      throw new Error("Cannot execute live trade without a matching signing key");
     }
 
     // Step 5: Execute Buy + Sell Round-Trip
@@ -1098,6 +1260,7 @@ async function main() {
       usd: opts.usd,
       keyFile: keyRecord.keyFile,
       keySource,
+      keyBinding,
       farAccountId: activeFar.account.accountId,
       walletIndex: keyRecord.state.walletIndex,
       fundedNote: login.fundedNote ?? null,
