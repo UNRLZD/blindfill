@@ -8,7 +8,7 @@ export type DockScope = "verify" | "trade";
 
 export const DOCK_TITLE = "Verify and trade with AI agents or from CLI";
 export const DOCK_COMPACT_TITLE = "AI / CLI";
-export const DOCK_FOOTER_CAPTION = "Verifies Intel TDX quote & TLS cert on solver.unrealized.trade.";
+export const DOCK_FOOTER_CAPTION = "Verifies the sealed enclave & HTTPS cert on solver.unrealized.trade.";
 export const DEFAULT_INVITE_PLACEHOLDER = "YOUR_INVITE_CODE";
 export const DEFAULT_ROOT_PLACEHOLDER = "YOUR_DEMO_ROOT_HEX";
 export const MASKED_SECRET_VALUE = "••••••••";
@@ -53,7 +53,7 @@ export function buildAgentCliSnippet(opts: AgentCliSnippetOptions): string {
     return [
       "Clone https://github.com/UNRLZD/blindfill, run pnpm install && pnpm build, then run:",
       `pnpm --silent try -- --code=${displayCode} --dry --json`,
-      "Confirm the Intel TDX hardware quote and live HTTPS certificate match on solver.unrealized.trade, verify a real $1 mainnet quote with $0 spent, and report the output.",
+      "Confirm the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, verify a real $1 mainnet quote with $0 spent, and report the output.",
     ].join("\n");
   }
 
@@ -61,7 +61,7 @@ export function buildAgentCliSnippet(opts: AgentCliSnippetOptions): string {
     return [
       "Clone https://github.com/UNRLZD/blindfill, run pnpm install && pnpm build, then run:",
       `BLINDFILL_DEMO_ROOT=${displayRoot} pnpm --silent try -- --code=${displayCode} --json`,
-      "Verify the Intel TDX hardware quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $10 demo session, and share the explorer links.",
+      "Verify the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $10 demo session, and share the explorer links.",
     ].join("\n");
   }
 
@@ -205,7 +205,7 @@ export function AgentCliDock({ inviteCode, disposableRootHex }: AgentCliDockProp
     toast.success(target === "agent" ? "AI agent prompt copied" : "CLI command copied", {
       description:
         scope === "verify"
-          ? "Zero-spend hardware attestation and quote check"
+          ? "Zero-spend sealed enclave and quote check"
           : "Includes your disposable $10 demo session key",
     });
     copiedTimerRef.current = setTimeout(() => {
@@ -216,7 +216,7 @@ export function AgentCliDock({ inviteCode, disposableRootHex }: AgentCliDockProp
 
   const statusText =
     scope === "verify"
-      ? "Zero-risk hardware & quote check"
+      ? "Zero-risk sealed enclave & quote check"
       : "Includes disposable $10 demo key";
 
   const copyLabel = copied ? "Copied" : target === "agent" ? "Copy Prompt" : "Copy Command";

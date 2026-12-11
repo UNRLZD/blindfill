@@ -133,7 +133,7 @@ export function SdkPreviewTab(props: {
   const attEval = evaluateLiveAttestation(props.attestation);
   const isTdxLive = attEval.verified;
   const enclaveNodeLabel =
-    props.attestation?.mode === "phase1-non-tee" ? "Phase 1: Non-TEE Preview" : "Live: Intel TDX Enclave";
+    props.attestation?.mode === "phase1-non-tee" ? "Phase 1: Non-TEE Preview" : "Live: Sealed Enclave";
 
   function copySnippet() {
     navigator.clipboard?.writeText(RAW_SNIPPET).then(() => {
@@ -766,7 +766,7 @@ export function SdkPreviewTab(props: {
               }
             >
               {isTdxLive
-                ? "Intel TDX Enclave (Bound)"
+                ? "Sealed Enclave (Verified)"
                 : props.attestation?.mode === "phase1-non-tee"
                   ? "Phase 1 Non-TEE"
                   : props.attestation

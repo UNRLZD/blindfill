@@ -172,13 +172,13 @@ export function ZeroCustodyInspector(props: {
       <section
         className="ep-tdx-band"
         data-testid="tdx-attestation-panel"
-        aria-label="Live Intel TDX Hardware Enclave"
+        aria-label="Live Sealed Enclave"
       >
         <div className="ep-tdx-head">
           <span className="ep-pane-title">
             <Cpu size={15} strokeWidth={1.9} aria-hidden="true" />
             <span>
-              {attEval.isLiveTdx ? "Live Intel TDX Hardware Enclave" : "Solver Enclave Attestation"}
+              {attEval.isLiveTdx ? "Live Sealed Enclave" : "Solver Enclave Attestation"}
             </span>
           </span>
           <div className="ep-tdx-head-r">

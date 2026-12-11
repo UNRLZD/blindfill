@@ -454,11 +454,11 @@ export function MvpTerminal(props: MvpTerminalProps) {
       const mrtdShort = att.measurementSha384 ? shortAddr(att.measurementSha384, 6, 4) : "";
       return {
         verified: true,
-        solverLabel: "Intel TDX Enclave",
-        valueText: "Intel TDX Enclave (Bound)",
+        solverLabel: "Sealed Enclave",
+        valueText: "Sealed Enclave (Verified)",
         detailText: mrtdShort
-          ? `MRTD ${mrtdShort} · MRTD & report_data bound locally.`
-          : "Pinned Intel TDX MRTD & report_data bound locally.",
+          ? `MRTD ${mrtdShort} · Pinned sealed enclave quote & HTTPS cert verified locally.`
+          : "Pinned sealed enclave quote & HTTPS cert verified locally.",
         verificationUrl: evalRes.verificationUrl,
       };
     }

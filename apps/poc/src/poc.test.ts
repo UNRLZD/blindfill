@@ -124,7 +124,7 @@ describe("BlindFill POC app", () => {
         attestation: validReport,
       }),
     );
-    expect(html).toContain("Live Intel TDX Hardware Enclave");
+    expect(html).toContain("Live Sealed Enclave");
     expect(html).toContain("Intel TDX · MRTD &amp; report_data bound");
     expect(html).toContain(validReport.measurementSha384!);
     expect(html).toContain(validReport.composeHash!);
@@ -233,7 +233,8 @@ describe("BlindFill POC app", () => {
     expect(html).toContain(
       "Targets 0.76-2.25 s across Base, Robinhood, and Solana (~0.2-0.4 s direct WS finality + measured chain fills)",
     );
-    expect(html).toContain("Intel TDX Enclave (Bound)");
+    expect(html).toContain("Live: Sealed Enclave");
+    expect(html).toContain("Sealed Enclave (Verified)");
     expect(html).not.toContain("Runs on non-TEE VPS today");
     expect(html).not.toContain("—");
   });
@@ -641,7 +642,10 @@ describe("BlindFill POC app", () => {
     });
     expect(agentVerify).toContain("Clone https://github.com/UNRLZD/blindfill, run pnpm install && pnpm build, then run:");
     expect(agentVerify).toContain(`pnpm --silent try -- --code=${code} --dry --json`);
-    expect(agentVerify).toContain("verify a real $1 mainnet quote with $0 spent");
+    expect(agentVerify).toContain(
+      "Confirm the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, verify a real $1 mainnet quote with $0 spent, and report the output.",
+    );
+    expect(agentVerify).not.toContain("Intel TDX");
     expect(agentVerify).not.toContain("BLINDFILL_DEMO_ROOT");
     expect(agentVerify).not.toContain(root);
     expect(agentVerify).not.toContain("—");
@@ -653,7 +657,10 @@ describe("BlindFill POC app", () => {
       disposableRootHex: root,
     });
     expect(agentTrade).toContain(`BLINDFILL_DEMO_ROOT=${root} pnpm --silent try -- --code=${code} --json`);
-    expect(agentTrade).toContain("run a $1 private mainnet buy and reverse sell back to private USDC");
+    expect(agentTrade).toContain(
+      "Verify the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $10 demo session, and share the explorer links.",
+    );
+    expect(agentTrade).not.toContain("Intel TDX");
     expect(agentTrade).not.toContain("--dry");
     expect(agentTrade).not.toContain("—");
 
@@ -732,6 +739,7 @@ describe("BlindFill POC app", () => {
 
     // Dock SSR output and constants carry exact brand title and zero em-dashes
     expect(DOCK_TITLE).toBe("Verify and trade with AI agents or from CLI");
+    expect(DOCK_FOOTER_CAPTION).toBe("Verifies the sealed enclave & HTTPS cert on solver.unrealized.trade.");
     expect(DOCK_FOOTER_CAPTION).not.toContain("—");
     const dockHtml = renderToStaticMarkup(
       createElement(AgentCliDock, { inviteCode: code, disposableRootHex: root }),
@@ -739,16 +747,30 @@ describe("BlindFill POC app", () => {
     expect(dockHtml).toContain(DOCK_TITLE);
     expect(dockHtml).toContain(DOCK_COMPACT_TITLE);
     expect(dockHtml).not.toContain("—");
+
+    const dockSrc = readFileSync(join(import.meta.dirname, "components", "AgentCliDock.tsx"), "utf8");
+    expect(dockSrc).toContain("Zero-risk sealed enclave & quote check");
+    expect(dockSrc).toContain("Zero-spend sealed enclave and quote check");
+    expect(dockSrc).not.toContain("Intel TDX");
+
+    const mvpSrc = readFileSync(join(import.meta.dirname, "mvp", "MvpTerminal.tsx"), "utf8");
+    expect(mvpSrc).toContain('solverLabel: "Sealed Enclave"');
+    expect(mvpSrc).toContain('valueText: "Sealed Enclave (Verified)"');
+    expect(mvpSrc).toContain("Pinned sealed enclave quote & HTTPS cert verified locally.");
   });
 
   it("provides crisp zero-slop ModeSwitcher descriptors and accessible MVP/POC tabs", () => {
-    expect(MODE_DESCRIPTIONS.mvp.title).toBe("Confidential Terminal");
-    expect(MODE_DESCRIPTIONS.mvp.badge).toBe("PRODUCT");
-    expect(MODE_DESCRIPTIONS.mvp.body).toContain("Full consumer trading screen.");
+    expect(MODE_DESCRIPTIONS.mvp.title).toBe("Minimum Viable Product");
+    expect(MODE_DESCRIPTIONS.mvp.badge).toBe("TERMINAL");
+    expect(MODE_DESCRIPTIONS.mvp.body).toBe(
+      "The consumer trading app. Live charts, trade tape, PnL cards, and private multi-chain execution on one screen.",
+    );
 
-    expect(MODE_DESCRIPTIONS.poc.title).toBe("Protocol Inspector");
-    expect(MODE_DESCRIPTIONS.poc.badge).toBe("TECHNICAL");
-    expect(MODE_DESCRIPTIONS.poc.body).toContain("live Intel TDX hardware proof.");
+    expect(MODE_DESCRIPTIONS.poc.title).toBe("Proof of Concept");
+    expect(MODE_DESCRIPTIONS.poc.badge).toBe("INSPECTOR");
+    expect(MODE_DESCRIPTIONS.poc.body).toBe(
+      "Under-the-hood technical view. Live money flow, what trackers see vs you, zero-custody exits, and live sealed enclave proof.",
+    );
 
     for (const desc of Object.values(MODE_DESCRIPTIONS)) {
       expect(desc.title).not.toContain("—");

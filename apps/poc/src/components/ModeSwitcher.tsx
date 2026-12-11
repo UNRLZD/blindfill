@@ -16,16 +16,16 @@ export const MODE_DESCRIPTIONS: Readonly<Record<AppMode, ModeDescriptor>> = {
   mvp: {
     id: "mvp",
     label: "MVP",
-    title: "Confidential Terminal",
-    badge: "PRODUCT",
-    body: "Full consumer trading screen. Live charts, trade tape, PnL cards, and private execution across chains.",
+    title: "Minimum Viable Product",
+    badge: "TERMINAL",
+    body: "The consumer trading app. Live charts, trade tape, PnL cards, and private multi-chain execution on one screen.",
   },
   poc: {
     id: "poc",
     label: "POC",
-    title: "Protocol Inspector",
-    badge: "TECHNICAL",
-    body: "Step-by-step money flow, what trackers see vs you, zero-custody exits, and live Intel TDX hardware proof.",
+    title: "Proof of Concept",
+    badge: "INSPECTOR",
+    body: "Under-the-hood technical view. Live money flow, what trackers see vs you, zero-custody exits, and live sealed enclave proof.",
   },
 };
 
