@@ -20,7 +20,7 @@ export const DEFAULT_SOLVER_URL = "https://solver.unrealized.trade";
 export const PINNED_TDX_MRTD =
   "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70";
 export const PINNED_TDX_COMPOSE_HASH =
-  "d456a738204ed2c691fa493dddb8c1f9e3578362652357da036575023e6a8c1d";
+  "7f65bf4a01c481c4d9b6ead187558426aa8a2c76f1eae176752d8f0285b73ba2";
 export const SOLVER_URL = (import.meta.env.VITE_SOLVER_URL as string | undefined) ?? DEFAULT_SOLVER_URL;
 export const FAR_USDC = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
 
