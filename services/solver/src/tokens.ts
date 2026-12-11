@@ -29,7 +29,7 @@ const CURATED_TOKENS: readonly CuratedSeed[] = [
   { chain: "base", address: "0x940181a94a35a4569e4529a3cdfb74e38fd98631", symbol: "AERO", name: "Aerodrome", decimals: 18, venue: "Aerodrome", verifiedPool: true },
   { chain: "base", address: "0x9cb41fd9dc6891bae8187029461bfaadf6cc0c69", symbol: "NOICE", name: "noice", decimals: 18, venue: "Uniswap v3", verifiedPool: true },
   { chain: "robinhood", address: "0x020bfc650a365f8bb26819deaabf3e21291018b4", symbol: "CASHCAT", name: "CASHCAT", decimals: 18, venue: "Uniswap v3", verifiedPool: true },
-  { chain: "robinhood", address: "0x5d9144d2d017386519a7134fcc7f1e4ba22f920c", symbol: "SHRUB", name: "SHRUB", decimals: 18, venue: "Uniswap v2", verifiedPool: true },
+  { chain: "robinhood", address: "0x5d9144d2d017386519a7134fcc7f1e4ba22f920c", symbol: "SHRUB", name: "SHRUB", decimals: 9, venue: "Uniswap v2", verifiedPool: true },
   { chain: "near", address: "token.rhealab.near", symbol: "RHEA", name: "Rhea Finance", decimals: 18, venue: "Rhea 24-Venue", verifiedPool: true },
   { chain: "near", address: "nene-2250.meme-cooking.near", symbol: "NENE", name: "NENE TOKEN", decimals: 18, venue: "Rhea Pool", verifiedPool: true },
   { chain: "near", address: "token.sweat", symbol: "SWEAT", name: "SWEAT", decimals: 18, venue: "Rhea 24-Venue", verifiedPool: true },
@@ -60,15 +60,80 @@ const ZERO_STATS: MarketStats = {
 };
 
 const CATALOG_TTL_MS = 20_000;
+const VERIFIED_MEMORY_TTL_MS = 2 * 60 * 60 * 1_000;
+const VERIFIED_MEMORY_MAX_ENTRIES = 500;
+const EVM_DECIMALS_MAX_ENTRIES = 512;
+
+const EVM_DECIMALS_RPCS: Readonly<Record<"base" | "robinhood", string>> = {
+  base: "https://base-rpc.publicnode.com",
+  robinhood: "https://rpc.mainnet.chain.robinhood.com",
+};
 
 let cache: { at: number; list: CatalogToken[] } | null = null;
 let inFlightCatalog: Promise<readonly CatalogToken[]> | null = null;
 let cacheGeneration = 0;
 const lastGoodStats = new Map<string, MarketStats>();
 const lastGoodGeckoTrending = new Map<"base" | "robinhood", CatalogToken[]>();
+const verifiedCatalogMemory = new Map<string, { token: CatalogToken; seenAt: number }>();
+const evmDecimalsCache = new Map<string, number>();
 
 function statsKey(chain: ChainId, address: string): string {
   return `${chain}:${address.toLowerCase()}`;
+}
+
+function verifiedMemoryKey(chain: ChainId, address: string): string {
+  return `${chain}:${chain === "solana" ? address : address.toLowerCase()}`;
+}
+
+function rememberVerifiedCatalogToken(token: CatalogToken, seenAt: number): void {
+  if (!token.verifiedPool) return;
+  const key = verifiedMemoryKey(token.chain, token.address);
+  verifiedCatalogMemory.delete(key);
+  if (verifiedCatalogMemory.size >= VERIFIED_MEMORY_MAX_ENTRIES) {
+    const oldest = verifiedCatalogMemory.keys().next().value;
+    if (oldest !== undefined) verifiedCatalogMemory.delete(oldest);
+  }
+  verifiedCatalogMemory.set(key, { token, seenAt });
+}
+
+async function resolveEvmTokenDecimals(
+  network: "base" | "robinhood",
+  address: string,
+  fetchFn: typeof fetch,
+): Promise<number | null> {
+  const addrLower = address.toLowerCase();
+  const key = `${network}:${addrLower}`;
+  const cached = evmDecimalsCache.get(key);
+  if (cached !== undefined) return cached;
+
+  try {
+    const r = await fetchFn(EVM_DECIMALS_RPCS[network], {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_call",
+        params: [{ to: addrLower, data: "0x313ce567" }, "latest"],
+      }),
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (r.ok) {
+      const j = (await r.json()) as { result?: string };
+      if (typeof j.result === "string" && /^0x[0-9a-fA-F]+$/.test(j.result)) {
+        const parsed = Number(BigInt(j.result));
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 36) {
+          if (evmDecimalsCache.size >= EVM_DECIMALS_MAX_ENTRIES) {
+            const oldest = evmDecimalsCache.keys().next().value;
+            if (oldest !== undefined) evmDecimalsCache.delete(oldest);
+          }
+          evmDecimalsCache.set(key, parsed);
+          return parsed;
+        }
+      }
+    }
+  } catch {}
+  return null;
 }
 
 function rememberOrFallbackStats(chain: ChainId, address: string, fresh: MarketStats | undefined): MarketStats {
@@ -87,6 +152,8 @@ export function resetTokenCatalogCaches(): void {
   inFlightCatalog = null;
   lastGoodStats.clear();
   lastGoodGeckoTrending.clear();
+  verifiedCatalogMemory.clear();
+  evmDecimalsCache.clear();
   resetGeckoBackoff();
 }
 
@@ -314,7 +381,7 @@ async function fetchGeckoTrending(
     }
     if (!r.ok) return { byAddr, trending: lastGoodGeckoTrending.get(network) ?? trending };
     const j = (await r.json()) as GeckoPoolResponse;
-    const tokMeta = new Map<string, { address: string; symbol: string; name: string; decimals: number; icon?: string }>();
+    const tokMeta = new Map<string, { address: string; symbol: string; name: string; decimals?: number; icon?: string }>();
     for (const inc of j.included ?? []) {
       const a = inc.attributes;
       if (inc.id && a?.address) {
@@ -322,12 +389,13 @@ async function fetchGeckoTrending(
           address: a.address.toLowerCase(),
           symbol: a.symbol ?? "TOKEN",
           name: a.name ?? a.symbol ?? "Token",
-          decimals: a.decimals ?? 18,
+          decimals: typeof a.decimals === "number" && Number.isInteger(a.decimals) && a.decimals >= 0 ? a.decimals : undefined,
           icon: a.image_url && !a.image_url.includes("missing") ? a.image_url : undefined,
         });
       }
     }
     const seen = new Set<string>();
+    const pendingTrending: Array<Omit<CatalogToken, "decimals"> & { decimals?: number }> = [];
     for (const pool of j.data ?? []) {
       const baseId = pool.relationships?.base_token?.data?.id;
       const meta = baseId ? tokMeta.get(baseId) : undefined;
@@ -348,7 +416,7 @@ async function fetchGeckoTrending(
       byAddr.set(meta.address, stats);
       const sym = meta.symbol.toUpperCase();
       if (
-        trending.length < 6 &&
+        pendingTrending.length < 6 &&
         !EXCLUDED_SYMBOLS.has(sym) &&
         stats.liquidityUsd >= minLiqUsd &&
         stats.priceUsd > 0
@@ -356,7 +424,7 @@ async function fetchGeckoTrending(
         seen.add(meta.address);
         const dexId = pool.relationships?.dex?.data?.id ?? "";
         const venue = dexId.includes("aero") ? "Aerodrome" : dexId.includes("uni") ? "Uniswap" : network === "base" ? "Base DEX" : "Robinhood DEX";
-        trending.push({
+        pendingTrending.push({
           chain: network,
           address: meta.address,
           symbol: meta.symbol,
@@ -368,8 +436,23 @@ async function fetchGeckoTrending(
         });
       }
     }
-    if (trending.length > 0) {
-      lastGoodGeckoTrending.set(network, trending);
+    if (pendingTrending.length > 0) {
+      const resolved = await Promise.all(
+        pendingTrending.map(async (item): Promise<CatalogToken | null> => {
+          const decimals =
+            item.decimals !== undefined
+              ? item.decimals
+              : await resolveEvmTokenDecimals(network, item.address, fetchFn);
+          if (decimals === null) return null;
+          return { ...item, decimals };
+        }),
+      );
+      for (const tok of resolved) {
+        if (tok) trending.push(tok);
+      }
+      if (trending.length > 0) {
+        lastGoodGeckoTrending.set(network, trending);
+      }
     }
   } catch {}
   return { byAddr, trending: trending.length > 0 ? trending : (lastGoodGeckoTrending.get(network) ?? trending) };
@@ -464,7 +547,11 @@ function refreshTokenCatalog(jupKey?: string, fetchFn: typeof fetch = globalThis
     const merged = [...curatedResolved, ...dynamicExtras];
 
     if (gen === cacheGeneration) {
-      cache = { at: Date.now(), list: merged };
+      const nowMs = Date.now();
+      for (const tok of merged) {
+        rememberVerifiedCatalogToken(tok, nowMs);
+      }
+      cache = { at: nowMs, list: merged };
     }
     return merged;
   })().finally(() => {
@@ -487,4 +574,34 @@ export async function getLiveTokenCatalog(jupKey?: string, fetchFn: typeof fetch
     return cache.list;
   }
   return refreshTokenCatalog(jupKey, fetchFn);
+}
+
+/**
+ * Resolves a verified catalog token from the live catalog first, falling back to sticky
+ * `verifiedCatalogMemory` (2h TTL) so recently shown trending tokens remain tradable and
+ * inspectable even after rotating off upstream's top-N slice.
+ */
+export async function resolveVerifiedCatalogToken(
+  chain: ChainId,
+  address: string,
+  jupKey?: string,
+  fetchFn: typeof fetch = globalThis.fetch,
+): Promise<CatalogToken | null> {
+  const catalog = await getLiveTokenCatalog(jupKey, fetchFn);
+  const live = catalog.find(
+    (t) =>
+      t.chain === chain &&
+      t.verifiedPool &&
+      (chain === "solana" ? t.address === address : t.address.toLowerCase() === address.toLowerCase()),
+  );
+  if (live) return live;
+
+  const key = verifiedMemoryKey(chain, address);
+  const remembered = verifiedCatalogMemory.get(key);
+  if (!remembered) return null;
+  if (Date.now() - remembered.seenAt > VERIFIED_MEMORY_TTL_MS) {
+    verifiedCatalogMemory.delete(key);
+    return null;
+  }
+  return remembered.token.verifiedPool ? remembered.token : null;
 }

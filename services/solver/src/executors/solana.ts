@@ -270,6 +270,8 @@ export class SolanaExecutor implements ChainExecutor {
       slippageBps: String(slippageBps),
     })}`);
 
+    const parsedOutUsd = Number(q.outUsdValue);
+    const expectedOutUsd = Number.isFinite(parsedOutUsd) && parsedOutUsd > 0 ? parsedOutUsd : usdAmount * 0.99;
     const rentLamports = 2_039_280n; // Refundable ATA rent deposit, returned on 100% sell
     return {
       chain: "solana",
@@ -278,7 +280,7 @@ export class SolanaExecutor implements ChainExecutor {
       amountInUsd: usdAmount,
       expectedOut: q.outAmount,
       minAmountOut: q.otherAmountThreshold,
-      expectedOutUsd: Number(q.outUsdValue ?? (tokenUsdPrice > 0 ? usdAmount * 0.99 : usdAmount * 0.99)),
+      expectedOutUsd,
       slippageBps,
       refundableOverhead: {
         nativeAmount: rentLamports.toString(),
@@ -291,13 +293,23 @@ export class SolanaExecutor implements ChainExecutor {
     };
   }
 
-  private async sendAndConfirm(tx: VersionedTransaction): Promise<string> {
+  private rpcLabel(url: string): string {
+    return url.includes("helius") ? "mainnet.helius-rpc.com" : url;
+  }
+
+  private async sendAndConfirm(
+    tx: VersionedTransaction,
+  ): Promise<{ sig: string; confirmedRpcUrl: string; checks: { rpc: string; ok: boolean }[] }> {
     const raw = tx.serialize();
     const b64 = Buffer.from(raw).toString("base64");
     const sig = bs58.encode(tx.signatures[0]!);
+    const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
+    const backupConn = hasBackup ? new Connection(this.rpcs[1]!, "confirmed") : null;
+    let activeUrl = this.rpcs[0];
+    let activeConn = this.conn;
     const sendOnce = () =>
       Promise.allSettled([
-        this.conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }),
+        activeConn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }),
         fetch("https://mainnet.block-engine.jito.wtf/api/v1/transactions", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -309,10 +321,34 @@ export class SolanaExecutor implements ChainExecutor {
     const t0 = performance.now();
     try {
       while (performance.now() - t0 < 45_000) {
-        const st = (await this.conn.getSignatureStatuses([sig])).value[0];
-        if (st?.err) throw new Error(`Solana tx ${sig} failed: ${JSON.stringify(st.err)}`);
-        if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) return sig;
-        await new Promise((r) => setTimeout(r, 250));
+        let st;
+        try {
+          st = (await activeConn.getSignatureStatuses([sig])).value[0];
+        } catch (err) {
+          // Immediate failover to backup RPC on primary transport/HTTP/timeout error
+          if (backupConn && activeUrl === this.rpcs[0]) {
+            activeUrl = this.rpcs[1]!;
+            activeConn = backupConn;
+            continue;
+          }
+          throw err;
+        }
+        if (st?.err != null) {
+          throw new Error(`Solana tx ${sig} failed on-chain finality verification: ${JSON.stringify(st.err)}`);
+        }
+        if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")) {
+          return {
+            sig,
+            confirmedRpcUrl: activeUrl,
+            checks: [{ rpc: this.rpcLabel(activeUrl), ok: true }],
+          };
+        }
+        if (backupConn && activeUrl === this.rpcs[0] && performance.now() - t0 >= 8_000) {
+          activeUrl = this.rpcs[1]!;
+          activeConn = backupConn;
+          continue;
+        }
+        await new Promise((r) => setTimeout(r, 150));
       }
       throw new Error(`Solana tx ${sig} confirm timeout`);
     } finally {
@@ -369,8 +405,8 @@ export class SolanaExecutor implements ChainExecutor {
     };
 
     const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
-    const primaryAttempts = requireMeta ? 16 : 32;
-    const primaryDelayMs = requireMeta ? 500 : 250;
+    const primaryAttempts = requireMeta ? 16 : 40;
+    const primaryDelayMs = requireMeta ? 500 : 150;
     const primary = await pollRpc(this.rpcs[0], primaryAttempts, primaryDelayMs, hasBackup);
     if (primary.found) {
       return {
@@ -483,19 +519,21 @@ export class SolanaExecutor implements ChainExecutor {
     buyTx.sign([this.floatKp]);
     const rawSig = bs58.encode(buyTx.signatures[0]!);
     let sig: string;
-    let ver;
+    let confirmedRpcUrl: string;
+    let checks: { rpc: string; ok: boolean }[];
     let tokAmt = 0n;
     try {
-      sig = await this.sendAndConfirm(buyTx);
-      ver = await this.verifyFinality(sig, { requireMeta: false });
-      if (!ver.checks.every((c) => c.ok)) throw new Error(`Solana buy tx ${sig} failed on-chain finality verification`);
+      const confirmed = await this.sendAndConfirm(buyTx);
+      sig = confirmed.sig;
+      confirmedRpcUrl = confirmed.confirmedRpcUrl;
+      checks = confirmed.checks;
 
       // Prefer the RPC that confirmed the buy; fall back to the other RPC on lag or transient throw
       const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
       const backupConn = hasBackup ? new Connection(this.rpcs[1]!, "confirmed") : null;
       const ataConns: Connection[] =
-        ver.confirmedRpcUrl && ver.confirmedRpcUrl !== this.rpcs[0]
-          ? [backupConn ?? new Connection(ver.confirmedRpcUrl, "confirmed"), this.conn]
+        confirmedRpcUrl !== this.rpcs[0]
+          ? [backupConn ?? new Connection(confirmedRpcUrl, "confirmed"), this.conn]
           : backupConn
             ? [this.conn, backupConn]
             : [this.conn];
@@ -516,7 +554,7 @@ export class SolanaExecutor implements ChainExecutor {
           }
         }
         if (tokAmt > preBal) break;
-        if (i + 1 < 10) await new Promise((r) => setTimeout(r, 250));
+        if (i + 1 < 10) await new Promise((r) => setTimeout(r, 150));
       }
     } catch (e) {
       throw new BroadcastError((e as Error).message, rawSig);
@@ -532,7 +570,7 @@ export class SolanaExecutor implements ChainExecutor {
       deliveredAmount: deliveredDelta.toString(),
       explorerUrl: `${EXPLORER_TX_URL.solana}${sig}`,
       chainMs: Math.round(performance.now() - t0),
-      rpcChecks: ver.checks,
+      rpcChecks: checks,
     };
   }
 
@@ -657,7 +695,7 @@ export class SolanaExecutor implements ChainExecutor {
     }
 
     tx.sign([this.floatKp]);
-    const sig = await this.sendAndConfirm(tx);
+    const { sig } = await this.sendAndConfirm(tx);
     const ver = await this.verifyFinality(sig, { requireMeta: true });
     if (!ver.checks.every((c) => c.ok) || !ver.txMeta) throw new Error(`Solana sell ${sig} failed on-chain txMeta finality verification`);
 

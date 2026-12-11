@@ -287,7 +287,7 @@ export class ConfidentialIntentsRail implements PrivacyRail {
           settlementMs: Math.round(performance.now() - t0),
         };
       }
-      await new Promise((res) => setTimeout(res, 250));
+      await new Promise((res) => setTimeout(res, 150));
     }
     throw new Error(`1Click status timeout after ${timeoutMs}ms`);
   }

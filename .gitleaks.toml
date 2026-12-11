@@ -6,5 +6,5 @@ description = "Public on-chain Solana mint and EVM ERC-20 contract addresses in 
 regexTarget = "match"
 regexes = [
   '''^(tokenAddress|tokenOut|from_token_address|to_token_address)\s*:\s*"(0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})"$''',
-  '''^tokenAddr\s*=\s*"(0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})"$''',
+  '''^(tokenAddr|tokenOut)\s*=\s*"(0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})"$''',
 ]

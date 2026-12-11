@@ -529,6 +529,37 @@ function parseGeckoTrades(
   return out;
 }
 
+const TRUSTED_QUOTE_ADDRESSES: Readonly<Record<"solana" | "base" | "robinhood", ReadonlySet<string>>> = {
+  solana: new Set([
+    "So11111111111111111111111111111111111111112", // WSOL
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
+  ]),
+  base: new Set([
+    "0x4200000000000000000000000000000000000006", // WETH
+    "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", // USDC
+    "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca", // USDbC
+    "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", // cbBTC
+  ]),
+  robinhood: new Set([
+    "0x4200000000000000000000000000000000000006", // WETH
+  ]),
+};
+
+const TRUSTED_QUOTE_SYMBOLS = new Set([
+  "SOL",
+  "WSOL",
+  "USDC",
+  "USDT",
+  "ETH",
+  "WETH",
+  "WNEAR",
+  "NEAR",
+  "USDBC",
+  "USDCE",
+  "CBBTC",
+]);
+
 async function fetchDexScreenerPair(
   chain: "solana" | "base" | "robinhood",
   tokenAddress: string,
@@ -555,6 +586,7 @@ async function fetchDexScreenerPair(
           chainId?: string;
           pairAddress?: string;
           baseToken?: { address?: string };
+          quoteToken?: { address?: string; symbol?: string };
           priceUsd?: string;
           liquidity?: { usd?: number };
           fdv?: number;
@@ -570,12 +602,34 @@ async function fetchDexScreenerPair(
         }>;
       };
       const addrLower = tokenAddress.toLowerCase();
-      const matching = (j.pairs ?? []).filter(
-        (p) => (p.chainId ?? "").toLowerCase() === chain && (p.baseToken?.address ?? "").toLowerCase() === addrLower,
-      );
+      const matching = (j.pairs ?? []).filter((p) => {
+        if ((p.chainId ?? "").toLowerCase() !== chain) return false;
+        const baseAddr = p.baseToken?.address;
+        if (!baseAddr) return false;
+        return chain === "solana" ? baseAddr === tokenAddress : baseAddr.toLowerCase() === addrLower;
+      });
       if (!matching.length) return cached ?? null;
-      matching.sort((a, b) => finiteNum(b.liquidity?.usd, 0) - finiteNum(a.liquidity?.usd, 0));
-      const best = matching[0]!;
+      const canonicalAddrs = TRUSTED_QUOTE_ADDRESSES[chain];
+      const canonicalQuoted = matching.filter((p) => {
+        const qAddr = p.quoteToken?.address?.trim();
+        if (!qAddr) return false;
+        return chain === "solana" ? canonicalAddrs.has(qAddr) : canonicalAddrs.has(qAddr.toLowerCase());
+      });
+      let candidates: typeof matching;
+      if (canonicalQuoted.length > 0) {
+        candidates = canonicalQuoted;
+      } else if (chain === "robinhood") {
+        // Robinhood Chain may deploy custom WETH/USDC bridge addresses; fall back to trusted quote symbols before all pairs.
+        const symbolQuoted = matching.filter((p) => {
+          const quoteSym = p.quoteToken?.symbol?.trim().toUpperCase();
+          return Boolean(quoteSym && TRUSTED_QUOTE_SYMBOLS.has(quoteSym));
+        });
+        candidates = symbolQuoted.length > 0 ? symbolQuoted : matching;
+      } else {
+        candidates = matching;
+      }
+      candidates.sort((a, b) => finiteNum(b.liquidity?.usd, 0) - finiteNum(a.liquidity?.usd, 0));
+      const best = candidates[0]!;
       if (best.pairAddress) {
         seedGeckoPoolCache(chain, addrKey, best.pairAddress, "base");
       }

@@ -27,7 +27,7 @@ import {
   resetMarketDataCaches,
   seedGeckoPoolCache,
 } from "./candles.js";
-import { expireInsightsCacheForTests, fetchTokenInsights, resetInsightsCaches } from "./insights.js";
+import { expireInsightsCacheForTests, fetchFreeLivePriceUsd, fetchTokenInsights, resetInsightsCaches } from "./insights.js";
 import {
   expireCodexCachesForTests,
   fetchCodexCandles,
@@ -42,10 +42,11 @@ import {
   expireTokenCatalogCacheForTests,
   getLiveTokenCatalog,
   resetTokenCatalogCaches,
+  resolveVerifiedCatalogToken,
   type CatalogToken,
 } from "./tokens.js";
 import { FloatLedger } from "./ledger/float-ledger.js";
-import { createSolverServer } from "./server.js";
+import { createSolverServer, isPlausibleSpotPrice, validateChainTokenAddress } from "./server.js";
 import { loadConfigFromEnv } from "./config.js";
 import { atomicWriteJson } from "./fs-atomic.js";
 import { OneClickFarTransport } from "./settlement/oneclick-far.js";
@@ -3558,16 +3559,14 @@ describe("@unrlzd/blindfill-solver", () => {
           return;
         }
         primarySigStatusCalls += 1;
-        // Odd calls are sendAndConfirm; even calls (2nd call per buy) are verifyFinality
-        const isVerifyCall = primarySigStatusCalls % 2 === 0;
-        if (isVerifyCall && primarySigStatusBehavior === "fail_on_verify") {
+        if (primarySigStatusBehavior === "fail_on_verify") {
           sendOk({
             context: { slot: 3 },
             value: [{ slot: 3, confirmations: 1, err: { InstructionError: [0, "Custom"] }, confirmationStatus: "confirmed" }],
           });
           return;
         }
-        if (isVerifyCall && primarySigStatusBehavior === "transport_err_on_verify") {
+        if (primarySigStatusBehavior === "transport_err_on_verify") {
           res.writeHead(502, { "content-type": "text/plain" });
           res.end("upstream primary rpc 502");
           return;
@@ -3642,13 +3641,13 @@ describe("@unrlzd/blindfill-solver", () => {
         rpcs: [primaryUrl, backupUrl],
       });
 
-      // 1) First buy confirms fast via getSignatureStatuses without ever calling getTransaction
+      // 1) First buy confirms fast via single getSignatureStatuses inside sendAndConfirm (no redundant verifyFinality or getTransaction)
       inPostBuyPhase = false;
       const buy1 = await exec.executeBuy(quote, wKp.publicKey.toBase58());
       expect(buy1.deliveredAmount).toBe(String(boughtTokens));
       expect(buy1.rpcChecks).toEqual([{ rpc: primaryUrl, ok: true }]);
       expect(primaryGetTxCalls).toBe(0);
-      expect(primarySigStatusCalls).toBe(2);
+      expect(primarySigStatusCalls).toBe(1);
       expect(mintAccountInfoCalls).toBe(1);
 
       // 2) Second buy on same mint hits mintProgramCache (zero extra getAccountInfo(mint) RPC call)
@@ -3656,15 +3655,16 @@ describe("@unrlzd/blindfill-solver", () => {
       const buy2 = await exec.executeBuy(quote, wKp.publicKey.toBase58());
       expect(buy2.deliveredAmount).toBe(String(boughtTokens));
       expect(mintAccountInfoCalls).toBe(1);
+      expect(primarySigStatusCalls).toBe(2);
       expect(primaryGetTxCalls).toBe(0);
 
-      // 3) Buy verifyFinality rejects st.err != null immediately as BroadcastError
+      // 3) Buy sendAndConfirm rejects st.err != null immediately as BroadcastError
       inPostBuyPhase = false;
       primarySigStatusBehavior = "fail_on_verify";
       await expect(exec.executeBuy(quote, wKp.publicKey.toBase58())).rejects.toThrow(/failed on-chain finality verification/);
       expect(primaryGetTxCalls).toBe(0);
 
-      // 4) Primary RPC fails during verifyFinality AND on post-buy ATA read -> backup confirms & supplies post-buy ATA balance directly
+      // 4) Primary RPC fails during sendAndConfirm AND on post-buy ATA read -> backup confirms & supplies post-buy ATA balance directly
       inPostBuyPhase = false;
       primaryPostBuyAtaCalls = 0;
       primarySigStatusBehavior = "transport_err_on_verify";
@@ -3677,7 +3677,7 @@ describe("@unrlzd/blindfill-solver", () => {
       expect(primaryPostBuyAtaCalls).toBe(0);
       expect(primaryGetTxCalls).toBe(0);
 
-      // 5) Primary confirms in verifyFinality, then throws transiently on post-buy ATA read -> falls back to backup RPC cleanly
+      // 5) Primary confirms in sendAndConfirm, then throws transiently on post-buy ATA read -> falls back to backup RPC cleanly
       inPostBuyPhase = false;
       primaryPostBuyAtaCalls = 0;
       primarySigStatusBehavior = "ok";
@@ -3919,6 +3919,981 @@ describe("@unrlzd/blindfill-solver", () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("quotes & sells arbitrary valid token addresses permissionlessly (no artificial allowlist), keeps verifiedCatalogMemory for metadata/inspect endpoints, and rejects malformed/native addresses", async () => {
+    resetTokenCatalogCaches();
+    resetMarketDataCaches();
+    resetInsightsCaches();
+
+    const buttcoinMint = "Cm6fNnMk7NfzStP9CZpsQA2v3jjzbcYGAxdJySmHpump";
+    const arbitraryLongTailSolMint = Keypair.generate().publicKey.toBase58();
+    const arbitraryLongTailEvmAddr = "0x3333333333333333333333333333333333333333";
+    const arbitraryLongTailNearAddr = "longtail-meme.meme-cooking.near";
+    const wSolAddr = Keypair.generate().publicKey.toBase58();
+    let includeButtcoin = true;
+    let nowMs = 10_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const seenQuotePrices: Array<{ tokenOut: string; priceUsd: number }> = [];
+
+    const mockFetch: typeof fetch = async (input) => {
+      const u = String(input);
+      if (u.includes("api.jup.ag/tokens/v2/toptraded/5m")) {
+        const list = includeButtcoin
+          ? [
+              {
+                id: buttcoinMint,
+                symbol: "BUTTCOIN",
+                name: "Buttcoin",
+                decimals: 6,
+                usdPrice: 0.012,
+                liquidity: 250_000,
+                mcap: 12_000_000,
+                launchpad: "pump.fun",
+                stats24h: { buyVolume: 400_000, sellVolume: 350_000, priceChange: 15 },
+                audit: { mintAuthorityDisabled: true, freezeAuthorityDisabled: true },
+              },
+            ]
+          : [];
+        return new Response(JSON.stringify(list), { status: 200 });
+      }
+      if (u.includes("api.jup.ag/tokens/v2/search")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response("{}", { status: 503 });
+    };
+
+    try {
+      // 0) Unit checks on validateChainTokenAddress across Solana, EVM, and NEAR
+      expect(validateChainTokenAddress("solana", arbitraryLongTailSolMint)).toBe(arbitraryLongTailSolMint);
+      expect(validateChainTokenAddress("base", arbitraryLongTailEvmAddr)).toBe(arbitraryLongTailEvmAddr);
+      expect(validateChainTokenAddress("near", arbitraryLongTailNearAddr)).toBe(arbitraryLongTailNearAddr);
+      expect(() => validateChainTokenAddress("solana", "not-a-solana-pubkey")).toThrow(/Invalid Solana/);
+      expect(() => validateChainTokenAddress("solana", "So11111111111111111111111111111111111111112")).toThrow(/Native or zero/);
+      expect(() => validateChainTokenAddress("solana", "11111111111111111111111111111111")).toThrow(/Native or zero/);
+      expect(() => validateChainTokenAddress("base", "0x1234")).toThrow(/Invalid base/);
+      expect(() => validateChainTokenAddress("base", "0x0000000000000000000000000000000000000000")).toThrow(/Native or zero/);
+      expect(() => validateChainTokenAddress("robinhood", "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE")).toThrow(/Native or zero/);
+      expect(() => validateChainTokenAddress("near", "BAD_UPPER.near")).toThrow(/Invalid NEAR/);
+      expect(() => validateChainTokenAddress("near", "wrap.near")).toThrow(/Native NEAR/);
+
+      // 1) Initial catalog fetch sees Buttcoin in trending and records it in sticky verifiedCatalogMemory
+      const initial = await getLiveTokenCatalog(undefined, mockFetch);
+      expect(initial.some((t) => t.chain === "solana" && t.address === buttcoinMint)).toBe(true);
+
+      // 2) 25s later, Buttcoin rotates off Jupiter's top-N trending slice
+      includeButtcoin = false;
+      nowMs += 25_000;
+      expireTokenCatalogCacheForTests();
+      const rotated = await getLiveTokenCatalog(undefined, mockFetch);
+      expect(rotated.some((t) => t.address === buttcoinMint)).toBe(false);
+
+      // 3) resolveVerifiedCatalogToken still resolves Buttcoin from verifiedCatalogMemory (within 2h TTL)
+      const sticky = await resolveVerifiedCatalogToken("solana", buttcoinMint, undefined, mockFetch);
+      expect(sticky?.symbol).toBe("BUTTCOIN");
+      expect(sticky?.verifiedPool).toBe(true);
+      expect(await resolveVerifiedCatalogToken("solana", arbitraryLongTailSolMint, undefined, mockFetch)).toBeNull();
+
+      // 4) Live server POST /v1/quote & POST /v1/sell-prepare:
+      //    - Rotated Buttcoin gets cached metadata priceUsd (0.012)
+      //    - Arbitrary off-catalog long-tail token quotes permissionlessly (priceUsd = 0 -> DEX router decides!)
+      //    - Closed-loop sell-prepare succeeds for arbitrary long-tail token delivered by Solver
+      //    - Malformed & native/zero addresses are rejected with 400
+      const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: "buttcoin-demo" });
+      const demoGuard = new DemoGuard({ masterSecret: "s", inviteCodes: config.inviteCodes });
+      const sess = demoGuard.authenticateInvite("buttcoin-demo");
+      const ledger = new FloatLedger();
+      ledger.setChainFloat("solana", 5_000_000_000n, 10_000_000n);
+      ledger.recordDelivery("solana", wSolAddr, arbitraryLongTailSolMint, 1_000_000n);
+      const { server } = createSolverServer({
+        config,
+        oneClickApiKey: "fake",
+        demoModeOnly: true,
+        settlement: {
+          mode: "oneclick-far-http",
+          getSolverFarId: () => "a".repeat(64),
+          submitUserPayment: async () => ({ intentId: "i1", ackMs: 10 }),
+          waitForFinality: async () => ({ intentId: "i1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+          creditUserPrivateBalance: async () => ({ intentId: "c1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+        },
+        ledger,
+        demoGuard,
+        executors: {
+          solana: {
+            chain: "solana",
+            getSolverAddress: () => "SolverSol1111111111111111111111111111111111",
+            getFloatBalance: async () => 5_000_000_000n,
+            quoteBuy: async (tokenOut, usdAmount, slippageBps, tokenUsdPrice) => {
+              seenQuotePrices.push({ tokenOut, priceUsd: tokenUsdPrice });
+              return {
+                chain: "solana",
+                tokenOut,
+                amountInNative: "10000000",
+                amountInUsd: usdAmount,
+                expectedOut: "83000000",
+                minAmountOut: "80000000",
+                expectedOutUsd: usdAmount * 0.99,
+                slippageBps,
+                refundableOverhead: { nativeAmount: "2039280", nativeSymbol: "SOL", usdEstimate: 0.12, description: "" },
+                solverChainAddress: "SolverSol1111111111111111111111111111111111",
+                rawContext: {},
+              };
+            },
+            executeBuy: async () => {
+              throw new Error("unused");
+            },
+            prepareSell: async (req) => ({
+              quoteId: req.quoteId,
+              chain: "solana",
+              expectedOut: "10000000",
+              minAmountOut: "9500000",
+              expectedOutUsd: 0.95,
+              solverChainAddress: "SolverSol1111111111111111111111111111111111",
+              expiresAtMs: nowMs + 25_000,
+              signingPayload: { kind: "solana-vtx", txBase64: "AA==" },
+            }),
+            submitSell: async () => {
+              throw new Error("unused");
+            },
+          },
+        },
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      try {
+        const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+        // 4a) Rotated Buttcoin quotes with sticky verifiedCatalogMemory priceUsd
+        const qButt = await fetch(`${base}/v1/quote`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-demo-token": sess.sessionToken },
+          body: JSON.stringify({
+            chain: "solana",
+            tokenIn: config.farUsdcAssetId,
+            tokenOut: buttcoinMint,
+            amountIn: "1000000",
+            slippageBps: 300,
+          }),
+        });
+        expect(qButt.status).toBe(200);
+        expect(((await qButt.json()) as { tokenOut: string }).tokenOut).toBe(buttcoinMint);
+
+        // 4b) Arbitrary long-tail token NOT in catalog or memory quotes permissionlessly (priceUsd = 0)
+        const qLongTail = await fetch(`${base}/v1/quote`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-demo-token": sess.sessionToken },
+          body: JSON.stringify({
+            chain: "solana",
+            tokenIn: config.farUsdcAssetId,
+            tokenOut: arbitraryLongTailSolMint,
+            amountIn: "1000000",
+            slippageBps: 300,
+          }),
+        });
+        expect(qLongTail.status).toBe(200);
+        expect(((await qLongTail.json()) as { tokenOut: string }).tokenOut).toBe(arbitraryLongTailSolMint);
+        expect(seenQuotePrices).toEqual([
+          { tokenOut: buttcoinMint, priceUsd: 0.012 },
+          { tokenOut: arbitraryLongTailSolMint, priceUsd: 0 },
+        ]);
+
+        // 4c) Closed-loop sell-prepare succeeds for arbitrary off-catalog token delivered by Solver
+        const sellPrep = await fetch(`${base}/v1/sell-prepare`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-demo-token": sess.sessionToken },
+          body: JSON.stringify({
+            chain: "solana",
+            tokenAddress: arbitraryLongTailSolMint,
+            amountIn: "500000",
+            walletAddressW: wSolAddr,
+            userFarId: sess.farAccountId,
+            slippageBps: 300,
+          }),
+        });
+        expect(sellPrep.status).toBe(200);
+
+        // 4d) Malformed & native/zero addresses are still cleanly rejected with 400
+        for (const badAddr of ["not-a-valid-mint!", "So11111111111111111111111111111111111111112", "11111111111111111111111111111111"]) {
+          const badRes = await fetch(`${base}/v1/quote`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-demo-token": sess.sessionToken },
+            body: JSON.stringify({
+              chain: "solana",
+              tokenIn: config.farUsdcAssetId,
+              tokenOut: badAddr,
+              amountIn: "1000000",
+              slippageBps: 300,
+            }),
+          });
+          expect(badRes.status).toBe(400);
+        }
+      } finally {
+        server.close();
+      }
+
+      // 5) After 2-hour TTL expires, rotated token is evicted from verifiedCatalogMemory
+      nowMs += 2 * 60 * 60 * 1_000 + 1_000;
+      expireTokenCatalogCacheForTests();
+      expect(await resolveVerifiedCatalogToken("solana", buttcoinMint, undefined, mockFetch)).toBeNull();
+    } finally {
+      nowSpy.mockRestore();
+      resetTokenCatalogCaches();
+      resetMarketDataCaches();
+      resetInsightsCaches();
+    }
+  });
+
+  it("fetchDexScreenerPair ignores fake-liquidity JUP/MM ($1,805.36) in favor of JUP/SOL ($0.195) and buildStreamFrame rejects >3x outlier ticks", async () => {
+    resetTokenCatalogCaches();
+    resetMarketDataCaches();
+    resetInsightsCaches();
+
+    const jupMint = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+
+    // 1) Unit check on isPlausibleSpotPrice sanity guard
+    expect(isPlausibleSpotPrice(0.195, 0.2)).toBe(true);
+    expect(isPlausibleSpotPrice(1805.36, 0.195)).toBe(false);
+    expect(isPlausibleSpotPrice(0.05, 0.195)).toBe(false);
+    expect(isPlausibleSpotPrice(0.195, 0)).toBe(true);
+
+    // 2) DexScreener returns spoofed "SOL" symbol ($50M liq, $9999) + scam JUP/MM ($14.2M liq, $1,805.36) + wrong-case base + canonical WSOL ($3.5M liq, $0.195)
+    const dexFetch: typeof fetch = async (input) => {
+      if (String(input).includes("api.dexscreener.com/latest/dex/tokens/")) {
+        return new Response(
+          JSON.stringify({
+            pairs: [
+              {
+                chainId: "solana",
+                pairAddress: "SpoofedSolSymbolPool",
+                baseToken: { address: jupMint },
+                quoteToken: { address: "SpoofedSolMint11111111111111111111111111111", symbol: "SOL" },
+                priceUsd: "9999.00",
+                liquidity: { usd: 50_000_000 },
+              },
+              {
+                chainId: "solana",
+                pairAddress: "ScamPoolMM",
+                baseToken: { address: jupMint },
+                quoteToken: { address: "FakeMMMint111111111111111111111111111111111", symbol: "MM" },
+                priceUsd: "1805.36",
+                liquidity: { usd: 14_200_000 },
+              },
+              {
+                chainId: "solana",
+                pairAddress: "WrongCaseBase",
+                baseToken: { address: jupMint.toLowerCase() },
+                quoteToken: { address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC" },
+                priceUsd: "999.99",
+                liquidity: { usd: 25_000_000 },
+              },
+              {
+                chainId: "solana",
+                pairAddress: "RealJupSolPool",
+                baseToken: { address: jupMint },
+                quoteToken: { address: "So11111111111111111111111111111111111111112", symbol: "SOL" },
+                priceUsd: "0.195",
+                liquidity: { usd: 3_500_000 },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected URL: ${String(input)}`);
+    };
+
+    const livePrice = await fetchFreeLivePriceUsd("solana", jupMint, dexFetch);
+    expect(livePrice).toBeCloseTo(0.195, 6);
+
+    // 3) Defense-in-depth: even if ONLY an untrusted scam pool ($1,805.36) is returned on SSE stream,
+    // buildStreamFrame rejects the >3x outlier against tok.priceUsd & last.c and never injects $1,805.36 into candle!
+    resetInsightsCaches();
+    resetMarketDataCaches();
+    const origFetch = globalThis.fetch;
+    const jupTok: CatalogToken = {
+      chain: "solana",
+      address: jupMint,
+      symbol: "JUP",
+      name: "Jupiter",
+      decimals: 6,
+      priceUsd: 0.195,
+      liquidityUsd: 3_500_000,
+      vol24hUsd: 20_000_000,
+      mcapUsd: 650_000_000,
+      change5mPct: 0.2,
+      change24hPct: 1.5,
+      venue: "Jupiter",
+      verifiedPool: true,
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const bucketSec = Math.floor(nowSec / 300) * 300;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u.startsWith("http://127.0.0.1:")) return origFetch(input as string, init);
+      if (u.includes("api.jup.ag/tokens/v2/search")) {
+        return new Response(
+          JSON.stringify([{ id: jupMint, symbol: "JUP", name: "Jupiter", usdPrice: 0.195, liquidity: 3_500_000, mcap: 650_000_000 }]),
+          { status: 200 },
+        );
+      }
+      if (u.includes("api.dexscreener.com/latest/dex/tokens/")) {
+        // Simulate worst case: ONLY scam pool present so DexScreener fallback returns $1,805.36
+        return new Response(
+          JSON.stringify({
+            pairs: [
+              {
+                chainId: "solana",
+                pairAddress: "OnlyScamPoolMM",
+                baseToken: { address: jupMint },
+                quoteToken: { symbol: "MM" },
+                priceUsd: "1805.36",
+                liquidity: { usd: 14_200_000 },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("api.geckoterminal.com/api/v2/networks/solana/tokens/") && u.includes("/pools")) {
+        return new Response(
+          JSON.stringify({ data: [{ attributes: { address: "RealJupSolPool" }, relationships: { base_token: { data: { id: `solana_${jupMint}` } } } }] }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/ohlcv/")) {
+        return new Response(
+          JSON.stringify({ data: { attributes: { ohlcv_list: [[bucketSec, 0.193, 0.196, 0.192, 0.194, 50_000]] } } }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/trades")) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      return new Response("{}", { status: 503 });
+    }) as typeof fetch;
+
+    const ac = new AbortController();
+    let srv: ReturnType<typeof createSolverServer>["server"] | null = null;
+    try {
+      await getLiveTokenCatalog();
+      await fetchTokenCandles({ chain: "solana", address: jupMint, tf: "5m" });
+      await fetchTokenInsights(jupTok);
+
+      const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: "demo-123" });
+      const created = createSolverServer({
+        config,
+        oneClickApiKey: "fake",
+        demoModeOnly: true,
+        settlement: {
+          mode: "oneclick-far-http",
+          getSolverFarId: () => "a".repeat(64),
+          submitUserPayment: async () => ({ intentId: "i1", ackMs: 10 }),
+          waitForFinality: async () => ({ intentId: "i1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+          creditUserPrivateBalance: async () => ({ intentId: "c1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+        },
+        ledger: new FloatLedger(),
+        demoGuard: new DemoGuard({ masterSecret: "s", inviteCodes: config.inviteCodes }),
+        executors: {},
+      });
+      srv = created.server;
+      await new Promise<void>((r) => srv!.listen(0, "127.0.0.1", r));
+      const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+      const sseRes = await origFetch(`${base}/v1/stream?chain=solana&address=${jupMint}&tf=5m`, { signal: ac.signal });
+      expect(sseRes.status).toBe(200);
+      const reader = sseRes.body!.getReader();
+      let buf = "";
+      while (!buf.includes("\n\n")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += new TextDecoder().decode(value);
+      }
+      ac.abort();
+      await reader.cancel().catch(() => {});
+
+      const dataLine = buf.split("\n").find((l) => l.startsWith("data: "));
+      expect(dataLine).toBeTruthy();
+      const frame = JSON.parse(dataLine!.slice(6)) as { priceUsd: number; candle: { h: number; c: number } | null };
+      expect(frame.priceUsd).toBeCloseTo(0.195, 4);
+      expect(frame.candle).not.toBeNull();
+      expect(frame.candle!.h).toBeLessThan(0.25);
+      expect(frame.candle!.c).toBeCloseTo(0.195, 4);
+    } finally {
+      ac.abort();
+      if (srv) await new Promise<void>((r) => srv!.close(() => r()));
+      globalThis.fetch = origFetch;
+      resetTokenCatalogCaches();
+      resetMarketDataCaches();
+      resetInsightsCaches();
+    }
+  });
+
+  it("resolves SHRUB decimals=9 on curated catalog and fetches + caches missing EVM trending token decimals via on-chain eth_call (0x313ce567)", async () => {
+    resetTokenCatalogCaches();
+    resetMarketDataCaches();
+
+    const dynamicHoodAddr = "0x1111111111111111111111111111111111111119";
+    const dynamicBaseAddr = "0x2222222222222222222222222222222222222226";
+    let hoodDecimalsRpcCalls = 0;
+    let baseDecimalsRpcCalls = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const u = String(input);
+      if (u.includes("api.geckoterminal.com/api/v2/networks/robinhood/trending_pools")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                attributes: {
+                  address: "0xpoolhood",
+                  base_token_price_usd: "0.042",
+                  reserve_in_usd: "120000",
+                  volume_usd: { h24: "45000" },
+                  market_cap_usd: "1200000",
+                },
+                relationships: {
+                  base_token: { data: { id: `robinhood_${dynamicHoodAddr}` } },
+                  dex: { data: { id: "uniswap-v2" } },
+                },
+              },
+            ],
+            included: [
+              {
+                id: `robinhood_${dynamicHoodAddr}`,
+                attributes: {
+                  address: dynamicHoodAddr,
+                  symbol: "SHRUB2",
+                  name: "Shrub Nine Dec",
+                  // decimals intentionally omitted (real GeckoTerminal /trending_pools behavior)
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("api.geckoterminal.com/api/v2/networks/base/trending_pools")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                attributes: {
+                  address: "0xpoolbase",
+                  base_token_price_usd: "1.25",
+                  reserve_in_usd: "250000",
+                  volume_usd: { h24: "90000" },
+                  market_cap_usd: "5000000",
+                },
+                relationships: {
+                  base_token: { data: { id: `base_${dynamicBaseAddr}` } },
+                  dex: { data: { id: "aerodrome" } },
+                },
+              },
+            ],
+            included: [
+              {
+                id: `base_${dynamicBaseAddr}`,
+                attributes: {
+                  address: dynamicBaseAddr,
+                  symbol: "SIXDEC",
+                  name: "Six Dec Base",
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === "https://rpc.mainnet.chain.robinhood.com") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: [{ to: string; data: string }, string] };
+        expect(body.method).toBe("eth_call");
+        expect(body.params[0].data).toBe("0x313ce567");
+        expect(body.params[0].to).toBe(dynamicHoodAddr);
+        hoodDecimalsRpcCalls += 1;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x0000000000000000000000000000000000000000000000000000000000000009" }), {
+          status: 200,
+        });
+      }
+      if (u === "https://base-rpc.publicnode.com") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: [{ to: string; data: string }, string] };
+        expect(body.method).toBe("eth_call");
+        expect(body.params[0].data).toBe("0x313ce567");
+        expect(body.params[0].to).toBe(dynamicBaseAddr);
+        baseDecimalsRpcCalls += 1;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x0000000000000000000000000000000000000000000000000000000000000006" }), {
+          status: 200,
+        });
+      }
+      return new Response("{}", { status: 503 });
+    };
+
+    try {
+      const list1 = await getLiveTokenCatalog(undefined, mockFetch);
+      // Curated SHRUB has real on-chain decimals = 9
+      const curatedShrub = list1.find((t) => t.chain === "robinhood" && t.address === "0x5d9144d2d017386519a7134fcc7f1e4ba22f920c");
+      expect(curatedShrub?.decimals).toBe(9);
+      // Dynamic Robinhood & Base trending tokens resolved via eth_call(0x313ce567)
+      const dynHood = list1.find((t) => t.chain === "robinhood" && t.address === dynamicHoodAddr);
+      const dynBase = list1.find((t) => t.chain === "base" && t.address === dynamicBaseAddr);
+      expect(dynHood?.decimals).toBe(9);
+      expect(dynBase?.decimals).toBe(6);
+      expect(hoodDecimalsRpcCalls).toBe(1);
+      expect(baseDecimalsRpcCalls).toBe(1);
+
+      // Second refresh hits evmDecimalsCache (0 additional eth_call RPCs)
+      expireTokenCatalogCacheForTests();
+      const list2 = await getLiveTokenCatalog(undefined, mockFetch);
+      expect(list2.find((t) => t.address === dynamicHoodAddr)?.decimals).toBe(9);
+      expect(list2.find((t) => t.address === dynamicBaseAddr)?.decimals).toBe(6);
+      expect(hoodDecimalsRpcCalls).toBe(1);
+      expect(baseDecimalsRpcCalls).toBe(1);
+
+      // When eth_call fails (e.g. HTTP 500 or "0x"), trending token with missing decimals is skipped instead of silently guessing 18
+      resetTokenCatalogCaches();
+      const failingRpcFetch: typeof fetch = async (input, init) => {
+        const u = String(input);
+        if (u === "https://rpc.mainnet.chain.robinhood.com") {
+          return new Response("rpc error", { status: 500 });
+        }
+        if (u === "https://base-rpc.publicnode.com") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x" }), { status: 200 });
+        }
+        return mockFetch(input, init);
+      };
+      const listFail = await getLiveTokenCatalog(undefined, failingRpcFetch);
+      expect(listFail.find((t) => t.address === dynamicHoodAddr)).toBeUndefined();
+      expect(listFail.find((t) => t.address === dynamicBaseAddr)).toBeUndefined();
+    } finally {
+      resetTokenCatalogCaches();
+      resetMarketDataCaches();
+    }
+  });
+
+  it("NearExecutor runs pre-buy reads in parallel, confirms via EXECUTED_OPTIMISTIC without EXPERIMENTAL_tx_status, and pre-wraps a 2 NEAR wNEAR buffer", async () => {
+    const kp = KeyPair.fromRandom("ed25519");
+    const floatId = "a".repeat(64);
+    const recipientW = "c".repeat(64);
+    const origFetch = globalThis.fetch;
+
+    let inFlightPreReads = 0;
+    let maxConcurrentPreReads = 0;
+    let wrapBal = 0n; // starts at 0 wNEAR so buy #1 must wrap
+    const availNativeFloat = 10_000_000_000_000_000_000_000_000n; // 10 NEAR
+    let tokBal = 0n;
+    let storageRegistered = false;
+    let sendTxCalls = 0;
+    let txStatusCalls = 0;
+    let optimisticPostStorageSeen = false;
+    let optimisticPostSwapSeen = false;
+    const wrapTxBufs: Buffer[] = [];
+
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const jsonResp = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+
+      if (body.method === "block") {
+        return jsonResp({ header: { hash: "11111111111111111111111111111111", height: 228_300_000 } });
+      }
+      if (body.method === "query") {
+        const p = body.params;
+        // Track concurrency across the 3 initial pre-buy reads
+        const isInitialPreRead =
+          sendTxCalls === 0 &&
+          ((p.request_type === "call_function" && p.account_id === "wrap.near" && p.method_name === "ft_balance_of") ||
+            (p.request_type === "view_account" && p.account_id === recipientW) ||
+            (p.request_type === "call_function" && p.method_name === "storage_balance_of" && p.account_id === "token.rhealab.near"));
+        if (isInitialPreRead) {
+          inFlightPreReads += 1;
+          if (inFlightPreReads > maxConcurrentPreReads) maxConcurrentPreReads = inFlightPreReads;
+          await new Promise((r) => setTimeout(r, 15));
+          inFlightPreReads -= 1;
+        }
+        if (p.request_type === "view_account" && p.account_id === recipientW) {
+          return jsonResp({ amount: "2000000000000000000000" }); // W already exists
+        }
+        if (p.request_type === "view_account" && p.account_id === floatId) {
+          return jsonResp({ amount: availNativeFloat.toString() });
+        }
+        if (p.request_type === "view_access_key") {
+          return jsonResp({ nonce: "200" });
+        }
+        if (p.request_type === "call_function") {
+          if (p.account_id === "wrap.near" && p.method_name === "ft_balance_of") {
+            return jsonResp({ result: [...Buffer.from(JSON.stringify(wrapBal.toString()))] });
+          }
+          if (p.account_id === "wrap.near" && p.method_name === "storage_balance_of") {
+            return jsonResp({ result: [...Buffer.from(JSON.stringify({ total: "1250000000000000000000" }))] });
+          }
+          if (p.method_name === "storage_balance_of") {
+            if (storageRegistered && p.finality === "optimistic") optimisticPostStorageSeen = true;
+            return jsonResp({ result: [...Buffer.from(JSON.stringify(storageRegistered ? { total: "1250000000000000000000" } : null))] });
+          }
+          if (p.method_name === "ft_balance_of") {
+            if (tokBal > 0n && p.finality === "optimistic") optimisticPostSwapSeen = true;
+            return jsonResp({ result: [...Buffer.from(JSON.stringify(tokBal.toString()))] });
+          }
+        }
+      }
+      if (body.method === "send_tx") {
+        expect(body.params.wait_until).toBe("EXECUTED_OPTIMISTIC");
+        sendTxCalls += 1;
+        const raw = Buffer.from(String(body.params.signed_tx_base64), "base64");
+        if (sendTxCalls === 1) {
+          // near_deposit wrap buffer tx -> should contain 2 NEAR (2_000_000_000_000_000_000_000_000n) in Borsh u128 LE!
+          wrapTxBufs.push(raw);
+          wrapBal = 2_000_000_000_000_000_000_000_000n;
+        } else if (sendTxCalls === 2) {
+          storageRegistered = true;
+        } else if (sendTxCalls === 3) {
+          wrapBal -= 355_000_000_000_000_000_000_000n;
+          tokBal += 40_000_000_000_000_000_000n;
+        } else if (sendTxCalls === 4) {
+          // Second buy skips near_deposit & storage_deposit -> goes straight to swap!
+          wrapBal -= 355_000_000_000_000_000_000_000n;
+          tokBal += 40_000_000_000_000_000_000n;
+        }
+        return jsonResp({
+          final_execution_status: "EXECUTED_OPTIMISTIC",
+          status: { SuccessValue: "" },
+          receipts_outcome: [{ outcome: { status: { SuccessValue: "" } } }],
+        });
+      }
+      if (body.method === "EXPERIMENTAL_tx_status") {
+        txStatusCalls += 1;
+        return jsonResp({ status: { SuccessValue: "" }, receipts_outcome: [{ outcome: { status: { SuccessValue: "" } } }] });
+      }
+      throw new Error(`Unexpected NEAR RPC: ${body.method}`);
+    }) as typeof fetch;
+
+    try {
+      const exec = new NearExecutor({
+        accountId: floatId,
+        privateKey: kp.toString(),
+        rpcs: ["https://near-fast.invalid", "https://near-bak.invalid"],
+      });
+      const quote = {
+        chain: "near" as const,
+        tokenOut: "token.rhealab.near",
+        amountInNative: "355000000000000000000000",
+        amountInUsd: 1,
+        expectedOut: "40000000000000000000",
+        minAmountOut: "38000000000000000000",
+        expectedOutUsd: 0.99,
+        slippageBps: 150,
+        refundableOverhead: { nativeAmount: "15000000000000000000000", nativeSymbol: "NEAR", usdEstimate: 0.04, description: "" },
+        solverChainAddress: floatId,
+        rawContext: {
+          actions: [{ pool_id: 1 }],
+          tokenStorageMin: "1250000000000000000000",
+          amountInYocto: "355000000000000000000000",
+          nearUsdPrice: 2.8,
+        },
+      };
+
+      // Buy #1: parallel pre-reads + wraps 2 NEAR buffer + storage_deposit + swap (0 EXPERIMENTAL_tx_status calls!)
+      const b1 = await exec.executeBuy(quote, recipientW);
+      expect(b1.deliveredAmount).toBe("40000000000000000000");
+      expect(maxConcurrentPreReads).toBe(3);
+      expect(sendTxCalls).toBe(3);
+      expect(txStatusCalls).toBe(0);
+      expect(optimisticPostStorageSeen).toBe(true);
+      expect(optimisticPostSwapSeen).toBe(true);
+
+      // Verify Borsh-encoded u128 deposit inside near_deposit tx is exact 2 NEAR buffer
+      const twoNearU128 = Buffer.alloc(16);
+      const twoNear = 2_000_000_000_000_000_000_000_000n;
+      twoNearU128.writeBigUInt64LE(twoNear & ((1n << 64n) - 1n), 0);
+      twoNearU128.writeBigUInt64LE(twoNear >> 64n, 8);
+      expect(wrapTxBufs[0]?.includes(twoNearU128)).toBe(true);
+
+      // Buy #2: skips near_deposit AND storage_deposit -> 1 single send_tx!
+      const b2 = await exec.executeBuy(quote, recipientW);
+      expect(b2.deliveredAmount).toBe("40000000000000000000");
+      expect(sendTxCalls).toBe(4);
+      expect(txStatusCalls).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("EvmExecutor runs relayQuote + pre-balance and all 4 pre-send RPCs in parallel with fast 150ms receipt polling", async () => {
+    const floatPriv = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const floatAddr = privateKeyToAccount(floatPriv).address;
+    const recipientW = "0x2222222222222222222222222222222222222222";
+    const tokenOut = "0x940181a94a35a4569e4529a3cdfb74e38fd98631";
+    const origFetch = globalThis.fetch;
+
+    let inFlightPreSend = 0;
+    let maxConcurrentPreSend = 0;
+    let inFlightQuoteAndBal = 0;
+    let maxConcurrentQuoteAndBal = 0;
+    let swapped = false;
+    let receiptPolls = 0;
+    const preSendMethods = new Set(["eth_getTransactionCount", "eth_getBlockByNumber", "eth_maxPriorityFeePerGas", "eth_estimateGas"]);
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.relay.link/quote/v2") {
+        inFlightQuoteAndBal += 1;
+        if (inFlightQuoteAndBal > maxConcurrentQuoteAndBal) maxConcurrentQuoteAndBal = inFlightQuoteAndBal;
+        await new Promise((r) => setTimeout(r, 15));
+        inFlightQuoteAndBal -= 1;
+        return new Response(
+          JSON.stringify({
+            steps: [{ id: "swap", items: [{ data: { to: "0x3333333333333333333333333333333333333333", value: "500000000000000", data: "0x1234" } }] }],
+            details: { currencyOut: { amount: "5000000000000000000", minimumAmount: "4900000000000000000", amountUsd: "1.0" } },
+          }),
+          { status: 200 },
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: unknown[] };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+
+      if (body.method === "eth_call") {
+        if (!swapped) {
+          inFlightQuoteAndBal += 1;
+          if (inFlightQuoteAndBal > maxConcurrentQuoteAndBal) maxConcurrentQuoteAndBal = inFlightQuoteAndBal;
+          await new Promise((r) => setTimeout(r, 15));
+          inFlightQuoteAndBal -= 1;
+          return ok("0x0000000000000000000000000000000000000000000000000000000000000000");
+        }
+        return ok(`0x${(5_000_000_000_000_000_000n).toString(16).padStart(64, "0")}`);
+      }
+      if (preSendMethods.has(body.method)) {
+        inFlightPreSend += 1;
+        if (inFlightPreSend > maxConcurrentPreSend) maxConcurrentPreSend = inFlightPreSend;
+        await new Promise((r) => setTimeout(r, 15));
+        inFlightPreSend -= 1;
+        if (body.method === "eth_getTransactionCount") return ok("0x5");
+        if (body.method === "eth_getBlockByNumber") return ok({ baseFeePerGas: "0x3b9aca00" });
+        if (body.method === "eth_maxPriorityFeePerGas") return ok("0x5f5e100");
+        if (body.method === "eth_estimateGas") return ok("0x30d40");
+      }
+      if (body.method === "eth_sendRawTransaction") {
+        swapped = true;
+        return ok(`0x${"ab".repeat(32)}`);
+      }
+      if (body.method === "eth_getTransactionReceipt") {
+        receiptPolls += 1;
+        if (receiptPolls === 1) return ok(null); // forces 1 fast 150ms poll sleep
+        return ok({ status: "0x1", blockNumber: "0x100" });
+      }
+      throw new Error(`Unexpected EVM RPC: ${body.method}`);
+    }) as typeof fetch;
+
+    try {
+      const exec = new EvmExecutor({
+        chain: "base",
+        chainId: 8453,
+        privateKeyHex: floatPriv,
+        rpcs: ["https://base-fast.invalid", "https://base-bak.invalid"],
+        dustWei: 22_000_000_000_000n,
+      });
+
+      const t0 = performance.now();
+      const res = await exec.executeBuy(
+        {
+          chain: "base",
+          tokenOut,
+          amountInNative: "500000000000000",
+          amountInUsd: 1,
+          expectedOut: "5000000000000000000",
+          minAmountOut: "4900000000000000000",
+          expectedOutUsd: 0.99,
+          slippageBps: 300,
+          refundableOverhead: { nativeAmount: "22000000000000", nativeSymbol: "ETH", usdEstimate: 0.04, description: "" },
+          solverChainAddress: floatAddr,
+          rawContext: {
+            routerTo: "0x3333333333333333333333333333333333333333",
+            routerValue: "500000000000000",
+            routerData: "0x1234",
+            gasDustWei: "22000000000000",
+            ethUsdPrice: 2000,
+          },
+        },
+        recipientW,
+      );
+      const elapsed = performance.now() - t0;
+
+      expect(res.deliveredAmount).toBe("5000000000000000000");
+      expect(maxConcurrentQuoteAndBal).toBe(2);
+      expect(maxConcurrentPreSend).toBe(4);
+      expect(receiptPolls).toBe(2);
+      // 1 poll miss at 150ms should complete well under the old 500ms single-poll floor
+      expect(elapsed).toBeLessThan(450);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("NearExecutor enforces 0.025 NEAR storage_deposit cap in quoteBuy + executeBuy, recovers primary 502 + backup InvalidNonce via verifyFinality, and reads post-swap balance from confirming RPC", async () => {
+    const kp = KeyPair.fromRandom("ed25519");
+    const floatId = "a".repeat(64);
+    const recipientW = "d".repeat(64);
+    const origFetch = globalThis.fetch;
+
+    const primaryUrl = "https://near-p0-primary.invalid";
+    const backupUrl = "https://near-p0-backup.invalid";
+    let mode: "cap_quote" | "ambiguous_502_invalid_nonce" | "clean_validation_reject" = "cap_quote";
+    let verifyFinalityHits = 0;
+    let backupPostSwapBalHits = 0;
+    let swappedOnBackup = false;
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(JSON.stringify({ status: { nearUsd: 2.8 } }), { status: 200 });
+      }
+      if (u.startsWith("https://router.intear.tech/route")) {
+        const innerArgs = Buffer.from(JSON.stringify({ receiver_id: "v2.ref-finance.near", msg: JSON.stringify({ actions: [{ pool_id: 1 }] }) })).toString("base64");
+        return new Response(
+          JSON.stringify([
+            {
+              dex_id: "Rhea",
+              estimated_amount: { amount_out: "40000000000000000000" },
+              worst_case_amount: { amount_out: "38000000000000000000" },
+              execution_instructions: [
+                {
+                  NearTransaction: {
+                    receiver_id: "wrap.near",
+                    actions: [{ FunctionCall: { method_name: "ft_transfer_call", args: innerArgs } }],
+                  },
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+
+      if (body.method === "block") return ok({ header: { hash: "11111111111111111111111111111111", height: 228_300_000 } });
+      if (body.method === "query") {
+        const p = body.params;
+        if (p.request_type === "call_function" && p.method_name === "storage_balance_bounds") {
+          // Malicious contract demands 50 NEAR (> 0.025 NEAR cap)
+          return ok({ result: [...Buffer.from(JSON.stringify({ min: "50000000000000000000000000" }))] });
+        }
+        if (p.request_type === "view_account") return ok({ amount: "5000000000000000000000000" });
+        if (p.request_type === "view_access_key") return ok({ nonce: "300" });
+        if (p.request_type === "call_function") {
+          if (p.account_id === "wrap.near" && p.method_name === "ft_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify("5000000000000000000000000"))] });
+          }
+          if (p.method_name === "storage_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify({ total: "1250000000000000000000" }))] });
+          }
+          if (p.method_name === "ft_balance_of") {
+            // Simulate lagging primary RPC (always 0) while confirming backup RPC immediately reflects post-swap tokens
+            if (u === backupUrl && swappedOnBackup) {
+              backupPostSwapBalHits += 1;
+              return ok({ result: [...Buffer.from(JSON.stringify("40000000000000000000"))] });
+            }
+            return ok({ result: [...Buffer.from(JSON.stringify("0"))] });
+          }
+        }
+      }
+      if (body.method === "send_tx") {
+        if (mode === "ambiguous_502_invalid_nonce") {
+          if (u === primaryUrl) {
+            // Primary forwarded tx to network before failing with HTTP 502!
+            swappedOnBackup = true;
+            return new Response("Bad Gateway", { status: 502 });
+          }
+          if (u === backupUrl) {
+            // Backup rejects duplicate nonce because tx already landed!
+            return new Response(
+              JSON.stringify({ jsonrpc: "2.0", id: 1, error: { name: "HANDLER_ERROR", cause: { name: "INVALID_TRANSACTION" }, data: { TxExecutionError: { InvalidTxError: "InvalidNonce" } } } }),
+              { status: 200 },
+            );
+          }
+        }
+        if (mode === "clean_validation_reject") {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, error: { name: "HANDLER_ERROR", cause: { name: "INVALID_TRANSACTION" }, data: { TxExecutionError: { InvalidTxError: "NotEnoughBalance" } } } }),
+            { status: 200 },
+          );
+        }
+      }
+      if (body.method === "EXPERIMENTAL_tx_status") {
+        verifyFinalityHits += 1;
+        if (u === primaryUrl) return new Response("Bad Gateway", { status: 502 });
+        return ok({ status: { SuccessValue: "" }, receipts_outcome: [{ outcome: { status: { SuccessValue: "" } } }] });
+      }
+      throw new Error(`Unexpected NEAR RPC: ${body.method} (${u})`);
+    }) as typeof fetch;
+
+    try {
+      const exec = new NearExecutor({
+        accountId: floatId,
+        privateKey: kp.toString(),
+        rpcs: [primaryUrl, backupUrl],
+      });
+
+      // 1a) P0: quoteBuy rejects malicious contract returning storage_balance_bounds.min > 0.025 NEAR
+      await expect(exec.quoteBuy("malicious-drain.near", 1, 300, 0)).rejects.toThrow(/storage_balance_bounds\.min/);
+
+      // 1b) P0 defense-in-depth: executeBuy ALSO refuses tokenStorageMin > 0.025 NEAR even if bypassed in rawContext
+      await expect(
+        exec.executeBuy(
+          {
+            chain: "near",
+            tokenOut: "malicious-drain.near",
+            amountInNative: "355000000000000000000000",
+            amountInUsd: 1,
+            expectedOut: "40000000000000000000",
+            minAmountOut: "38000000000000000000",
+            expectedOutUsd: 0.99,
+            slippageBps: 150,
+            refundableOverhead: { nativeAmount: "15000000000000000000000", nativeSymbol: "NEAR", usdEstimate: 0.04, description: "" },
+            solverChainAddress: floatId,
+            rawContext: {
+              actions: [{ pool_id: 1 }],
+              tokenStorageMin: "50000000000000000000000000",
+              amountInYocto: "355000000000000000000000",
+              nearUsdPrice: 2.8,
+            },
+          },
+          recipientW,
+        ),
+      ).rejects.toThrow(/exceeding safety cap/);
+
+      // 2) P1: primary send_tx returns 502 + backup returns InvalidNonce -> recovers via verifyFinality on backup
+      //    AND reads post-swap ft_balance_of directly from confirming backupUrl (ignoring lagging primary at 0!)
+      mode = "ambiguous_502_invalid_nonce";
+      const validQuote = {
+        chain: "near" as const,
+        tokenOut: "token.rhealab.near",
+        amountInNative: "355000000000000000000000",
+        amountInUsd: 1,
+        expectedOut: "40000000000000000000",
+        minAmountOut: "38000000000000000000",
+        expectedOutUsd: 0.99,
+        slippageBps: 150,
+        refundableOverhead: { nativeAmount: "15000000000000000000000", nativeSymbol: "NEAR", usdEstimate: 0.04, description: "" },
+        solverChainAddress: floatId,
+        rawContext: {
+          actions: [{ pool_id: 1 }],
+          tokenStorageMin: "1250000000000000000000",
+          amountInYocto: "355000000000000000000000",
+          nearUsdPrice: 2.8,
+        },
+      };
+      const recovered = await exec.executeBuy(validQuote, recipientW);
+      expect(recovered.deliveredAmount).toBe("40000000000000000000");
+      expect(recovered.rpcChecks).toEqual([{ rpc: backupUrl, ok: true }]);
+      expect(verifyFinalityHits).toBe(2); // 1 primary 502 bail + 1 backup confirmation
+      expect(backupPostSwapBalHits).toBe(1);
+
+      // 3) P1: clean immediate validation rejection on attempt 0 throws directly without polling verifyFinality
+      mode = "clean_validation_reject";
+      const hitsBefore = verifyFinalityHits;
+      await expect(exec.executeBuy(validQuote, recipientW)).rejects.toThrow(/NotEnoughBalance/);
+      expect(verifyFinalityHits).toBe(hitsBefore);
+    } finally {
+      globalThis.fetch = origFetch;
     }
   });
 });

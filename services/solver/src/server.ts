@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { ed25519 } from "@noble/curves/ed25519.js";
+import { PublicKey } from "@solana/web3.js";
 import {
   b58Decode,
   encodePayloadBytes,
@@ -38,9 +39,88 @@ import type { AutoRebalancerStatus } from "./rebalancer/auto-rebalancer.js";
 import { OneClickFarTransport, type JournalObligation } from "./settlement/oneclick-far.js";
 import type { SettlementTransport } from "./settlement/interface.js";
 import { DstackAttestationProvider, type AttestationRequestParams } from "./tee/dstack.js";
-import { getLiveTokenCatalog, type CatalogToken } from "./tokens.js";
+import { getLiveTokenCatalog, resolveVerifiedCatalogToken, type CatalogToken } from "./tokens.js";
 
 const MIN_SELL_USD = 0.05;
+
+const EVM_ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
+const NEAR_ACCOUNT_RE = /^[a-z0-9._-]{2,64}$/;
+const EVM_DISALLOWED_ADDRS = new Set([
+  "0x0000000000000000000000000000000000000000",
+  "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+]);
+const SOL_DISALLOWED_MINTS = new Set([
+  "So11111111111111111111111111111111111111112",
+  "11111111111111111111111111111111",
+]);
+const NEAR_DISALLOWED_TOKENS = new Set(["near", "wrap.near"]);
+
+/**
+ * Validates strict chain-specific token address format and rejects native/zero placeholder
+ * addresses so quoting & selling remain permissionless for any valid on-chain token.
+ */
+export function validateChainTokenAddress(chain: ChainId, rawAddress: unknown): string {
+  if (typeof rawAddress !== "string") {
+    throw new Error(`Invalid ${chain} token address`);
+  }
+  const addr = rawAddress.trim();
+  if (!addr) {
+    throw new Error(`Missing ${chain} token address`);
+  }
+  if (chain === "solana") {
+    let pk: PublicKey;
+    try {
+      pk = new PublicKey(addr);
+    } catch {
+      throw new Error(`Invalid Solana token mint address: ${addr}`);
+    }
+    if (pk.toBase58() !== addr) {
+      throw new Error(`Invalid Solana token mint address: ${addr}`);
+    }
+    if (SOL_DISALLOWED_MINTS.has(addr)) {
+      throw new Error(`Native or zero Solana mint ${addr} is not a valid trade token`);
+    }
+    return addr;
+  }
+  if (chain === "base" || chain === "robinhood") {
+    if (!EVM_ADDR_RE.test(addr)) {
+      throw new Error(`Invalid ${chain} ERC-20 token address: ${addr}`);
+    }
+    if (EVM_DISALLOWED_ADDRS.has(addr.toLowerCase())) {
+      throw new Error(`Native or zero ${chain} address ${addr} is not a valid trade token`);
+    }
+    return addr;
+  }
+  if (chain === "near") {
+    if (
+      !NEAR_ACCOUNT_RE.test(addr) ||
+      addr.startsWith(".") ||
+      addr.endsWith(".") ||
+      addr.startsWith("-") ||
+      addr.endsWith("-") ||
+      addr.includes("..")
+    ) {
+      throw new Error(`Invalid NEAR token contract address: ${addr}`);
+    }
+    if (NEAR_DISALLOWED_TOKENS.has(addr)) {
+      throw new Error(`Native NEAR token ${addr} is not a valid trade token`);
+    }
+    return addr;
+  }
+  throw new Error(`Unsupported chain: ${String(chain)}`);
+}
+
+/**
+ * Defense-in-depth spot-price sanity guard: rejects anomalous >3x or <1/3x ticks
+ * (e.g. fake-liquidity scam pools) relative to a positive reference price.
+ */
+export function isPlausibleSpotPrice(candidate: number, reference: number): boolean {
+  if (!Number.isFinite(candidate) || candidate <= 0) return false;
+  if (Number.isFinite(reference) && reference > 0 && (candidate > reference * 3 || candidate < reference / 3)) {
+    return false;
+  }
+  return true;
+}
 
 interface StoredBuyQuote {
   readonly response: SolverQuoteResponse;
@@ -224,14 +304,31 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       fetchTokenInsights(tok, { jupiterApiKey: deps.jupiterApiKey, allowCodex: false }),
       tok.chain !== "near" ? fetchFreeLivePriceUsd(tok.chain, tok.address).catch(() => 0) : Promise.resolve(0),
     ]);
-    const priceUsd =
-      dexLivePrice > 0 ? dexLivePrice : insights.priceUsd > 0 ? insights.priceUsd : tok.priceUsd;
     const bucketSec = TF_SECONDS[tf];
     const nowBucket = Math.floor(Date.now() / 1000 / bucketSec) * bucketSec;
     const last = candlesRes.candles.at(-1) ?? null;
+    const isPlausible = (candidate: number): boolean => {
+      if (!Number.isFinite(candidate) || candidate <= 0) return false;
+      if (tok.priceUsd > 0 && !isPlausibleSpotPrice(candidate, tok.priceUsd)) return false;
+      if (last && last.c > 0 && !isPlausibleSpotPrice(candidate, last.c)) return false;
+      return true;
+    };
+    const safeDexPrice = isPlausible(dexLivePrice) ? dexLivePrice : 0;
+    const safeInsightsPrice = isPlausible(insights.priceUsd) ? insights.priceUsd : 0;
+    const safeTokPrice = isPlausible(tok.priceUsd) ? tok.priceUsd : 0;
+    const priceUsd =
+      safeDexPrice > 0
+        ? safeDexPrice
+        : safeInsightsPrice > 0
+          ? safeInsightsPrice
+          : safeTokPrice > 0
+            ? safeTokPrice
+            : last && last.c > 0
+              ? last.c
+              : tok.priceUsd;
 
     let candle: OhlcvCandle | null = last;
-    if (priceUsd > 0) {
+    if (priceUsd > 0 && (!last || last.c <= 0 || isPlausibleSpotPrice(priceUsd, last.c))) {
       if (last && last.t === nowBucket) {
         candle = {
           ...last,
@@ -357,9 +454,8 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         const chain = parseCandleChain(url.searchParams.get("chain"));
         const address = parseCandleAddress(url.searchParams.get("address"));
         const tf = parseCandleTf(url.searchParams.get("tf"));
-        const catalog = await getLiveTokenCatalog(deps.jupiterApiKey);
-        const allowed = catalog.some((t) => t.chain === chain && t.address.toLowerCase() === address.toLowerCase());
-        if (!allowed) {
+        const tok = await resolveVerifiedCatalogToken(chain, address, deps.jupiterApiKey);
+        if (!tok) {
           sendJson(res, 200, { chain, address, tf, candles: [] }, cors);
           return;
         }
@@ -385,8 +481,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       if (req.method === "GET" && path === "/v1/token-insights") {
         const chain = parseCandleChain(url.searchParams.get("chain"));
         const address = parseCandleAddress(url.searchParams.get("address"));
-        const catalog = await getLiveTokenCatalog(deps.jupiterApiKey);
-        const tok = catalog.find((t) => t.chain === chain && t.address.toLowerCase() === address.toLowerCase());
+        const tok = await resolveVerifiedCatalogToken(chain, address, deps.jupiterApiKey);
         if (!tok) {
           sendJson(res, 404, { error: `Token ${address} on ${chain} is not in verified catalog` }, cors);
           return;
@@ -405,9 +500,8 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         const chain = parseCandleChain(url.searchParams.get("chain"));
         const address = parseCandleAddress(url.searchParams.get("address"));
         const tf = parseCandleTf(url.searchParams.get("tf"));
-        const catalog = await getLiveTokenCatalog(deps.jupiterApiKey);
+        const tok = await resolveVerifiedCatalogToken(chain, address, deps.jupiterApiKey);
         if (req.destroyed || res.destroyed || res.writableEnded) return;
-        const tok = catalog.find((t) => t.chain === chain && t.address.toLowerCase() === address.toLowerCase());
         if (!tok) {
           sendJson(res, 404, { error: `Token ${address} on ${chain} is not in verified catalog` }, cors);
           return;
@@ -762,15 +856,10 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           throw new Error(`Demo swap cap $${sess.maxSwapUsd.toFixed(2)} exceeded ($${usdAmount.toFixed(2)})`);
         }
 
-        const catalog = await getLiveTokenCatalog(deps.jupiterApiKey);
-        const tok = catalog.find(
-          (t) => t.chain === body.chain && t.address.toLowerCase() === body.tokenOut.toLowerCase() && t.verifiedPool,
-        );
-        if (!tok) {
-          throw new Error(`Token ${body.tokenOut} on ${body.chain} is not on verified Solver catalog allowlist`);
-        }
+        const tokenOut = validateChainTokenAddress(body.chain, body.tokenOut);
+        const tok = await resolveVerifiedCatalogToken(body.chain, tokenOut, deps.jupiterApiKey);
 
-        const bq = await ex.quoteBuy(body.tokenOut, usdAmount, body.slippageBps || 300, tok.priceUsd);
+        const bq = await ex.quoteBuy(tokenOut, usdAmount, body.slippageBps || 300, tok?.priceUsd ?? 0);
         const quoteId = `q_${randomUUID().slice(0, 12)}`;
         const reserveAmt = BigInt(bq.amountInNative) + BigInt(bq.refundableOverhead.nativeAmount);
         ledger.reserve(quoteId, body.chain, reserveAmt, 15_000);
@@ -808,7 +897,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           chain: body.chain,
           side: "buy",
           tokenIn: body.tokenIn,
-          tokenOut: body.tokenOut,
+          tokenOut,
           solverFarId: settlement.getSolverFarId(),
           solverChainAddress: bq.solverChainAddress,
           payAsset: config.farUsdcAssetId,
@@ -1001,21 +1090,15 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           throw new Error("Invalid positive integer amountIn");
         }
 
-        const catalog = await getLiveTokenCatalog(deps.jupiterApiKey);
-        const tok = catalog.find(
-          (t) => t.chain === body.chain && t.address.toLowerCase() === body.tokenAddress.toLowerCase() && t.verifiedPool,
-        );
-        if (!tok) {
-          throw new Error(`Token ${body.tokenAddress} on ${body.chain} is not on verified Solver catalog allowlist`);
-        }
+        const tokenAddress = validateChainTokenAddress(body.chain, body.tokenAddress);
 
         // Closed-loop provenance guard: refuse external tokens not delivered by BlindFill Solver
-        if (!ledger.verifyClosedLoopSell(body.chain, body.walletAddressW, body.tokenAddress, BigInt(body.amountIn))) {
+        if (!ledger.verifyClosedLoopSell(body.chain, body.walletAddressW, tokenAddress, BigInt(body.amountIn))) {
           throw new Error("Closed-loop compliance guard: W position was not delivered by a BlindFill Solver fill");
         }
 
         const sellQuoteId = `sq_${randomUUID().slice(0, 12)}`;
-        const prep = await ex.prepareSell({ ...body, quoteId: sellQuoteId });
+        const prep = await ex.prepareSell({ ...body, tokenAddress, quoteId: sellQuoteId });
         if (prep.expectedOutUsd < MIN_SELL_USD) {
           throw new Error(
             `Sell value ($${prep.expectedOutUsd.toFixed(4)}) is below minimum sell size ($${MIN_SELL_USD.toFixed(2)}). Choose a larger sell percentage.`,
@@ -1023,7 +1106,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         }
         sellQuotes.set(sellQuoteId, {
           chain: body.chain,
-          tokenAddress: body.tokenAddress,
+          tokenAddress,
           amountIn: body.amountIn,
           walletAddressW: body.walletAddressW,
           userFarId: sess?.farAccountId ?? body.userFarId,

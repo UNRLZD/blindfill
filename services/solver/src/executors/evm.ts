@@ -156,7 +156,8 @@ export class EvmExecutor implements ChainExecutor {
     const step = q.steps![0]!.items[0]!.data;
     const expectedOut = q.details!.currencyOut!.amount;
     const minOut = q.details!.currencyOut!.minimumAmount ?? ((BigInt(expectedOut) * BigInt(10_000 - slippageBps)) / 10_000n).toString();
-    const outUsd = Number(q.details!.currencyOut!.amountUsd ?? (usdAmount * 0.99));
+    const parsedOutUsd = Number(q.details!.currencyOut!.amountUsd);
+    const outUsd = Number.isFinite(parsedOutUsd) && parsedOutUsd > 0 ? parsedOutUsd : usdAmount * 0.99;
 
     return {
       chain: this.chain,
@@ -224,7 +225,7 @@ export class EvmExecutor implements ChainExecutor {
     };
 
     const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
-    const primary = await pollUrl(this.rpcs[0], 20, 500, hasBackup);
+    const primary = await pollUrl(this.rpcs[0], 40, 150, hasBackup);
     if (primary.found) {
       return [{ rpc: this.rpcs[0], ok: primary.ok, blockNumber: primary.blockNumber }];
     }
@@ -282,8 +283,11 @@ export class EvmExecutor implements ChainExecutor {
   async executeBuy(quote: BuyQuoteResult, recipientW: string): Promise<ExecutedBuyResult> {
     const t0 = performance.now();
     const ctx = quote.rawContext as EvmBuyContext;
-    // Re-quote targeting recipient = recipientW for atomic 1-tx delivery
-    const freshQ = await this.relayQuote(this.account.address, recipientW, NATIVE, quote.tokenOut, BigInt(quote.amountInNative), quote.slippageBps || 350);
+    // Re-quote targeting recipient = recipientW and read pre-buy token balance in parallel
+    const [freshQ, preTokBal] = await Promise.all([
+      this.relayQuote(this.account.address, recipientW, NATIVE, quote.tokenOut, BigInt(quote.amountInNative), quote.slippageBps || 350),
+      this.tokenBalance(quote.tokenOut, recipientW),
+    ]);
     const step = freshQ.steps![0]!.items[0]!.data;
     const routerVal = BigInt(step.value ?? quote.amountInNative);
     const dust = BigInt(ctx.gasDustWei);
@@ -297,18 +301,19 @@ export class EvmExecutor implements ChainExecutor {
     });
     const totalValue = routerVal + dust;
 
-    const preTokBal = await this.tokenBalance(quote.tokenOut, recipientW);
     const txHash = await this.floatMutex.runExclusive("float", async () => {
-      const nonceHex = await this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]);
-      const block = await this.rpc<{ baseFeePerGas?: string }>("eth_getBlockByNumber", ["latest", false]);
-      const baseFee = BigInt(block.baseFeePerGas ?? "0x1");
-      const prio = BigInt(await this.rpc<string>("eth_maxPriorityFeePerGas", []).catch(() => "0x0"));
-      const maxFeePerGas = (baseFee * 15n) / 10n + prio + 100_000n;
-      const estGas = BigInt(
-        await this.rpc<string>("eth_estimateGas", [
+      const [nonceHex, block, prioHex, estGasHex] = await Promise.all([
+        this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]),
+        this.rpc<{ baseFeePerGas?: string }>("eth_getBlockByNumber", ["latest", false]),
+        this.rpc<string>("eth_maxPriorityFeePerGas", []).catch(() => "0x0"),
+        this.rpc<string>("eth_estimateGas", [
           { from: this.account.address, to: MC3, value: `0x${totalValue.toString(16)}`, data: mcData },
         ]),
-      );
+      ]);
+      const baseFee = BigInt(block.baseFeePerGas ?? "0x1");
+      const prio = BigInt(prioHex);
+      const maxFeePerGas = (baseFee * 15n) / 10n + prio + 100_000n;
+      const estGas = BigInt(estGasHex);
       const rawSigned = await this.account.signTransaction({
         type: "eip1559",
         chainId: this.chainId,
@@ -363,11 +368,15 @@ export class EvmExecutor implements ChainExecutor {
     }
 
     const ethUsd = await this.getEthUsdPrice();
-    const q = await this.relayQuote(req.walletAddressW, this.account.address, req.tokenAddress, NATIVE, sellAmt, req.slippageBps);
-    let nonce = Number(BigInt(await this.rpc<string>("eth_getTransactionCount", [req.walletAddressW, "pending"])));
-    const block = await this.rpc<{ baseFeePerGas?: string }>("eth_getBlockByNumber", ["latest", false]);
+    const [q, nonceHex, block, prioHex] = await Promise.all([
+      this.relayQuote(req.walletAddressW, this.account.address, req.tokenAddress, NATIVE, sellAmt, req.slippageBps),
+      this.rpc<string>("eth_getTransactionCount", [req.walletAddressW, "pending"]),
+      this.rpc<{ baseFeePerGas?: string }>("eth_getBlockByNumber", ["latest", false]),
+      this.rpc<string>("eth_maxPriorityFeePerGas", []).catch(() => "0x0"),
+    ]);
+    let nonce = Number(BigInt(nonceHex));
     const baseFee = BigInt(block.baseFeePerGas ?? "0x1");
-    const prio = BigInt(await this.rpc<string>("eth_maxPriorityFeePerGas", []).catch(() => "0x0"));
+    const prio = BigInt(prioHex);
     const maxFeePerGas = (baseFee * 135n) / 100n + prio + 50_000n;
 
     const stepsOut: Array<{
