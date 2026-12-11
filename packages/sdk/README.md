@@ -63,8 +63,7 @@ const oracle: IndependentPriceOracle = {
 
 const client = new BlindFillClient({
   // Live attested Phala Cloud Intel TDX Solver (https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d)
-  solverUrl:
-    "https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network",
+  solverUrl: "https://solver.unrealized.trade",
   builder: { builderCode: "my-terminal", builderFeeBps: 15 },
   priceOracle: oracle,
   maxPriceDeviationBps: 800,
@@ -106,7 +105,7 @@ Pass `builder: { builderCode, builderFeeBps }` to `BlindFillClient` (or per-requ
 
 ### Intel TDX Hardware Attestation Checks
 
-The live reference Solver executes inside a Phala Cloud Intel TDX enclave (`https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network`, public TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`) pinned to immutable GHCR digest `ghcr.io/unrlzd/blindfill-solver@sha256:60c94e3eaed7ab8308820a51f5eadd5c5c9292b05ec6fbb6d2395b48490526bf` and serving a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`) behind Phala's TEE Gateway. Local or non-TEE Solver hosts report `mode: "phase1-non-tee"` where `requireTeeAttestation` defaults to `false`.
+The live reference Solver executes at `https://solver.unrealized.trade` inside a Phala Cloud Intel TDX enclave (public TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`), pinned to immutable GHCR digest `ghcr.io/unrlzd/blindfill-solver@sha256:7a1a9fc36a862f2fbe05b3225cd63c6bfa87e2c9c9a8b11b32621a80d2b173a0`, terminating live in-enclave Let's Encrypt ACME TLS via `dstack-ingress:2.8` (`SET_CAA=true`), and serving a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, compose hash `5afa6e654123941af4b0c9b9630744eaa013cf216a320dfa05e36f55df66fce6`) with the live peer TLS SPKI SHA-256 bound into hardware `report_data`. Local or non-TEE Solver hosts report `mode: "phase1-non-tee"` where `requireTeeAttestation` defaults to `false`.
 
 To enforce hardware attestation on every quote and fill, pass `requireTeeAttestation: true` alongside `pinnedMeasurements` (the enclave's Intel TDX MRTD) and a hardware DCAP `tdxQuoteVerifier` callback:
 
@@ -114,8 +113,7 @@ To enforce hardware attestation on every quote and fill, pass `requireTeeAttesta
 import { BlindFillClient } from "@unrlzd/blindfill"
 
 const client = new BlindFillClient({
-  solverUrl:
-    "https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network",
+  solverUrl: "https://solver.unrealized.trade",
   requireTeeAttestation: true,
   pinnedMeasurements: [
     "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
@@ -127,7 +125,7 @@ const client = new BlindFillClient({
 })
 ```
 
-`verifyTdxAttestation(report, pinnedMeasurements)` verifies `mode === "phase2-intel-tdx"`, `teeVerified === true`, MRTD allowlist membership, and `SHA256(tlsPubkeySha256 || solverFarId || canonicalChainAddresses)` against `reportDataHex`. Note that Layer 1 settlement currently runs over 1Click HTTP (`OneClickFarTransport`) and public HTTPS terminates at Phala's TEE Gateway ahead of Phase 2 direct Solver Bus WebSocket (`SolverBusWsTransport`) and custom-domain in-enclave ACME TLS (`dstack-ingress`).
+`verifyTdxAttestation(report, pinnedMeasurements)` verifies `mode === "phase2-intel-tdx"`, `teeVerified === true`, MRTD allowlist membership, and `SHA256(tlsPubkeySha256 || solverFarId || canonicalChainAddresses)` against `reportDataHex`. Note that Layer 1 settlement currently runs over 1Click HTTP (`OneClickFarTransport`) ahead of Phase 2 direct Solver Bus WebSocket (`SolverBusWsTransport`), automated post-`BUY_STARTED` reconciliation, and the static Rust enclave binary (`solver-rs`).
 
 ## Layer 1 Privacy Rail (`ConfidentialIntentsRail`)
 

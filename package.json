@@ -17,7 +17,9 @@
     "build": "pnpm -r --sort build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
-    "check": "pnpm build && pnpm typecheck && pnpm test && pnpm size-check",
+    "test:cli": "node --test scripts/try-invite.test.mjs",
+    "try": "node scripts/try-invite.mjs",
+    "check": "pnpm build && pnpm typecheck && pnpm test && pnpm test:cli && pnpm size-check",
     "size-check": "node scripts/check-sdk-size.mjs"
   },
   "devDependencies": {

@@ -46,6 +46,20 @@ Sells run in reverse with closed-loop HMAC provenance. The Solver confirms that 
 
 ## Quickstart
 
+### Try Live Mainnet in 15 Seconds (Human or AI Agent)
+
+- **Browser terminal:** Open [https://confidential.unrealized.trade](https://confidential.unrealized.trade) and enter your invite code.
+- **CLI / AI agent:** Verify the live Intel TDX attestation (pinned MRTD + `report_data` binding + live peer TLS SPKI check) and run a real mainnet buy + sell round-trip in one command:
+
+```bash
+pnpm install && pnpm build
+pnpm try -- --code <YOUR_INVITE_CODE> --json
+```
+
+Add `--dry` to verify attestation, login, live quote, and local payment payload checks with zero funds spent. Pass `--chain <solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), or `--buy-only` to skip the reverse exit. For direct `JSON.parse(stdout)` piping without the pnpm header, use `pnpm --silent try -- --code <YOUR_INVITE_CODE> --json` or `node scripts/try-invite.mjs --code <YOUR_INVITE_CODE> --json`. Device-local root keys and `walletIndex` counters persist in `~/.blindfill-cli/` with `0600` file permissions (`0700` directory) so funded invites are never stranded across runs.
+
+### Workspace Build and Verification
+
 This workspace requires Node `>= 24` and pnpm `>= 10`. Install dependencies and run the full build, typecheck, test, and bundle-size verification from the repository root:
 
 ```bash
@@ -72,8 +86,7 @@ const freshBaseWallet = deriveFreshWallet(deviceRoot, "base", 0)
 
 const client = new BlindFillClient({
   // Live attested Phala Cloud Intel TDX Solver (https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d)
-  solverUrl:
-    "https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network",
+  solverUrl: "https://solver.unrealized.trade",
   builder: { builderCode: "my-app", builderFeeBps: 10 },
 })
 
@@ -130,7 +143,7 @@ UNRLZD runs an open-source reference stack on mainnet inside a verifiable Phala 
 | --- | --- | --- | --- |
 | Settlement transport | 1Click HTTP (`OneClickFarTransport`) | Direct Solver Bus WS (`SolverBusWsTransport`) | Multi-Solver Bus RFQ and auction competition |
 | Layer 1 settlement leg | `2.95 s` median (+`0.99-1.54 s` HTTP setup) | `~0.2-0.4 s` projected direct WS finality | `~0.2-0.4 s` parallel Solver quotes |
-| Execution host | Live Phala Intel TDX (`dstack`, pinned GHCR digest, TEE Gateway) | Intel TDX + custom-domain `dstack-ingress` ACME TLS + Rust `solver-rs` | Independent attested TDX Solvers |
+| Execution host | Live Phala Intel TDX (`dstack`, pinned GHCR digest, in-enclave Let's Encrypt ACME TLS via `dstack-ingress:2.8` with `SET_CAA=true`) | Intel TDX + static Rust enclave binary (`solver-rs`) | Independent attested TDX Solvers |
 | Chain reach | 4 reference chains (NEAR, Solana, Base, Robinhood) | Deep native float + automated post-`BUY_STARTED` reconciler | Any chain NEAR Intents connects (35+ chains) |
 
 ### Custody Boundaries and Security Disclosure
@@ -141,8 +154,8 @@ Two-phase cross-layer settlement introduces an active in-flight window of `2-5 s
 
 Live hardware attestation and remaining Phase 2/3 upgrades are separated explicitly:
 
-- Live now (Attested Intel TDX Reference): The reference Solver executes inside a real Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, no SSH, private logs, public hardware TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`), built reproducibly via GitHub Actions and pinned by immutable digest (`ghcr.io/unrlzd/blindfill-solver@sha256:60c94e3eaed7ab8308820a51f5eadd5c5c9292b05ec6fbb6d2395b48490526bf`). `GET /v1/attestation` serves a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, MRTD `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70`) binding enclave `app_cert` SPKI SHA-256, `solverFarId`, and all four chain float addresses inside hardware `report_data` behind Phala's TEE Gateway, with bounded working float, configurable per-invite demo caps (`DEMO_MAX_SESSION_USD`, `DEMO_MAX_SWAP_USD`, `DEMO_MAX_SWAPS_PER_HOUR`), and background `AutoRebalancer` sweeps. Layer 1 transfers currently settle over `OneClickFarTransport`, so the permissioned `intents.far` shard committee, SHIELD screening, and the 1Click HTTP relay observe Layer 1 transfers. Non-TEE or local hosts fall back honestly to `mode: "phase1-non-tee"`.
-- Phase 2 (upcoming): Direct `SolverBusWsTransport` once a NEAR Confidential Solver Slot is granted, custom-domain in-enclave ACME TLS (`dstack-ingress`), an automated post-`BUY_STARTED` on-chain reconciler, and a static Rust enclave binary (`solver-rs`). Clients enforce hardware verification via `BlindFillClient` (`requireTeeAttestation: true`) using `verifyTdxAttestation` paired with a DCAP `tdxQuoteVerifier`.
+- Live now (Attested Intel TDX Reference): The reference Solver executes at `https://solver.unrealized.trade` inside a real Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, no SSH, private logs, public hardware TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`), built reproducibly via GitHub Actions and pinned by immutable digest (`ghcr.io/unrlzd/blindfill-solver@sha256:7a1a9fc36a862f2fbe05b3225cd63c6bfa87e2c9c9a8b11b32621a80d2b173a0`). HTTPS terminates inside the enclave with live Let's Encrypt ACME TLS via `dstack-ingress:2.8` (`SET_CAA=true`), and `GET /v1/attestation` serves a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, MRTD `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70`, compose hash `5afa6e654123941af4b0c9b9630744eaa013cf216a320dfa05e36f55df66fce6`) binding the live peer TLS SPKI SHA-256, `solverFarId`, and all four chain float addresses directly into Intel TDX hardware `report_data`, with bounded working float, configurable per-invite demo caps (`DEMO_MAX_SESSION_USD`, `DEMO_MAX_SWAP_USD`, `DEMO_MAX_SWAPS_PER_HOUR`), and background `AutoRebalancer` sweeps. Layer 1 transfers currently settle over `OneClickFarTransport`, so the permissioned `intents.far` shard committee, SHIELD screening, and the 1Click HTTP relay observe Layer 1 transfers. Non-TEE or local hosts fall back honestly to `mode: "phase1-non-tee"`.
+- Phase 2 (upcoming): Direct `SolverBusWsTransport` once a NEAR Confidential Solver Slot is granted, an automated post-`BUY_STARTED` on-chain reconciler, and a static Rust enclave binary (`solver-rs`). Clients enforce hardware verification via `BlindFillClient` (`requireTeeAttestation: true`) using `verifyTdxAttestation` paired with a DCAP `tdxQuoteVerifier`.
 - Phase 3 (target): Multiple independent attested TDX Solvers compete on the Solver Bus across any chain NEAR Intents connects (35+ networks), compressing spreads and distributing public fills across distinct Solver float addresses.
 
 Vulnerability reports follow [SECURITY.md](SECURITY.md).

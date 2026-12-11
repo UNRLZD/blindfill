@@ -27,8 +27,7 @@ import {
   sampleHalftoneDot,
 } from "./components/UnrlzdDotArt.js";
 
-const LIVE_PHALA_SOLVER_URL =
-  "https://61efc8efa1af05aded750b9ad0f7ca27e4601a3d-8080.dstack-pha1-prod5.phala.network";
+const LIVE_PHALA_SOLVER_URL = "https://solver.unrealized.trade";
 const LIVE_PHALA_TRUST_URL = "https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d";
 
 function buildTestTdxReport(overrides: Partial<AttestationReport> = {}): AttestationReport {
@@ -60,7 +59,7 @@ function buildTestTdxReport(overrides: Partial<AttestationReport> = {}): Attesta
     solverFarId,
     chainAddresses,
     disclosure:
-      "Attested Intel TDX enclave (Phala dstack); enclave app_cert bound in hardware report_data behind Phala TEE Gateway; zero mapping logs between userFarId and W.",
+      "Attested Intel TDX enclave (Phala dstack); live TLS SPKI cert-bound in hardware report_data; zero mapping logs between userFarId and W.",
     ...overrides,
   };
 }
