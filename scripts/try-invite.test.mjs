@@ -1,13 +1,27 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
+import { buildSyntheticTdxQuoteV4, createSyntheticDcapChain } from "./tdx-quote-verify.test.mjs";
+import {
+  DEMO_ROOT_MIN_WALLET_INDEX,
+  inspectLiveTlsSpkiSha256,
+  MAX_FRESH_WALLET_PROBES,
+  normalizeProxyUrlString,
+  PINNED_TDX_COMPOSE_HASH,
+  PINNED_TDX_RTMR3,
+  probeWalletIsFresh,
+  resolveProxyUrl,
+  selectFreshWallet,
+  shouldBypassProxy,
+} from "./try-invite.mjs";
 
 const CLI_PATH = join(import.meta.dirname, "try-invite.mjs");
 const SDK_DIST_PATH = join(import.meta.dirname, "..", "packages", "sdk", "dist", "index.mjs");
@@ -39,6 +53,21 @@ function runCli(args, envOverrides = {}) {
     }
     if (!("BLINDFILL_DEMO_ROOT" in envOverrides)) {
       delete env.BLINDFILL_DEMO_ROOT;
+    }
+    if (!("BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT" in envOverrides)) {
+      delete env.BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT;
+    }
+    if (!("HTTPS_PROXY" in envOverrides)) {
+      delete env.HTTPS_PROXY;
+    }
+    if (!("https_proxy" in envOverrides)) {
+      delete env.https_proxy;
+    }
+    if (!("NO_PROXY" in envOverrides)) {
+      delete env.NO_PROXY;
+    }
+    if (!("no_proxy" in envOverrides)) {
+      delete env.no_proxy;
     }
     const child = spawn(process.execPath, [CLI_PATH, ...args], {
       env,
@@ -108,22 +137,50 @@ function buildMockSolanaV0TxBase64(b58Decode, payerAddr, walletAddr, opts = {}) 
   return wire.toString("base64");
 }
 
-function buildTdxAttestation({ tlsPubkeySha256, mrtd = PINNED_TDX_MRTD, chainAddresses = MOCK_CHAIN_ADDRS, solverFarId = SOLVER_FAR_ID }) {
+function buildTdxAttestation({
+  dcapChain,
+  tlsPubkeySha256,
+  mrtd = PINNED_TDX_MRTD,
+  rtmr3 = PINNED_TDX_RTMR3,
+  composeHash = PINNED_TDX_COMPOSE_HASH,
+  chainAddresses = MOCK_CHAIN_ADDRS,
+  solverFarId = SOLVER_FAR_ID,
+  tamperQuote = false,
+}) {
   const canonicalAddrs = `near:${chainAddresses.near ?? ""}|solana:${chainAddresses.solana ?? ""}|base:${chainAddresses.base ?? ""}|robinhood:${chainAddresses.robinhood ?? ""}`;
   const digest = createHash("sha256")
     .update(tlsPubkeySha256, "utf8")
     .update(solverFarId, "utf8")
     .update(canonicalAddrs, "utf8")
     .digest("hex");
+  const reportDataHex = `${digest}${"00".repeat(32)}`;
+  const quote = buildSyntheticTdxQuoteV4(dcapChain, {
+    mrtd,
+    rtmrs: {
+      rtmr0: "11".repeat(48),
+      rtmr1: "22".repeat(48),
+      rtmr2: "33".repeat(48),
+      rtmr3,
+    },
+    reportData: reportDataHex,
+    trailingZeroPad: 70,
+  });
+  let rawQuoteHex = quote.rawQuoteHex;
+  if (tamperQuote) {
+    const tampered = Buffer.from(quote.raw);
+    tampered[568] ^= 0x01; // flip report_data byte inside signed body
+    rawQuoteHex = tampered.toString("hex");
+  }
   return {
     mode: "phase2-intel-tdx",
     teeVerified: true,
     measurementSha384: mrtd,
-    reportDataHex: `${digest}${"00".repeat(32)}`,
+    reportDataHex,
     tlsPubkeySha256,
-    rawQuoteHex: "ab".repeat(5010),
+    rawQuoteHex,
+    rtmrs: quote.rtmrs,
     appId: "61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
-    composeHash: "7f65bf4a01c481c4d9b6ead187558426aa8a2c76f1eae176752d8f0285b73ba2",
+    composeHash,
     verificationUrl: "https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
     solverFarId,
     chainAddresses,
@@ -165,7 +222,7 @@ function createEphemeralTlsCert(dir) {
   return { keyPath, certPath, keyPem, certPem, spkiSha256 };
 }
 
-function createMockHandler(sdk, state, certSpkiSha256) {
+function createMockHandler(sdk, state, certSpkiSha256, dcapChain) {
   return async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const path = url.pathname;
@@ -183,17 +240,18 @@ function createMockHandler(sdk, state, certSpkiSha256) {
     try {
       if (req.method === "GET" && path === "/v1/attestation") {
         if (state.attestationMode === "valid-tdx") {
-          send(200, buildTdxAttestation({ tlsPubkeySha256: certSpkiSha256 }));
+          send(200, buildTdxAttestation({ dcapChain, tlsPubkeySha256: certSpkiSha256 }));
           return;
         }
         if (state.attestationMode === "tdx-tls-mismatch") {
-          send(200, buildTdxAttestation({ tlsPubkeySha256: "ff".repeat(32) }));
+          send(200, buildTdxAttestation({ dcapChain, tlsPubkeySha256: "ff".repeat(32) }));
           return;
         }
         if (state.attestationMode === "tdx-missing-chain-addr") {
           send(
             200,
             buildTdxAttestation({
+              dcapChain,
               tlsPubkeySha256: certSpkiSha256,
               chainAddresses: { ...MOCK_CHAIN_ADDRS, solana: "" },
             }),
@@ -201,7 +259,44 @@ function createMockHandler(sdk, state, certSpkiSha256) {
           return;
         }
         if (state.attestationMode === "bad-mrtd") {
-          send(200, buildTdxAttestation({ tlsPubkeySha256: certSpkiSha256, mrtd: "00".repeat(48) }));
+          send(200, buildTdxAttestation({ dcapChain, tlsPubkeySha256: certSpkiSha256, mrtd: "00".repeat(48) }));
+          return;
+        }
+        if (state.attestationMode === "bad-rtmr3") {
+          send(200, buildTdxAttestation({ dcapChain, tlsPubkeySha256: certSpkiSha256, rtmr3: "99".repeat(48) }));
+          return;
+        }
+        if (state.attestationMode === "bad-compose-hash") {
+          send(
+            200,
+            buildTdxAttestation({
+              dcapChain,
+              tlsPubkeySha256: certSpkiSha256,
+              composeHash: "11".repeat(32),
+            }),
+          );
+          return;
+        }
+        if (state.attestationMode === "missing-compose-hash") {
+          send(
+            200,
+            buildTdxAttestation({
+              dcapChain,
+              tlsPubkeySha256: certSpkiSha256,
+              composeHash: null,
+            }),
+          );
+          return;
+        }
+        if (state.attestationMode === "tampered-raw-quote") {
+          send(
+            200,
+            buildTdxAttestation({
+              dcapChain,
+              tlsPubkeySha256: certSpkiSha256,
+              tamperQuote: true,
+            }),
+          );
           return;
         }
         send(200, {
@@ -573,6 +668,7 @@ function createMockHandler(sdk, state, certSpkiSha256) {
 
 async function startMockServers(sdk, certDir) {
   const cert = createEphemeralTlsCert(certDir);
+  const dcapChain = createSyntheticDcapChain(certDir, { prefix: "cli-mock" });
   const state = {
     attestationMode: "non-tee",
     legacyRootHex: "",
@@ -586,7 +682,7 @@ async function startMockServers(sdk, certDir) {
     lastBuyQuote: null,
     lastSellQuote: null,
   };
-  const handler = createMockHandler(sdk, state, cert.spkiSha256);
+  const handler = createMockHandler(sdk, state, cert.spkiSha256, dcapChain);
 
   const httpServer = createHttpServer(handler);
   const httpsServer = createHttpsServer({ key: cert.keyPem, cert: cert.certPem }, handler);
@@ -599,8 +695,10 @@ async function startMockServers(sdk, certDir) {
     httpsServer,
     httpUrl: `http://127.0.0.1:${httpServer.address().port}`,
     httpsUrl: `https://127.0.0.1:${httpsServer.address().port}`,
+    httpsPort: httpsServer.address().port,
     certPath: cert.certPath,
     certSpkiSha256: cert.spkiSha256,
+    dcapRootFingerprint256: dcapChain.rootFingerprint256,
     state,
     reset() {
       state.attestationMode = "non-tee";
@@ -773,8 +871,11 @@ describe("scripts/try-invite.mjs CLI", () => {
     }
   });
 
-  it("(d) enforces HTTPS + TDX + pinned MRTD + matching live TLS SPKI fail-closed", async () => {
-    const tlsEnv = { NODE_EXTRA_CA_CERTS: mock.certPath };
+  it("(d) enforces HTTPS + binary TDX Quote v4 + pinned MRTD + pinned composeHash + matching live TLS SPKI fail-closed", async () => {
+    const tlsEnv = {
+      NODE_EXTRA_CA_CERTS: mock.certPath,
+      BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT: mock.dcapRootFingerprint256,
+    };
 
     // 1. Rejects http:// without --allow-non-tee
     mock.reset();
@@ -802,7 +903,7 @@ describe("scripts/try-invite.mjs CLI", () => {
     assert.match(JSON.parse(nonTeeRes.stdout).error, /non-TEE/i);
     assert.deepEqual(mock.state.calls, ["GET /v1/attestation"]);
 
-    // 3. Passes strict HTTPS + Intel TDX + pinned MRTD + matching TLS SPKI without any escape flags
+    // 3. Passes strict HTTPS + binary Intel TDX Quote v4 + pinned MRTD + pinned composeHash + matching TLS SPKI
     mock.reset();
     mock.state.attestationMode = "valid-tdx";
     const okRes = await runCli(
@@ -812,8 +913,103 @@ describe("scripts/try-invite.mjs CLI", () => {
     assert.equal(okRes.code, 0, `stdout=${okRes.stdout} stderr=${okRes.stderr}`);
     const okOut = JSON.parse(okRes.stdout);
     assert.equal(okOut.ok, true);
+    assert.equal("teeVerified" in okOut.attestation, false, "must replace ambiguous teeVerified label");
+    assert.equal(okOut.attestation.serverReportedTeeVerified, true);
+    assert.equal(okOut.attestation.clientVerifiedQuote, true);
+    assert.equal(okOut.attestation.intelRootCaVerified, false, "synthetic loopback root is not Intel Root CA");
+    assert.equal(okOut.attestation.rtmr3Pinned, true);
+    assert.equal(okOut.attestation.rtmr3, PINNED_TDX_RTMR3);
+    assert.equal(okOut.attestation.composeHashPinned, true);
+    assert.equal(okOut.attestation.composeHash, PINNED_TDX_COMPOSE_HASH);
+    assert.equal(okOut.attestation.measurementSha384, PINNED_TDX_MRTD);
+    assert.equal(okOut.attestation.reportDataVerified, true);
     assert.equal(okOut.attestation.tlsCertMatchesReportData, true);
     assert.equal(okOut.attestation.liveTlsSpkiSha256, mock.certSpkiSha256);
+
+    // 3a. Fails closed when binary RTMR3 is unpinned even with valid quote + matching MRTD + matching JSON composeHash
+    mock.reset();
+    mock.state.attestationMode = "bad-rtmr3";
+    const badRtmr3Res = await runCli(
+      ["--code", INVITE_CODE, "--solver", mock.httpsUrl, "--key-dir", join(tmpRoot, "bad-rtmr3"), "--dry", "--json"],
+      tlsEnv,
+    );
+    assert.notEqual(badRtmr3Res.code, 0);
+    assert.match(JSON.parse(badRtmr3Res.stdout).error, /unpinned Intel TDX RTMR3/i);
+
+    const overrideRtmr3Res = await runCli(
+      [
+        "--code",
+        INVITE_CODE,
+        "--solver",
+        mock.httpsUrl,
+        "--rtmr3",
+        "99".repeat(48),
+        "--key-dir",
+        join(tmpRoot, "override-rtmr3"),
+        "--dry",
+        "--json",
+      ],
+      tlsEnv,
+    );
+    assert.equal(overrideRtmr3Res.code, 0, overrideRtmr3Res.stderr);
+    assert.equal(JSON.parse(overrideRtmr3Res.stdout).attestation.rtmr3Pinned, true);
+
+    // 3b. Fails closed when synthetic root is NOT trusted (default Intel SGX Root CA pin rejects rogue root)
+    mock.reset();
+    mock.state.attestationMode = "valid-tdx";
+    const rogueRootRes = await runCli(
+      ["--code", INVITE_CODE, "--solver", mock.httpsUrl, "--key-dir", join(tmpRoot, "rogue-root"), "--dry", "--json"],
+      { NODE_EXTRA_CA_CERTS: mock.certPath },
+    );
+    assert.notEqual(rogueRootRes.code, 0);
+    assert.match(JSON.parse(rogueRootRes.stdout).error, /untrusted Root CA fingerprint/i);
+
+    // 3c. Fails closed when binary rawQuoteHex is tampered even if JSON fields look valid
+    mock.reset();
+    mock.state.attestationMode = "tampered-raw-quote";
+    const tamperedRes = await runCli(
+      ["--code", INVITE_CODE, "--solver", mock.httpsUrl, "--key-dir", join(tmpRoot, "tampered-quote"), "--dry", "--json"],
+      tlsEnv,
+    );
+    assert.notEqual(tamperedRes.code, 0);
+    assert.match(JSON.parse(tamperedRes.stdout).error, /DCAP Quote v4 verification failed/i);
+
+    // 3d. Fails closed on mismatched or missing composeHash; passes with explicit --compose-hash override
+    mock.reset();
+    mock.state.attestationMode = "bad-compose-hash";
+    const badComposeRes = await runCli(
+      ["--code", INVITE_CODE, "--solver", mock.httpsUrl, "--key-dir", join(tmpRoot, "bad-compose"), "--dry", "--json"],
+      tlsEnv,
+    );
+    assert.notEqual(badComposeRes.code, 0);
+    assert.match(JSON.parse(badComposeRes.stdout).error, /unpinned composeHash/i);
+
+    const overrideComposeRes = await runCli(
+      [
+        "--code",
+        INVITE_CODE,
+        "--solver",
+        mock.httpsUrl,
+        "--compose-hash",
+        "11".repeat(32),
+        "--key-dir",
+        join(tmpRoot, "override-compose"),
+        "--dry",
+        "--json",
+      ],
+      tlsEnv,
+    );
+    assert.equal(overrideComposeRes.code, 0, overrideComposeRes.stderr);
+    assert.equal(JSON.parse(overrideComposeRes.stdout).attestation.composeHashPinned, true);
+
+    mock.reset();
+    mock.state.attestationMode = "missing-compose-hash";
+    const missingComposeRes = await runCli(
+      ["--code", INVITE_CODE, "--solver", mock.httpsUrl, "--key-dir", join(tmpRoot, "missing-compose"), "--dry", "--json"],
+      tlsEnv,
+    );
+    assert.notEqual(missingComposeRes.code, 0);
+    assert.match(JSON.parse(missingComposeRes.stdout).error, /unpinned composeHash/i);
 
     // 4. Fails closed when live TLS cert SPKI mismatches attested report_data tlsPubkeySha256
     mock.reset();
@@ -826,7 +1022,7 @@ describe("scripts/try-invite.mjs CLI", () => {
     assert.match(JSON.parse(mismatchRes.stdout).error, /live TLS SPKI.*does not match/i);
     assert.deepEqual(mock.state.calls, ["GET /v1/attestation"]);
 
-    // 5. Explicit --allow-gateway-tls opt-in permits gateway TLS mismatch
+    // 5. Explicit --allow-gateway-tls opt-in permits gateway TLS mismatch (binary quote still verified!)
     const gatewayRes = await runCli(
       [
         "--code",
@@ -842,7 +1038,11 @@ describe("scripts/try-invite.mjs CLI", () => {
       tlsEnv,
     );
     assert.equal(gatewayRes.code, 0, gatewayRes.stderr);
-    assert.equal(JSON.parse(gatewayRes.stdout).attestation.tlsCertMatchesReportData, false);
+    const gatewayParsed = JSON.parse(gatewayRes.stdout);
+    assert.equal(gatewayParsed.attestation.clientVerifiedQuote, true);
+    assert.equal(gatewayParsed.attestation.rtmr3Pinned, true);
+    assert.equal(gatewayParsed.attestation.reportDataVerified, false, "reportDataVerified must be false when gateway TLS skips binding");
+    assert.equal(gatewayParsed.attestation.tlsCertMatchesReportData, false);
 
     // 6. Fails closed on unpinned MRTD and missing attested chain address
     mock.reset();
@@ -1085,13 +1285,14 @@ describe("scripts/try-invite.mjs CLI", () => {
       assert.equal(parsed.farAccountId, browserFar.account.accountId);
       assert.equal(parsed.buy.status, "FILLED");
       assert.equal(parsed.sell.status, "FILLED");
-      assert.equal(parsed.walletIndex, 1);
+      assert.equal(parsed.buy.walletIndex, DEMO_ROOT_MIN_WALLET_INDEX);
+      assert.equal(parsed.walletIndex, DEMO_ROOT_MIN_WALLET_INDEX + 1);
 
       const fileMode = statSync(parsed.keyFile).mode & 0o777;
       assert.equal(fileMode, 0o600);
       const saved = JSON.parse(readFileSync(parsed.keyFile, "utf8"));
       assert.equal(saved.deviceRootHex, tc.rootHex);
-      assert.equal(saved.walletIndex, 1);
+      assert.equal(saved.walletIndex, DEMO_ROOT_MIN_WALLET_INDEX + 1);
 
       const combinedOutput = `${res.stdout}\n${res.stderr}`;
       assert.equal(combinedOutput.includes(tc.rootHex), false, `${tc.label}: must never leak lowercase root`);
@@ -1099,7 +1300,7 @@ describe("scripts/try-invite.mjs CLI", () => {
       assert.equal(combinedOutput.includes(SESSION_TOKEN), false, `${tc.label}: must never leak sessionToken`);
       assert.equal(combinedOutput.includes(INVITE_CODE), false, `${tc.label}: must never leak inviteCode`);
 
-      // Re-running with the SAME BLINDFILL_DEMO_ROOT preserves walletIndex (1 -> 2)
+      // Re-running with the SAME BLINDFILL_DEMO_ROOT preserves walletIndex (1001 -> 1002)
       const secondLive = await runCli(
         [
           "--code",
@@ -1118,7 +1319,7 @@ describe("scripts/try-invite.mjs CLI", () => {
         { BLINDFILL_DEMO_ROOT: tc.rootHex },
       );
       assert.equal(secondLive.code, 0, `${tc.label} second live: stdout=${secondLive.stdout} stderr=${secondLive.stderr}`);
-      assert.equal(JSON.parse(secondLive.stdout).walletIndex, 2);
+      assert.equal(JSON.parse(secondLive.stdout).walletIndex, DEMO_ROOT_MIN_WALLET_INDEX + 2);
 
       // Wrong BLINDFILL_DEMO_ROOT fails closed WITHOUT clobbering persisted key/walletIndex or leaking secret
       const wrongRootHex = "77".repeat(32);
@@ -1141,7 +1342,7 @@ describe("scripts/try-invite.mjs CLI", () => {
       assert.equal(`${wrongRes.stdout}\n${wrongRes.stderr}`.includes(wrongRootHex), false);
       const afterWrongSaved = JSON.parse(readFileSync(parsed.keyFile, "utf8"));
       assert.equal(afterWrongSaved.deviceRootHex, tc.rootHex, "wrong BLINDFILL_DEMO_ROOT must not clobber persisted key");
-      assert.equal(afterWrongSaved.walletIndex, 2, "wrong BLINDFILL_DEMO_ROOT must not clobber walletIndex");
+      assert.equal(afterWrongSaved.walletIndex, DEMO_ROOT_MIN_WALLET_INDEX + 2, "wrong BLINDFILL_DEMO_ROOT must not clobber walletIndex");
 
       // Subsequent run WITHOUT BLINDFILL_DEMO_ROOT reuses the persisted 0600 key cleanly (including 128-hex!)
       const reuse = await runCli([
@@ -1159,8 +1360,32 @@ describe("scripts/try-invite.mjs CLI", () => {
       const reuseParsed = JSON.parse(reuse.stdout);
       assert.equal(reuseParsed.ok, true);
       assert.equal(reuseParsed.farAccountId, browserFar.account.accountId);
-      assert.equal(reuseParsed.walletIndex, 2);
+      assert.equal(reuseParsed.walletIndex, DEMO_ROOT_MIN_WALLET_INDEX + 2);
       assert.equal(reuseParsed.keyBinding, "device-bound");
+
+      // Legacy keyfile with walletIndex < 1000 is bumped to 1000 when BLINDFILL_DEMO_ROOT is passed
+      writeFileSync(
+        parsed.keyFile,
+        `${JSON.stringify({ version: 1, deviceRootHex: tc.rootHex, walletIndex: 3, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" }, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+      const bumpedDry = await runCli(
+        [
+          "--code",
+          INVITE_CODE,
+          "--solver",
+          mock.httpUrl,
+          "--key-dir",
+          keyDir,
+          "--dry",
+          "--json",
+          "--allow-non-tee",
+        ],
+        { BLINDFILL_DEMO_ROOT: tc.rootHex },
+      );
+      assert.equal(bumpedDry.code, 0, `${tc.label} bumped dry: ${bumpedDry.stderr}`);
+      assert.equal(JSON.parse(bumpedDry.stdout).walletIndex, DEMO_ROOT_MIN_WALLET_INDEX);
+      assert.equal(JSON.parse(readFileSync(parsed.keyFile, "utf8")).walletIndex, DEMO_ROOT_MIN_WALLET_INDEX);
     }
   });
 
@@ -1210,5 +1435,404 @@ describe("scripts/try-invite.mjs CLI", () => {
     assert.notEqual(flagRes.code, 0);
     assert.match(JSON.parse(flagRes.stdout).error, /Unknown option/i);
     assert.deepEqual(mock.state.calls, []);
+  });
+
+  it("(k) probes on-chain RPC for 0 prior txs across all 4 chains, auto-skips dirty wallets, and fails closed after 20 dirty probes", async () => {
+    const demoRootBytes = new Uint8Array(Buffer.from("6a".repeat(32), "hex"));
+
+    // 1. Solana probe (sigs + SOL balance + SPL Token + Token-2022 token-only holdings)
+    const dirtySolSig = sdk.deriveFreshWallet(demoRootBytes, "solana", 1000).address;
+    const dirtySolBal = sdk.deriveFreshWallet(demoRootBytes, "solana", 1001).address;
+    const dirtySolSpl = sdk.deriveFreshWallet(demoRootBytes, "solana", 1002).address;
+    const dirtySolSpl22 = sdk.deriveFreshWallet(demoRootBytes, "solana", 1003).address;
+    const cleanSol = sdk.deriveFreshWallet(demoRootBytes, "solana", 1004).address;
+    const solFetch = async (_url, init) => {
+      const { method, params } = JSON.parse(init.body);
+      const addr = params[0];
+      if (method === "getSignaturesForAddress") {
+        const result = addr === dirtySolSig ? [{ signature: "priorTxSig1" }] : [];
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      }
+      if (method === "getBalance") {
+        const value = addr === dirtySolBal ? 5000 : 0;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value } }), { status: 200 });
+      }
+      if (method === "getTokenAccountsByOwner") {
+        const progId = params[1]?.programId;
+        const isDirtySpl =
+          (progId === "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" && addr === dirtySolSpl) ||
+          (progId === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" && addr === dirtySolSpl22);
+        const value = isDirtySpl ? [{ pubkey: "MockAta111111111111111111111111111111111111", account: {} }] : [];
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value } }), { status: 200 });
+      }
+      throw new Error(`Unexpected method ${method}`);
+    };
+    const solSelected = await selectFreshWallet({
+      sdk,
+      rootBytes: demoRootBytes,
+      chain: "solana",
+      startIndex: 1000,
+      probeOptions: { rpcUrls: ["http://mock-sol"], fetchFn: solFetch },
+    });
+    assert.equal(solSelected.walletIndex, 1004);
+    assert.equal(solSelected.wallet.address, cleanSol);
+    assert.deepEqual(solSelected.skippedIndices, [1000, 1001, 1002, 1003]);
+
+    // 2. EVM probe (Base & Robinhood: eth_getTransactionCount + eth_getBalance + ERC-20 balanceOf)
+    for (const evmChain of ["base", "robinhood"]) {
+      const dirtyNonceAddr = sdk.deriveFreshWallet(demoRootBytes, evmChain, 1000).address;
+      const dirtyBalAddr = sdk.deriveFreshWallet(demoRootBytes, evmChain, 1001).address;
+      const dirtyErc20Addr = sdk.deriveFreshWallet(demoRootBytes, evmChain, 1002).address;
+      const cleanEvmAddr = sdk.deriveFreshWallet(demoRootBytes, evmChain, 1003).address;
+      const evmFetch = async (_url, init) => {
+        const { method, params } = JSON.parse(init.body);
+        if (method === "eth_getTransactionCount") {
+          const addr = params[0];
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, result: addr === dirtyNonceAddr ? "0x1" : "0x0" }),
+            { status: 200 },
+          );
+        }
+        if (method === "eth_getBalance") {
+          const addr = params[0];
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, result: addr === dirtyBalAddr ? "0x100" : "0x0" }),
+            { status: 200 },
+          );
+        }
+        if (method === "eth_call") {
+          const callObj = params[0];
+          assert.equal(callObj.to.toLowerCase(), AERO_ADDR.toLowerCase());
+          const queriedHex = `0x${callObj.data.slice(-40)}`.toLowerCase();
+          const result =
+            queriedHex === dirtyErc20Addr.toLowerCase()
+              ? `0x${(5n).toString(16).padStart(64, "0")}`
+              : `0x${"0".repeat(64)}`;
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+        }
+        throw new Error(`Unexpected method ${method}`);
+      };
+      const evmSelected = await selectFreshWallet({
+        sdk,
+        rootBytes: demoRootBytes,
+        chain: evmChain,
+        startIndex: 1000,
+        probeOptions: { rpcUrls: ["http://mock-evm"], fetchFn: evmFetch, assetAddr: AERO_ADDR },
+      });
+      assert.equal(evmSelected.walletIndex, 1003);
+      assert.equal(evmSelected.wallet.address, cleanEvmAddr);
+      assert.deepEqual(evmSelected.skippedIndices, [1000, 1001, 1002]);
+    }
+
+    // 3. NEAR probe (view_account -> UNKNOWN_ACCOUNT)
+    const dirtyNearAddr = sdk.deriveFreshWallet(demoRootBytes, "near", 1000).address;
+    const cleanNearAddr = sdk.deriveFreshWallet(demoRootBytes, "near", 1001).address;
+    const nearFetch = async (_url, init) => {
+      const { params } = JSON.parse(init.body);
+      if (params.account_id === dirtyNearAddr) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { amount: "1000" } }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { name: "HANDLER_ERROR", cause: { name: "UNKNOWN_ACCOUNT" }, code: -32000 },
+        }),
+        { status: 200 },
+      );
+    };
+    const nearSelected = await selectFreshWallet({
+      sdk,
+      rootBytes: demoRootBytes,
+      chain: "near",
+      startIndex: 1000,
+      probeOptions: { rpcUrls: ["http://mock-near"], fetchFn: nearFetch },
+    });
+    assert.equal(nearSelected.walletIndex, 1001);
+    assert.equal(nearSelected.wallet.address, cleanNearAddr);
+
+    // 4. Fails closed after 20 consecutive dirty wallets
+    await assert.rejects(
+      () =>
+        selectFreshWallet({
+          sdk,
+          rootBytes: demoRootBytes,
+          chain: "solana",
+          startIndex: 1000,
+          maxProbes: MAX_FRESH_WALLET_PROBES,
+          probeFn: async () => ({ fresh: false, reason: "sigs=1,lamports=0", rpcUrl: "http://mock" }),
+        }),
+      /all 20 candidate solana wallets starting at walletIndex=1000 already have on-chain history/,
+    );
+
+    // 5. Fails closed when RPC probe fails (never silently assumes fresh)
+    await assert.rejects(
+      () =>
+        probeWalletIsFresh("solana", cleanSol, {
+          rpcUrls: ["http://mock-down"],
+          fetchFn: async () => new Response("rate limited", { status: 429 }),
+        }),
+      /Fresh wallet RPC probe failed/,
+    );
+
+    // 6. End-to-end CLI live run in attested HTTPS mode auto-skips dirty W_1000..W_1003 via local mock Solana RPC
+    mock.reset();
+    mock.state.attestationMode = "valid-tdx";
+    const demoRootHex = "6a".repeat(32);
+    const demoFar = sdk.deriveFarAccount(demoRootBytes);
+    mock.state.boundFarAccountId = demoFar.account.accountId;
+
+    const dirtySigSet = new Set([dirtySolSig, dirtySolBal]);
+    const dirtySplSet = new Set([dirtySolSpl, dirtySolSpl22]);
+    const probedAddrs = [];
+    const mockRpcServer = createHttpServer(async (req, res) => {
+      const body = await readBodyJson(req);
+      const addr = body.params?.[0];
+      probedAddrs.push(`${body.method}:${addr}`);
+      let payload;
+      if (body.method === "getSignaturesForAddress") {
+        payload = { jsonrpc: "2.0", id: body.id ?? 1, result: dirtySigSet.has(addr) ? [{ signature: "oldTx" }] : [] };
+      } else if (body.method === "getTokenAccountsByOwner") {
+        const value = dirtySplSet.has(addr)
+          ? [{ pubkey: "MockAta111111111111111111111111111111111111", account: {} }]
+          : [];
+        payload = { jsonrpc: "2.0", id: body.id ?? 1, result: { value } };
+      } else {
+        payload = { jsonrpc: "2.0", id: body.id ?? 1, result: { value: 0 } };
+      }
+      const text = JSON.stringify(payload);
+      res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
+      res.end(text);
+    });
+    await new Promise((resolve) => mockRpcServer.listen(0, "127.0.0.1", resolve));
+    const mockRpcUrl = `http://127.0.0.1:${mockRpcServer.address().port}`;
+    try {
+      const keyDir = join(tmpRoot, "fresh-rpc-e2e");
+      const res = await runCli(
+        [
+          "--code",
+          INVITE_CODE,
+          "--chain",
+          "solana",
+          "--solver",
+          mock.httpsUrl,
+          "--key-dir",
+          keyDir,
+          "--usd",
+          "1",
+          "--json",
+        ],
+        {
+          NODE_EXTRA_CA_CERTS: mock.certPath,
+          BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT: mock.dcapRootFingerprint256,
+          BLINDFILL_DEMO_ROOT: demoRootHex,
+          BLINDFILL_RPC_SOLANA: mockRpcUrl,
+        },
+      );
+      assert.equal(res.code, 0, `stdout=${res.stdout} stderr=${res.stderr}`);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.buy.walletIndex, 1004);
+      assert.equal(parsed.buy.walletW, cleanSol);
+      assert.equal(parsed.walletIndex, 1005);
+      assert.equal(JSON.parse(readFileSync(parsed.keyFile, "utf8")).walletIndex, 1005);
+      assert.equal(probedAddrs.some((p) => p.includes(dirtySolSpl)), true);
+      assert.equal(probedAddrs.some((p) => p.includes(cleanSol)), true);
+    } finally {
+      await new Promise((resolve) => mockRpcServer.close(resolve));
+    }
+  });
+
+  it("(l) supports HTTPS proxy CONNECT tunnel (--via-proxy, HTTPS_PROXY, NO_PROXY) and fails closed on non-200", async () => {
+    const connectRequests = [];
+    let rejectWithStatus = null;
+
+    const proxyServer = createHttpServer((_req, res) => {
+      res.writeHead(405);
+      res.end("CONNECT only");
+    });
+    proxyServer.on("connect", (req, clientSocket, head) => {
+      connectRequests.push({ url: req.url, proxyAuth: req.headers["proxy-authorization"] ?? null });
+      if (rejectWithStatus) {
+        clientSocket.write(`HTTP/1.1 ${rejectWithStatus} Proxy Denied\r\n\r\n`);
+        clientSocket.end();
+        return;
+      }
+      const [targetHost, targetPortStr] = String(req.url).split(":");
+      const upstream = net.connect(Number(targetPortStr), targetHost, () => {
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head && head.length > 0) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      });
+      upstream.on("error", () => clientSocket.destroy());
+      clientSocket.on("error", () => upstream.destroy());
+    });
+
+    await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+    const proxyPort = proxyServer.address().port;
+    const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+    const authedProxyUrl = `http://proxyuser:secret_proxy_pass_99@127.0.0.1:${proxyPort}`;
+
+    try {
+      // 1. Unit check for schemeless proxy normalization, NO_PROXY / resolveProxyUrl, and safe malformed proxy errors
+      assert.equal(normalizeProxyUrlString("proxy.corp:8080"), "http://proxy.corp:8080");
+      assert.equal(normalizeProxyUrlString("https://proxy.corp:8443"), "https://proxy.corp:8443");
+      assert.equal(shouldBypassProxy("solver.unrealized.trade", "unrealized.trade"), true);
+      assert.equal(shouldBypassProxy("solver.unrealized.trade", ".unrealized.trade"), true);
+      assert.equal(shouldBypassProxy("solver.unrealized.trade", "example.com"), false);
+      assert.equal(
+        resolveProxyUrl("https://solver.unrealized.trade", null, {
+          HTTPS_PROXY: proxyUrl,
+          NO_PROXY: "unrealized.trade",
+        }),
+        null,
+      );
+      assert.equal(
+        resolveProxyUrl("https://solver.unrealized.trade", proxyUrl, {
+          NO_PROXY: "unrealized.trade",
+        }),
+        proxyUrl,
+      );
+      assert.equal(
+        resolveProxyUrl("https://solver.unrealized.trade", null, {
+          HTTPS_PROXY: `127.0.0.1:${proxyPort}`,
+        }),
+        proxyUrl,
+      );
+
+      // Malformed proxy URL must never echo credentials in error output
+      const badProxyInspect = await inspectLiveTlsSpkiSha256(mock.httpsUrl, {
+        proxyUrl: "http://proxyuser:secret_bad_pw_777@[invalid-host",
+      });
+      assert.equal(badProxyInspect.spkiSha256, null);
+      assert.match(badProxyInspect.error, /Invalid proxy URL/i);
+      assert.equal(badProxyInspect.error.includes("secret_bad_pw_777"), false);
+
+      const badCliProxy = await runCli([
+        "--code",
+        INVITE_CODE,
+        "--via-proxy",
+        "http://proxyuser:secret_bad_pw_777@[invalid-host",
+        "--dry",
+        "--json",
+      ]);
+      assert.notEqual(badCliProxy.code, 0);
+      assert.match(JSON.parse(badCliProxy.stdout).error, /Invalid --via-proxy URL/i);
+      assert.equal(`${badCliProxy.stdout}\n${badCliProxy.stderr}`.includes("secret_bad_pw_777"), false);
+
+      // 2. Direct inspectLiveTlsSpkiSha256 via explicit proxy + Proxy-Authorization header
+      rejectWithStatus = 403;
+      const denied = await inspectLiveTlsSpkiSha256(mock.httpsUrl, { proxyUrl: authedProxyUrl });
+      assert.equal(denied.spkiSha256, null);
+      assert.equal(denied.viaProxy, true);
+      assert.match(denied.error, /Proxy CONNECT.*failed with HTTP 403/);
+      assert.equal(
+        connectRequests[connectRequests.length - 1].proxyAuth,
+        `Basic ${Buffer.from("proxyuser:secret_proxy_pass_99").toString("base64")}`,
+      );
+
+      // 3. End-to-end CLI subprocess with --via-proxy against local CONNECT proxy + HTTPS TDX server
+      rejectWithStatus = null;
+      connectRequests.length = 0;
+      mock.reset();
+      mock.state.attestationMode = "valid-tdx";
+
+      const viaProxyRes = await runCli(
+        [
+          "--code",
+          INVITE_CODE,
+          "--solver",
+          mock.httpsUrl,
+          "--via-proxy",
+          authedProxyUrl,
+          "--key-dir",
+          join(tmpRoot, "via-proxy-ok"),
+          "--dry",
+          "--json",
+        ],
+        {
+          NODE_EXTRA_CA_CERTS: mock.certPath,
+          BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT: mock.dcapRootFingerprint256,
+        },
+      );
+      assert.equal(viaProxyRes.code, 0, `stdout=${viaProxyRes.stdout} stderr=${viaProxyRes.stderr}`);
+      const viaOut = JSON.parse(viaProxyRes.stdout);
+      assert.equal(viaOut.ok, true);
+      assert.equal(viaOut.attestation.clientVerifiedQuote, true);
+      assert.equal(viaOut.attestation.tlsCertMatchesReportData, true);
+      assert.equal(viaOut.attestation.tlsViaProxy, true);
+      assert.equal(viaOut.attestation.liveTlsSpkiSha256, mock.certSpkiSha256);
+      assert.equal(connectRequests.length, 1);
+      assert.equal(connectRequests[0].url, `127.0.0.1:${mock.httpsPort}`);
+      assert.equal(`${viaProxyRes.stdout}\n${viaProxyRes.stderr}`.includes("secret_proxy_pass_99"), false);
+
+      // 4. End-to-end CLI subprocess via schemeless HTTPS_PROXY env var (and fail-closed on non-200)
+      connectRequests.length = 0;
+      const envProxyRes = await runCli(
+        [
+          "--code",
+          INVITE_CODE,
+          "--solver",
+          mock.httpsUrl,
+          "--key-dir",
+          join(tmpRoot, "env-proxy-ok"),
+          "--dry",
+          "--json",
+        ],
+        {
+          NODE_EXTRA_CA_CERTS: mock.certPath,
+          BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT: mock.dcapRootFingerprint256,
+          HTTPS_PROXY: `127.0.0.1:${proxyPort}`,
+        },
+      );
+      assert.equal(envProxyRes.code, 0, `stdout=${envProxyRes.stdout} stderr=${envProxyRes.stderr}`);
+      assert.equal(JSON.parse(envProxyRes.stdout).attestation.tlsViaProxy, true);
+      assert.equal(connectRequests.length, 1);
+
+      rejectWithStatus = 502;
+      const proxyFailRes = await runCli(
+        [
+          "--code",
+          INVITE_CODE,
+          "--solver",
+          mock.httpsUrl,
+          "--via-proxy",
+          authedProxyUrl,
+          "--key-dir",
+          join(tmpRoot, "proxy-fail"),
+          "--dry",
+          "--json",
+        ],
+        {
+          NODE_EXTRA_CA_CERTS: mock.certPath,
+          BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT: mock.dcapRootFingerprint256,
+        },
+      );
+      assert.notEqual(proxyFailRes.code, 0);
+      const proxyFailOut = JSON.parse(proxyFailRes.stdout);
+      assert.match(proxyFailOut.error, /Proxy CONNECT.*502/);
+      assert.equal(`${proxyFailRes.stdout}\n${proxyFailRes.stderr}`.includes("secret_proxy_pass_99"), false);
+
+      // 5. Symlink-safe CLI direct execution
+      const symlinkPath = join(tmpRoot, "blindfill-symlink-cli.mjs");
+      symlinkSync(CLI_PATH, symlinkPath);
+      const symlinkRes = await new Promise((resolve) => {
+        const child = spawn(process.execPath, [symlinkPath, "--help"], { stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (c) => {
+          stdout += c.toString("utf8");
+        });
+        child.stderr.on("data", (c) => {
+          stderr += c.toString("utf8");
+        });
+        child.on("close", (code) => resolve({ code, stdout, stderr }));
+      });
+      assert.equal(symlinkRes.code, 0, `symlink stderr=${symlinkRes.stderr}`);
+      assert.match(symlinkRes.stdout, /Usage:/);
+    } finally {
+      await new Promise((resolve) => proxyServer.close(resolve));
+    }
   });
 });

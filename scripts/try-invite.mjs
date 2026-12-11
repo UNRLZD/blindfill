@@ -1,14 +1,30 @@
 #!/usr/bin/env node
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { verifyRawTdxQuoteV4 } from "./tdx-quote-verify.mjs";
 
 const DEFAULT_SOLVER_URL = "https://solver.unrealized.trade";
 const PINNED_TDX_MRTD =
   "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70";
+const PINNED_TDX_RTMR3 =
+  "fe495087e07ad3a024e60f2757b9b0f3f8398c0d713a78f17453b580cd412498086a869e8ae0c9a84e0ba0459c4eac90";
+const PINNED_TDX_COMPOSE_HASH =
+  "7f65bf4a01c481c4d9b6ead187558426aa8a2c76f1eae176752d8f0285b73ba2";
+const DEMO_ROOT_MIN_WALLET_INDEX = 1000;
+const MAX_FRESH_WALLET_PROBES = 20;
+const SOLANA_SPL_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const SOLANA_SPL_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const DEFAULT_PUBLIC_RPCS = {
+  solana: ["https://api.mainnet-beta.solana.com", "https://solana-rpc.publicnode.com"],
+  base: ["https://base-rpc.publicnode.com", "https://mainnet.base.org"],
+  robinhood: ["https://rpc.mainnet.chain.robinhood.com", "https://robinhood-rpc.publicnode.com"],
+  near: ["https://free.rpc.fastnear.com", "https://near.drpc.org"],
+};
 const FAR_USDC = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
 const SUPPORTED_CHAINS = new Set(["solana", "base", "robinhood", "near"]);
 const PREFERRED_SYMBOL = {
@@ -36,6 +52,7 @@ const SOLANA_PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 const MAX_PUMP_UVA_RENT_LAMPORTS = 1_346_200n;
 
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
+const HEX_96_RE = /^[0-9a-f]{96}$/i;
 const EVM_ADDR_RE = /^0x[0-9a-f]{40}$/i;
 const SERVER_ROOT_HEX_RE = /^(?:[0-9a-f]{64}|[0-9a-f]{128})$/i;
 const SDK_DIST_PATH = join(import.meta.dirname, "..", "packages", "sdk", "dist", "index.mjs");
@@ -49,6 +66,10 @@ Options:
   --chain <chain>            solana | base | robinhood | near (default: solana)
   --usd <amount>             Buy size in USD, 0.25 to 5 (default: 1)
   --solver <url>             Solver base URL (default: ${DEFAULT_SOLVER_URL})
+  --mrtd <hex>               Override pinned 96-char Intel TDX MRTD hex
+  --rtmr3 <hex>              Override pinned 96-char Intel TDX hardware RTMR3 hex
+  --compose-hash <hex>       Override pinned 64-char Phala dstack composeHash hex
+  --via-proxy <url>          HTTP/HTTPS proxy URL for TLS peer cert CONNECT tunnel
   --dry                      Verify attestation, login, quote, and payload only (0 spend)
   --buy-only                 Stop after buy fill without selling back to intents.far
   --json                     Emit single JSON object on stdout; logs go to stderr
@@ -60,7 +81,8 @@ Options:
 Environment:
   BLINDFILL_INVITE_CODE      Invite code (alternative to --code)
   BLINDFILL_DEMO_ROOT        Optional 64- or 128-char hex root from browser session for live trades
-                             on an already-bound invite (env var only; never accepted as a CLI flag)`;
+                             on an already-bound invite (env var only; never accepted as a CLI flag)
+  HTTPS_PROXY / https_proxy  Optional proxy URL for TLS peer cert CONNECT tunnel (honors NO_PROXY)`;
 
 class CliUsageError extends Error {
   constructor(message) {
@@ -76,6 +98,10 @@ function parseArgs(argv, env) {
     chain: "solana",
     usd: 1,
     solver: DEFAULT_SOLVER_URL,
+    mrtd: PINNED_TDX_MRTD,
+    rtmr3: PINNED_TDX_RTMR3,
+    composeHash: PINNED_TDX_COMPOSE_HASH,
+    viaProxy: null,
     dry: false,
     buyOnly: false,
     json: false,
@@ -85,7 +111,17 @@ function parseArgs(argv, env) {
     help: false,
   };
 
-  const valueFlags = new Set(["--code", "--chain", "--usd", "--solver", "--key-dir"]);
+  const valueFlags = new Set([
+    "--code",
+    "--chain",
+    "--usd",
+    "--solver",
+    "--mrtd",
+    "--rtmr3",
+    "--compose-hash",
+    "--via-proxy",
+    "--key-dir",
+  ]);
   let i = 0;
   while (i < argv.length) {
     const raw = argv[i];
@@ -153,6 +189,14 @@ function parseArgs(argv, env) {
       opts.usd = Number(val);
     } else if (flag === "--solver") {
       opts.solver = val.trim();
+    } else if (flag === "--mrtd") {
+      opts.mrtd = val.replace(/^0x/i, "").trim().toLowerCase();
+    } else if (flag === "--rtmr3") {
+      opts.rtmr3 = val.replace(/^0x/i, "").trim().toLowerCase();
+    } else if (flag === "--compose-hash") {
+      opts.composeHash = val.replace(/^0x/i, "").trim().toLowerCase();
+    } else if (flag === "--via-proxy") {
+      opts.viaProxy = normalizeProxyUrlString(val);
     } else if (flag === "--key-dir") {
       opts.keyDir = val.trim();
     }
@@ -189,6 +233,27 @@ function parseArgs(argv, env) {
     throw new CliUsageError(`Unsupported --solver protocol: ${parsedSolver.protocol}`);
   }
   opts.solver = parsedSolver.toString().replace(/\/+$/, "");
+
+  if (!HEX_96_RE.test(opts.mrtd)) {
+    throw new CliUsageError("Invalid --mrtd value (expected 96-char hex string)");
+  }
+  if (!HEX_96_RE.test(opts.rtmr3)) {
+    throw new CliUsageError("Invalid --rtmr3 value (expected 96-char hex string)");
+  }
+  if (!HEX_64_RE.test(opts.composeHash)) {
+    throw new CliUsageError("Invalid --compose-hash value (expected 64-char hex string)");
+  }
+  if (opts.viaProxy !== null) {
+    let parsedProxy;
+    try {
+      parsedProxy = new URL(opts.viaProxy);
+    } catch {
+      throw new CliUsageError("Invalid --via-proxy URL (expected http:// or https:// proxy host[:port])");
+    }
+    if (parsedProxy.protocol !== "http:" && parsedProxy.protocol !== "https:") {
+      throw new CliUsageError(`Unsupported --via-proxy protocol: ${parsedProxy.protocol}`);
+    }
+  }
 
   if (!opts.keyDir) {
     throw new CliUsageError("--key-dir must be a non-empty directory path");
@@ -272,11 +337,197 @@ async function fetchJson(url, init = {}, timeoutMs = 15_000) {
   return data;
 }
 
-async function inspectLiveTlsSpkiSha256(solverUrl) {
+function isLoopbackHost(hostname) {
+  const h = String(hostname ?? "").replace(/^\[|\]$/g, "").toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1";
+}
+
+function shouldBypassProxy(hostname, noProxyValue) {
+  if (typeof noProxyValue !== "string" || !noProxyValue.trim()) return false;
+  const target = String(hostname ?? "").replace(/^\[|\]$/g, "").toLowerCase();
+  const entries = noProxyValue
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  for (const rawEntry of entries) {
+    if (rawEntry === "*") return true;
+    const entry = rawEntry.startsWith("[")
+      ? rawEntry.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1")
+      : rawEntry.replace(/:\d+$/, "");
+    if (!entry) continue;
+    if (entry.startsWith(".")) {
+      const suffix = entry.slice(1);
+      if (target === suffix || target.endsWith(entry)) return true;
+    } else if (target === entry || target.endsWith(`.${entry}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeProxyUrlString(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  return trimmed;
+}
+
+function resolveProxyUrl(targetUrl, explicitProxyUrl = null, env = process.env) {
+  if (explicitProxyUrl) return normalizeProxyUrlString(explicitProxyUrl);
+  const parsedTarget = new URL(targetUrl);
+  const envProxy =
+    (typeof env.HTTPS_PROXY === "string" && env.HTTPS_PROXY.trim()) ||
+    (typeof env.https_proxy === "string" && env.https_proxy.trim()) ||
+    "";
+  if (!envProxy) return null;
+  const noProxy =
+    (typeof env.NO_PROXY === "string" && env.NO_PROXY) ||
+    (typeof env.no_proxy === "string" && env.no_proxy) ||
+    "";
+  if (shouldBypassProxy(parsedTarget.hostname, noProxy)) {
+    return null;
+  }
+  return normalizeProxyUrlString(envProxy);
+}
+
+async function openHttpConnectTunnel(proxyUrlStr, targetHost, targetPort, timeoutMs = 10_000) {
+  const normalizedProxy = normalizeProxyUrlString(proxyUrlStr);
+  let parsedProxy;
+  try {
+    parsedProxy = new URL(normalizedProxy);
+  } catch {
+    throw new Error("Invalid proxy URL (expected http:// or https:// proxy host[:port])");
+  }
+  if (parsedProxy.protocol !== "http:" && parsedProxy.protocol !== "https:") {
+    throw new Error(`Unsupported proxy protocol: ${parsedProxy.protocol}`);
+  }
+
+  const proxyHost = parsedProxy.hostname;
+  const proxyPort = parsedProxy.port
+    ? Number(parsedProxy.port)
+    : parsedProxy.protocol === "https:"
+      ? 443
+      : 80;
+  const connectHost = targetHost.includes(":") && !targetHost.startsWith("[") ? `[${targetHost}]` : targetHost;
+  const authority = `${connectHost}:${targetPort}`;
+
+  const headerLines = [`CONNECT ${authority} HTTP/1.1`, `Host: ${authority}`];
+  if (parsedProxy.username || parsedProxy.password) {
+    const creds = `${decodeURIComponent(parsedProxy.username)}:${decodeURIComponent(parsedProxy.password)}`;
+    headerLines.push(`Proxy-Authorization: Basic ${Buffer.from(creds, "utf8").toString("base64")}`);
+  }
+  const connectReq = `${headerLines.join("\r\n")}\r\n\r\n`;
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    const chunks = [];
+    let totalBytes = 0;
+    const MAX_HEADER_BYTES = 16_384;
+
+    const sock =
+      parsedProxy.protocol === "https:"
+        ? tls.connect({
+            host: proxyHost,
+            port: proxyPort,
+            ...(net.isIP(proxyHost) === 0 ? { servername: proxyHost } : {}),
+            checkServerIdentity: (_h, cert) => tls.checkServerIdentity(proxyHost, cert),
+            rejectUnauthorized: true,
+          })
+        : net.connect({ host: proxyHost, port: proxyPort });
+
+    const cleanupListeners = () => {
+      sock.off("connect", onConnect);
+      sock.off("secureConnect", onConnect);
+      sock.off("data", onData);
+      sock.off("error", onError);
+      sock.off("end", onCloseBeforeDone);
+      sock.off("close", onCloseBeforeDone);
+      sock.off("timeout", onTimeout);
+      sock.setTimeout(0);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      sock.destroy();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    const onConnect = () => {
+      sock.write(connectReq);
+    };
+
+    const onData = (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_HEADER_BYTES) {
+        fail(new Error("Proxy CONNECT response headers exceeded 16 KiB limit"));
+        return;
+      }
+      chunks.push(chunk);
+      const buf = Buffer.concat(chunks);
+      const sepIdx = buf.indexOf("\r\n\r\n");
+      if (sepIdx === -1) return;
+
+      const headerStr = buf.subarray(0, sepIdx).toString("latin1");
+      const remainder = buf.subarray(sepIdx + 4);
+      const statusLine = headerStr.split("\r\n")[0] ?? "";
+      const match = /^HTTP\/1\.[01]\s+(\d{3})(?:\s+(.*))?$/i.exec(statusLine);
+      if (!match) {
+        fail(new Error(`Malformed proxy CONNECT response: "${statusLine.slice(0, 120)}"`));
+        return;
+      }
+      const statusCode = Number(match[1]);
+      if (statusCode !== 200) {
+        fail(new Error(`Proxy CONNECT to ${authority} failed with HTTP ${statusCode} ${(match[2] ?? "").trim()}`.trim()));
+        return;
+      }
+
+      settled = true;
+      cleanupListeners();
+      if (remainder.length > 0) {
+        sock.unshift(remainder);
+      }
+      resolve(sock);
+    };
+
+    const onError = (err) => fail(new Error(`Proxy CONNECT error: ${err.message}`));
+    const onCloseBeforeDone = () => fail(new Error("Proxy closed connection before completing HTTP CONNECT"));
+    const onTimeout = () => fail(new Error("Proxy CONNECT tunnel timed out"));
+
+    sock.setTimeout(timeoutMs);
+    sock.on(parsedProxy.protocol === "https:" ? "secureConnect" : "connect", onConnect);
+    sock.on("data", onData);
+    sock.on("error", onError);
+    sock.on("end", onCloseBeforeDone);
+    sock.on("close", onCloseBeforeDone);
+    sock.on("timeout", onTimeout);
+  });
+}
+
+async function inspectLiveTlsSpkiSha256(solverUrl, options = {}) {
   const parsed = new URL(solverUrl);
-  if (parsed.protocol !== "https:") return { spkiSha256: null, error: null };
+  if (parsed.protocol !== "https:") return { spkiSha256: null, error: null, viaProxy: false };
   const host = parsed.hostname;
   const port = parsed.port ? Number(parsed.port) : 443;
+  const timeoutMs = options.timeoutMs ?? 10_000;
+  const proxyUrl = resolveProxyUrl(solverUrl, options.proxyUrl ?? null, options.env ?? process.env);
+
+  let tunnelSocket = null;
+  if (proxyUrl) {
+    try {
+      tunnelSocket = await openHttpConnectTunnel(proxyUrl, host, port, timeoutMs);
+    } catch (err) {
+      return {
+        spkiSha256: null,
+        error: err instanceof Error ? err.message : String(err),
+        viaProxy: true,
+      };
+    }
+  }
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -286,42 +537,272 @@ async function inspectLiveTlsSpkiSha256(solverUrl) {
       resolve(result);
     };
 
-    const socket = tls.connect(
-      {
-        host,
-        port,
-        servername: host,
-        rejectUnauthorized: true,
-      },
-      () => {
-        try {
-          const peer = socket.getPeerCertificate(false);
-          socket.end();
-          if (!peer || !peer.raw || peer.raw.length === 0) {
-            finish({ spkiSha256: null, error: "Empty peer TLS certificate" });
-            return;
-          }
-          const cert = new X509Certificate(peer.raw);
-          const spkiDer = cert.publicKey.export({ type: "spki", format: "der" });
-          const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
-          finish({ spkiSha256, error: null });
-        } catch (err) {
-          socket.destroy();
-          finish({ spkiSha256: null, error: err instanceof Error ? err.message : String(err) });
+    const tlsOpts = tunnelSocket
+      ? {
+          socket: tunnelSocket,
+          ...(net.isIP(host) === 0 ? { servername: host } : {}),
+          checkServerIdentity: (_h, cert) => tls.checkServerIdentity(host, cert),
+          rejectUnauthorized: true,
         }
-      },
-    );
+      : {
+          host,
+          port,
+          ...(net.isIP(host) === 0 ? { servername: host } : {}),
+          checkServerIdentity: (_h, cert) => tls.checkServerIdentity(host, cert),
+          rejectUnauthorized: true,
+        };
 
-    socket.setTimeout(10_000, () => {
+    const socket = tls.connect(tlsOpts, () => {
+      try {
+        const peer = socket.getPeerCertificate(false);
+        socket.end();
+        if (!peer || !peer.raw || peer.raw.length === 0) {
+          finish({ spkiSha256: null, error: "Empty peer TLS certificate", viaProxy: Boolean(proxyUrl) });
+          return;
+        }
+        const cert = new X509Certificate(peer.raw);
+        const spkiDer = cert.publicKey.export({ type: "spki", format: "der" });
+        const spkiSha256 = createHash("sha256").update(spkiDer).digest("hex");
+        finish({ spkiSha256, error: null, viaProxy: Boolean(proxyUrl) });
+      } catch (err) {
+        socket.destroy();
+        finish({
+          spkiSha256: null,
+          error: err instanceof Error ? err.message : String(err),
+          viaProxy: Boolean(proxyUrl),
+        });
+      }
+    });
+
+    socket.setTimeout(timeoutMs, () => {
       socket.destroy();
-      finish({ spkiSha256: null, error: "TLS peer certificate inspection timed out" });
+      finish({
+        spkiSha256: null,
+        error: "TLS peer certificate inspection timed out",
+        viaProxy: Boolean(proxyUrl),
+      });
     });
 
     socket.on("error", (err) => {
       socket.destroy();
-      finish({ spkiSha256: null, error: err instanceof Error ? err.message : String(err) });
+      finish({
+        spkiSha256: null,
+        error: err instanceof Error ? err.message : String(err),
+        viaProxy: Boolean(proxyUrl),
+      });
     });
   });
+}
+
+function computeExpectedReportDataHex(tlsSpkiSha256, solverFarId, chainAddresses) {
+  if (
+    typeof tlsSpkiSha256 !== "string" ||
+    !HEX_64_RE.test(tlsSpkiSha256.trim()) ||
+    typeof solverFarId !== "string" ||
+    !HEX_64_RE.test(solverFarId.trim()) ||
+    !chainAddresses ||
+    typeof chainAddresses !== "object"
+  ) {
+    return null;
+  }
+  const canonicalAddrs = ["near", "solana", "base", "robinhood"]
+    .map((c) => `${c}:${chainAddresses[c] ?? ""}`)
+    .join("|");
+  const digest = createHash("sha256")
+    .update(tlsSpkiSha256.trim().toLowerCase(), "utf8")
+    .update(solverFarId.trim(), "utf8")
+    .update(canonicalAddrs, "utf8")
+    .digest("hex");
+  return `${digest}${"00".repeat(32)}`;
+}
+
+function resolveRpcUrls(chain, env = process.env) {
+  const envKey = `BLINDFILL_RPC_${chain.toUpperCase()}`;
+  const override = typeof env[envKey] === "string" ? env[envKey].trim() : "";
+  if (override) {
+    return override
+      .split(",")
+      .map((u) => u.trim())
+      .filter(Boolean);
+  }
+  return DEFAULT_PUBLIC_RPCS[chain] ?? [];
+}
+
+async function jsonRpcPost(url, method, params, fetchFn, timeoutMs) {
+  const res = await fetchFn(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} from ${url}`);
+  }
+  const data = await res.json();
+  if (!data || typeof data !== "object") {
+    throw new Error(`Malformed JSON-RPC response from ${url}`);
+  }
+  return data;
+}
+
+async function probeWalletIsFresh(chain, address, options = {}) {
+  const rpcUrls = options.rpcUrls ?? resolveRpcUrls(chain, options.env ?? process.env);
+  const fetchFn = options.fetchFn ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 8_000;
+
+  if (!Array.isArray(rpcUrls) || rpcUrls.length === 0) {
+    throw new Error(`No public RPC endpoints configured for chain "${chain}"`);
+  }
+
+  let lastErr = null;
+  for (const url of rpcUrls) {
+    try {
+      if (chain === "solana") {
+        const [sigRes, balRes, splRes, spl22Res] = await Promise.all([
+          jsonRpcPost(url, "getSignaturesForAddress", [address, { limit: 1, commitment: "confirmed" }], fetchFn, timeoutMs),
+          jsonRpcPost(url, "getBalance", [address, { commitment: "confirmed" }], fetchFn, timeoutMs),
+          jsonRpcPost(
+            url,
+            "getTokenAccountsByOwner",
+            [address, { programId: SOLANA_SPL_PROGRAM }, { encoding: "base64", commitment: "confirmed" }],
+            fetchFn,
+            timeoutMs,
+          ),
+          jsonRpcPost(
+            url,
+            "getTokenAccountsByOwner",
+            [address, { programId: SOLANA_SPL_2022_PROGRAM }, { encoding: "base64", commitment: "confirmed" }],
+            fetchFn,
+            timeoutMs,
+          ),
+        ]);
+        if (sigRes.error) throw new Error(`Solana getSignaturesForAddress error: ${JSON.stringify(sigRes.error)}`);
+        if (balRes.error) throw new Error(`Solana getBalance error: ${JSON.stringify(balRes.error)}`);
+        if (splRes.error) throw new Error(`Solana SPL getTokenAccountsByOwner error: ${JSON.stringify(splRes.error)}`);
+        if (spl22Res.error) throw new Error(`Solana Token-2022 getTokenAccountsByOwner error: ${JSON.stringify(spl22Res.error)}`);
+        if (
+          !Array.isArray(sigRes.result) ||
+          typeof balRes.result?.value !== "number" ||
+          !Array.isArray(splRes.result?.value) ||
+          !Array.isArray(spl22Res.result?.value)
+        ) {
+          throw new Error("Malformed Solana RPC response");
+        }
+        const splAccountCount = splRes.result.value.length + spl22Res.result.value.length;
+        const fresh = sigRes.result.length === 0 && balRes.result.value === 0 && splAccountCount === 0;
+        return {
+          fresh,
+          reason: fresh
+            ? "zero-history"
+            : `sigs=${sigRes.result.length},lamports=${balRes.result.value},splAccounts=${splAccountCount}`,
+          rpcUrl: url,
+        };
+      }
+
+      if (chain === "base" || chain === "robinhood") {
+        const assetAddr = typeof options.assetAddr === "string" ? options.assetAddr.trim() : "";
+        const checkErc20 = EVM_ADDR_RE.test(assetAddr);
+        const evmCalls = [
+          jsonRpcPost(url, "eth_getTransactionCount", [address, "latest"], fetchFn, timeoutMs),
+          jsonRpcPost(url, "eth_getBalance", [address, "latest"], fetchFn, timeoutMs),
+        ];
+        if (checkErc20) {
+          const balCallData = `0x70a08231${address.replace(/^0x/i, "").toLowerCase().padStart(64, "0")}`;
+          evmCalls.push(jsonRpcPost(url, "eth_call", [{ to: assetAddr, data: balCallData }, "latest"], fetchFn, timeoutMs));
+        }
+        const [nonceRes, balRes, erc20Res] = await Promise.all(evmCalls);
+        if (nonceRes.error) throw new Error(`EVM eth_getTransactionCount error: ${JSON.stringify(nonceRes.error)}`);
+        if (balRes.error) throw new Error(`EVM eth_getBalance error: ${JSON.stringify(balRes.error)}`);
+        if (
+          typeof nonceRes.result !== "string" ||
+          !/^0x[0-9a-f]+$/i.test(nonceRes.result) ||
+          typeof balRes.result !== "string" ||
+          !/^0x[0-9a-f]+$/i.test(balRes.result)
+        ) {
+          throw new Error("Malformed EVM RPC response");
+        }
+        let erc20Bal = 0n;
+        if (checkErc20) {
+          if (erc20Res.error) throw new Error(`EVM ERC-20 balanceOf eth_call error: ${JSON.stringify(erc20Res.error)}`);
+          if (typeof erc20Res.result !== "string" || !/^0x[0-9a-f]*$/i.test(erc20Res.result)) {
+            throw new Error("Malformed EVM ERC-20 balanceOf response");
+          }
+          erc20Bal = erc20Res.result === "0x" ? 0n : BigInt(erc20Res.result);
+        }
+        const nonce = BigInt(nonceRes.result);
+        const balance = BigInt(balRes.result);
+        const fresh = nonce === 0n && balance === 0n && erc20Bal === 0n;
+        return {
+          fresh,
+          reason: fresh ? "zero-history" : `nonce=${nonce},wei=${balance},erc20=${erc20Bal}`,
+          rpcUrl: url,
+        };
+      }
+
+      if (chain === "near") {
+        const viewRes = await jsonRpcPost(
+          url,
+          "query",
+          { request_type: "view_account", finality: "final", account_id: address },
+          fetchFn,
+          timeoutMs,
+        );
+        if (viewRes.error) {
+          if (viewRes.error?.cause?.name === "UNKNOWN_ACCOUNT") {
+            return { fresh: true, reason: "UNKNOWN_ACCOUNT", rpcUrl: url };
+          }
+          throw new Error(`NEAR view_account error: ${JSON.stringify(viewRes.error)}`);
+        }
+        if (viewRes.result && typeof viewRes.result === "object") {
+          return {
+            fresh: false,
+            reason: `account-exists(amount=${viewRes.result.amount ?? "unknown"})`,
+            rpcUrl: url,
+          };
+        }
+        throw new Error("Malformed NEAR RPC response");
+      }
+
+      throw new Error(`Unsupported chain for fresh wallet probe: ${chain}`);
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  throw new Error(
+    `Fresh wallet RPC probe failed for ${chain} address ${address}: ${lastErr?.message ?? "unknown error"}`,
+  );
+}
+
+async function selectFreshWallet({
+  sdk,
+  rootBytes,
+  chain,
+  startIndex,
+  maxProbes = MAX_FRESH_WALLET_PROBES,
+  probeFn = probeWalletIsFresh,
+  probeOptions = {},
+}) {
+  let idx = startIndex;
+  const skippedIndices = [];
+  for (let attempt = 0; attempt < maxProbes; attempt++) {
+    const candidate = sdk.deriveFreshWallet(rootBytes, chain, idx);
+    const probe = await probeFn(chain, candidate.address, probeOptions);
+    if (probe.fresh) {
+      return {
+        wallet: candidate,
+        walletIndex: idx,
+        skippedCount: skippedIndices.length,
+        skippedIndices,
+        probe,
+      };
+    }
+    skippedIndices.push(idx);
+    idx += 1;
+  }
+  throw new Error(
+    `Refusing live trade: all ${maxProbes} candidate ${chain} wallets starting at walletIndex=${startIndex} already have on-chain history or balance (probed ${startIndex}..${startIndex + maxProbes - 1})`,
+  );
 }
 
 function saveKeyState(keyFile, state) {
@@ -354,17 +835,19 @@ function loadOrCreateDeviceKey(keyDir, inviteCode, envDemoRootHex = null) {
           raw.walletIndex >= 0
         ) {
           chmodSync(keyFile, 0o600);
+          const bumpedIndex = Math.max(raw.walletIndex, DEMO_ROOT_MIN_WALLET_INDEX);
+          const needsBump = bumpedIndex !== raw.walletIndex;
           return {
             keyFile,
             created: false,
-            updated: false,
-            pendingPersist: false,
+            updated: needsBump,
+            pendingPersist: needsBump,
             state: {
               version: 1,
               deviceRootHex: normalizedRoot,
-              walletIndex: raw.walletIndex,
+              walletIndex: bumpedIndex,
               createdAt: typeof raw.createdAt === "string" ? raw.createdAt : nowIso,
-              updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : nowIso,
+              updatedAt: needsBump ? nowIso : typeof raw.updatedAt === "string" ? raw.updatedAt : nowIso,
             },
           };
         }
@@ -380,7 +863,7 @@ function loadOrCreateDeviceKey(keyDir, inviteCode, envDemoRootHex = null) {
         state: {
           version: 1,
           deviceRootHex: normalizedRoot,
-          walletIndex: 0,
+          walletIndex: DEMO_ROOT_MIN_WALLET_INDEX,
           createdAt: nowIso,
           updatedAt: nowIso,
         },
@@ -389,7 +872,7 @@ function loadOrCreateDeviceKey(keyDir, inviteCode, envDemoRootHex = null) {
     const state = {
       version: 1,
       deviceRootHex: normalizedRoot,
-      walletIndex: 0,
+      walletIndex: DEMO_ROOT_MIN_WALLET_INDEX,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -774,6 +1257,18 @@ async function main() {
   }
 
   secrets.add(opts.code);
+  const activeProxyUrl = resolveProxyUrl(opts.solver, opts.viaProxy, process.env);
+  if (activeProxyUrl) {
+    try {
+      const parsedProxy = new URL(activeProxyUrl);
+      if (parsedProxy.password) {
+        secrets.add(parsedProxy.password);
+        secrets.add(decodeURIComponent(parsedProxy.password));
+      }
+    } catch {
+      // ignore invalid env proxy here; inspectLiveTlsSpkiSha256 handles it
+    }
+  }
   const log = (line) => {
     const safe = redactSecrets(line, secrets);
     if (opts.json) {
@@ -796,28 +1291,94 @@ async function main() {
 
     const [attestation, tlsInspect] = await Promise.all([
       fetchJson(`${opts.solver}/v1/attestation`, { method: "GET" }, 10_000),
-      inspectLiveTlsSpkiSha256(opts.solver),
+      inspectLiveTlsSpkiSha256(opts.solver, { proxyUrl: opts.viaProxy, env: process.env }),
     ]);
 
-    const tdxCheck = sdk.verifyTdxAttestation(attestation, [PINNED_TDX_MRTD]);
-    const mrtdMatchesPinned =
-      typeof attestation.measurementSha384 === "string" &&
-      attestation.measurementSha384.toLowerCase() === PINNED_TDX_MRTD;
+    const parsedSolverUrl = new URL(opts.solver);
+    const testRootFp =
+      isLoopbackHost(parsedSolverUrl.hostname) &&
+      typeof process.env.BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT === "string" &&
+      process.env.BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT.trim()
+        ? process.env.BLINDFILL_TEST_DCAP_ROOT_FINGERPRINT.trim()
+        : null;
+
+    const serverReportedTeeVerified = attestation.teeVerified === true;
+    const composeHashPinned =
+      typeof attestation.composeHash === "string" &&
+      attestation.composeHash.trim().toLowerCase() === opts.composeHash;
+
+    let binaryQuote = null;
+    let binaryQuoteError = null;
+    if (typeof attestation.rawQuoteHex === "string" && attestation.rawQuoteHex.trim().length > 0) {
+      try {
+        binaryQuote = verifyRawTdxQuoteV4(attestation.rawQuoteHex, {
+          expectedMrtd: opts.mrtd,
+          expectedReportData: attestation.reportDataHex ?? undefined,
+          expectedRtmrs: attestation.rtmrs ?? undefined,
+          ...(testRootFp ? { trustedRootFingerprints: [testRootFp] } : {}),
+        });
+      } catch (err) {
+        binaryQuoteError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const clientVerifiedQuote = Boolean(binaryQuote?.verified === true);
+    const intelRootCaVerified = Boolean(binaryQuote?.intelRootCaVerified === true);
+    const rtmr3Pinned = Boolean(binaryQuote && binaryQuote.rtmrs.rtmr3 === opts.rtmr3);
+
+    const tdxCheck = sdk.verifyTdxAttestation(attestation, [opts.mrtd]);
+    const mrtdMatchesPinned = Boolean(
+      binaryQuote
+        ? binaryQuote.mrtd === opts.mrtd
+        : typeof attestation.measurementSha384 === "string" &&
+            attestation.measurementSha384.trim().toLowerCase() === opts.mrtd,
+    );
+
+    const liveBoundReportData = computeExpectedReportDataHex(
+      tlsInspect.spkiSha256,
+      attestation.solverFarId,
+      attestation.chainAddresses,
+    );
+    const reportDataVerified = Boolean(
+      binaryQuote && liveBoundReportData && binaryQuote.reportData === liveBoundReportData,
+    );
     const tlsCertMatchesReportData = Boolean(
-      tlsInspect.spkiSha256 &&
-        attestation.tlsPubkeySha256 &&
-        tlsInspect.spkiSha256.toLowerCase() === attestation.tlsPubkeySha256.toLowerCase(),
+      reportDataVerified &&
+        typeof attestation.tlsPubkeySha256 === "string" &&
+        tlsInspect.spkiSha256 &&
+        tlsInspect.spkiSha256.toLowerCase() === attestation.tlsPubkeySha256.trim().toLowerCase(),
     );
 
     if (!opts.allowNonTee) {
-      if (attestation.mode !== "phase2-intel-tdx" || attestation.teeVerified !== true) {
+      if (attestation.mode !== "phase2-intel-tdx" || !serverReportedTeeVerified) {
         throw new Error(
-          `Refusing non-TEE solver (mode=${attestation.mode ?? "unknown"}, teeVerified=${Boolean(attestation.teeVerified)}). Pass --allow-non-tee for local dev/tests.`,
+          `Refusing non-TEE solver (mode=${attestation.mode ?? "unknown"}, serverReportedTeeVerified=${serverReportedTeeVerified}). Pass --allow-non-tee for local dev/tests.`,
         );
       }
-      if (!mrtdMatchesPinned) {
+      if (
+        typeof attestation.measurementSha384 !== "string" ||
+        attestation.measurementSha384.trim().toLowerCase() !== opts.mrtd
+      ) {
         throw new Error(
-          `Refusing solver with unpinned Intel TDX MRTD (got ${attestation.measurementSha384 ?? "null"}, expected ${PINNED_TDX_MRTD})`,
+          `Refusing solver with unpinned Intel TDX MRTD (got ${attestation.measurementSha384 ?? "null"}, expected ${opts.mrtd})`,
+        );
+      }
+      if (!composeHashPinned) {
+        throw new Error(
+          `Refusing solver with unpinned composeHash (got ${attestation.composeHash ?? "null"}, expected ${opts.composeHash})`,
+        );
+      }
+      if (!clientVerifiedQuote) {
+        throw new Error(
+          `Refusing solver: client-side Intel TDX DCAP Quote v4 verification failed (${binaryQuoteError ?? "missing rawQuoteHex"})`,
+        );
+      }
+      if (!testRootFp && !intelRootCaVerified) {
+        throw new Error("Refusing solver: PCK certificate chain did not terminate at pinned Intel SGX Root CA");
+      }
+      if (!rtmr3Pinned) {
+        throw new Error(
+          `Refusing solver with unpinned Intel TDX RTMR3 (got ${binaryQuote?.rtmrs?.rtmr3 ?? "null"}, expected ${opts.rtmr3})`,
         );
       }
       if (!tdxCheck.ok) {
@@ -837,7 +1398,7 @@ async function main() {
       }
       if (!opts.allowGatewayTls && !tlsCertMatchesReportData) {
         throw new Error(
-          `Refusing solver: live TLS SPKI (${tlsInspect.spkiSha256 ?? "null"}) does not match attested report_data tlsPubkeySha256 (${attestation.tlsPubkeySha256 ?? "null"}). Pass --allow-gateway-tls only if testing a raw Phala TEE Gateway URL.`,
+          `Refusing solver: live TLS SPKI (${tlsInspect.spkiSha256 ?? "null"}) does not match attested binary report_data tlsPubkeySha256 (${attestation.tlsPubkeySha256 ?? "null"}). Pass --allow-gateway-tls only if testing a raw Phala TEE Gateway URL.`,
         );
       }
     }
@@ -845,22 +1406,32 @@ async function main() {
     const rawHex = typeof attestation.rawQuoteHex === "string" ? attestation.rawQuoteHex.replace(/^0x/i, "").trim() : "";
     const attestationSummary = {
       mode: attestation.mode ?? "unknown",
-      teeVerified: Boolean(attestation.teeVerified),
-      measurementSha384: attestation.measurementSha384 ?? null,
+      serverReportedTeeVerified,
+      clientVerifiedQuote,
+      intelRootCaVerified,
+      rtmr3Pinned,
+      composeHashPinned,
+      measurementSha384: binaryQuote?.mrtd ?? attestation.measurementSha384 ?? null,
+      rtmr3: binaryQuote?.rtmrs?.rtmr3 ?? null,
       mrtdMatchesPinned,
-      reportDataVerified: tdxCheck.ok,
+      reportDataVerified,
       appId: attestation.appId ?? null,
       composeHash: attestation.composeHash ?? null,
       verificationUrl: attestation.verificationUrl ?? null,
       rawQuoteBytes: rawHex.length > 0 ? Math.floor(rawHex.length / 2) : 0,
+      rootCaFingerprint256: binaryQuote?.rootCaFingerprint256 ?? null,
+      pckLeafSubject: binaryQuote?.pckLeafSubject ?? null,
+      pckLeafValidTo: binaryQuote?.pckLeafValidTo ?? null,
       solverFarId: attestation.solverFarId ?? null,
       tlsPubkeySha256: attestation.tlsPubkeySha256 ?? null,
       liveTlsSpkiSha256: tlsInspect.spkiSha256,
       tlsCertMatchesReportData,
+      ...(tlsInspect.viaProxy ? { tlsViaProxy: true } : {}),
+      ...(binaryQuoteError && opts.allowNonTee ? { clientQuoteVerifyError: binaryQuoteError } : {}),
       ...(tlsInspect.error ? { tlsInspectError: tlsInspect.error } : {}),
     };
     log(
-      `      mode=${attestationSummary.mode} teeVerified=${attestationSummary.teeVerified} mrtdPinned=${mrtdMatchesPinned} tlsMatchesReportData=${tlsCertMatchesReportData}`,
+      `      mode=${attestationSummary.mode} clientVerifiedQuote=${clientVerifiedQuote} intelRootCa=${intelRootCaVerified} rtmr3Pinned=${rtmr3Pinned} composeHashPinned=${composeHashPinned} mrtdPinned=${mrtdMatchesPinned} tlsMatchesReportData=${tlsCertMatchesReportData}`,
     );
 
     // Step 2: Persistent Device-Local Key Storage (saved BEFORE calling /v1/demo/login)
@@ -1136,8 +1707,28 @@ async function main() {
     }
 
     // Step 5: Execute Buy + Sell Round-Trip
-    const usedWalletIndex = keyRecord.state.walletIndex;
-    const freshWallet = sdk.deriveFreshWallet(activeRootBytes, opts.chain, usedWalletIndex);
+    let usedWalletIndex = keyRecord.state.walletIndex;
+    let freshWallet;
+    if (!opts.allowNonTee) {
+      const selected = await selectFreshWallet({
+        sdk,
+        rootBytes: activeRootBytes,
+        chain: opts.chain,
+        startIndex: usedWalletIndex,
+        maxProbes: MAX_FRESH_WALLET_PROBES,
+        probeOptions: { assetAddr: token.address },
+      });
+      freshWallet = selected.wallet;
+      usedWalletIndex = selected.walletIndex;
+      if (selected.skippedCount > 0) {
+        log(
+          `      skipped ${selected.skippedCount} previously used ${opts.chain} wallet(s); selected fresh W_${usedWalletIndex}`,
+        );
+      }
+    } else {
+      freshWallet = sdk.deriveFreshWallet(activeRootBytes, opts.chain, usedWalletIndex);
+    }
+
     keyRecord.state.walletIndex = usedWalletIndex + 1;
     keyRecord.state.updatedAt = new Date().toISOString();
     saveKeyState(keyRecord.keyFile, keyRecord.state);
@@ -1293,4 +1884,33 @@ async function main() {
   }
 }
 
-await main();
+export {
+  computeExpectedReportDataHex,
+  DEMO_ROOT_MIN_WALLET_INDEX,
+  inspectLiveTlsSpkiSha256,
+  loadOrCreateDeviceKey,
+  MAX_FRESH_WALLET_PROBES,
+  normalizeProxyUrlString,
+  openHttpConnectTunnel,
+  parseArgs,
+  PINNED_TDX_COMPOSE_HASH,
+  PINNED_TDX_MRTD,
+  PINNED_TDX_RTMR3,
+  probeWalletIsFresh,
+  resolveProxyUrl,
+  selectFreshWallet,
+  shouldBypassProxy,
+};
+
+function isDirectRun() {
+  if (typeof process.argv[1] !== "string" || !process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return pathToFileURL(process.argv[1]).href === import.meta.url;
+  }
+}
+
+if (isDirectRun()) {
+  await main();
+}
