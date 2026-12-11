@@ -10,11 +10,22 @@ import {
   PINNED_TDX_MRTD,
   evaluateLiveAttestation,
   executeStealthSplitBuy,
+  getOrCreateBrowserDemoSeed,
   hexToBytes,
   normalizeCandles,
   normalizeTickers,
+  resolveDemoLoginSession,
   SOLVER_URL,
 } from "./api.js";
+import {
+  AgentCliDock,
+  DOCK_COMPACT_TITLE,
+  DOCK_FOOTER_CAPTION,
+  DOCK_TITLE,
+  MASKED_SECRET_VALUE,
+  buildAgentCliSnippet,
+} from "./components/AgentCliDock.js";
+import { MODE_DESCRIPTIONS, ModeSwitcher } from "./components/ModeSwitcher.js";
 import { NEAR_DOTS_GEOMETRY, parseNearDotsSvg } from "./components/nearDotsGeometry.js";
 import { SdkPreviewTab } from "./components/SdkPreviewTab.js";
 import { ZeroCustodyInspector } from "./components/ZeroCustodyInspector.js";
@@ -580,5 +591,178 @@ describe("BlindFill POC app", () => {
     expect(mcLinked[1]!.close).toBeCloseTo(0.24 * supply, 2);
     expect(mcLinked[1]!.high).toBeCloseTo(0.24 * supply, 2);
     expect(mcLinked[1]!.low).toBeCloseTo(0.18 * supply, 2);
+  });
+
+  it("attaches trimmed inviteCode in memory on DemoAuthSession via resolveDemoLoginSession", async () => {
+    const seed = await getOrCreateBrowserDemoSeed("  UNRLZD-ALPHA-99  ", null);
+    const boundSession = resolveDemoLoginSession(
+      {
+        sessionToken: "tok-1",
+        inviteId: "inv-1",
+        disposableRootHex: "",
+        farAccountId: seed.farAccountId,
+        budgetCapUsd: 10,
+        maxSwapUsd: 2,
+        remainingUsd: 10,
+      },
+      seed,
+      "  UNRLZD-ALPHA-99  ",
+    );
+    expect(boundSession.inviteCode).toBe("UNRLZD-ALPHA-99");
+    expect(boundSession.disposableRootHex).toBe(seed.rootHex);
+
+    const legacyRoot = "cc".repeat(32);
+    const legacySession = resolveDemoLoginSession(
+      {
+        sessionToken: "tok-2",
+        inviteId: "inv-2",
+        disposableRootHex: legacyRoot,
+        farAccountId: "0xlegacy",
+        budgetCapUsd: 10,
+        maxSwapUsd: 2,
+        remainingUsd: 8,
+      },
+      seed,
+      " UNRLZD-LEGACY-01 ",
+    );
+    expect(legacySession.inviteCode).toBe("UNRLZD-LEGACY-01");
+    expect(legacySession.disposableRootHex).toBe(legacyRoot);
+  });
+
+  it("builds all 4 Agent/CLI snippets cleanly with inviteCode interpolation, strict verify/trade separation, and visual masking", () => {
+    const code = "UNRLZD-BETA-42";
+    const root = "ab".repeat(32);
+
+    const agentVerify = buildAgentCliSnippet({
+      target: "agent",
+      scope: "verify",
+      inviteCode: code,
+      disposableRootHex: root,
+    });
+    expect(agentVerify).toContain("Clone https://github.com/UNRLZD/blindfill, run pnpm install && pnpm build, then run:");
+    expect(agentVerify).toContain(`pnpm --silent try -- --code=${code} --dry --json`);
+    expect(agentVerify).toContain("verify a real $1 mainnet quote with $0 spent");
+    expect(agentVerify).not.toContain("BLINDFILL_DEMO_ROOT");
+    expect(agentVerify).not.toContain(root);
+    expect(agentVerify).not.toContain("—");
+
+    const agentTrade = buildAgentCliSnippet({
+      target: "agent",
+      scope: "trade",
+      inviteCode: code,
+      disposableRootHex: root,
+    });
+    expect(agentTrade).toContain(`BLINDFILL_DEMO_ROOT=${root} pnpm --silent try -- --code=${code} --json`);
+    expect(agentTrade).toContain("run a $1 private mainnet buy and reverse sell back to private USDC");
+    expect(agentTrade).not.toContain("--dry");
+    expect(agentTrade).not.toContain("—");
+
+    const cliVerify = buildAgentCliSnippet({
+      target: "cli",
+      scope: "verify",
+      inviteCode: code,
+      disposableRootHex: root,
+    });
+    expect(cliVerify).toBe(
+      [
+        "git clone https://github.com/UNRLZD/blindfill.git && cd blindfill",
+        "pnpm install && pnpm build",
+        `pnpm --silent try -- --code=${code} --dry --json`,
+      ].join("\n"),
+    );
+    expect(cliVerify).not.toContain("BLINDFILL_DEMO_ROOT");
+    expect(cliVerify).not.toContain(root);
+
+    const cliTrade = buildAgentCliSnippet({
+      target: "cli",
+      scope: "trade",
+      inviteCode: code,
+      disposableRootHex: root,
+    });
+    expect(cliTrade).toBe(
+      [
+        "git clone https://github.com/UNRLZD/blindfill.git && cd blindfill",
+        "pnpm install && pnpm build",
+        `BLINDFILL_DEMO_ROOT=${root} pnpm --silent try -- --code=${code} --json`,
+      ].join("\n"),
+    );
+
+    // Masked visual rendering hides live secrets while preserving copyable unmasked snippets
+    const maskedTrade = buildAgentCliSnippet({
+      target: "cli",
+      scope: "trade",
+      inviteCode: code,
+      disposableRootHex: root,
+      maskSecrets: true,
+    });
+    expect(maskedTrade).toContain(`BLINDFILL_DEMO_ROOT=${MASKED_SECRET_VALUE}`);
+    expect(maskedTrade).toContain(`--code=${MASKED_SECRET_VALUE}`);
+    expect(maskedTrade).not.toContain(root);
+    expect(maskedTrade).not.toContain(code);
+
+    const maskedVerify = buildAgentCliSnippet({
+      target: "agent",
+      scope: "verify",
+      inviteCode: code,
+      disposableRootHex: root,
+      maskSecrets: true,
+    });
+    expect(maskedVerify).toContain(`--code=${MASKED_SECRET_VALUE} --dry --json`);
+    expect(maskedVerify).not.toContain(code);
+    expect(maskedVerify).not.toContain("BLINDFILL_DEMO_ROOT");
+
+    // Placeholders remain readable and shell-safe (no < > redirection) when credentials are omitted
+    const placeholderTrade = buildAgentCliSnippet({
+      target: "cli",
+      scope: "trade",
+      maskSecrets: true,
+    });
+    expect(placeholderTrade).toContain("BLINDFILL_DEMO_ROOT=YOUR_DEMO_ROOT_HEX");
+    expect(placeholderTrade).toContain("--code=YOUR_INVITE_CODE");
+    expect(placeholderTrade).not.toContain("<");
+    expect(placeholderTrade).not.toContain(">");
+
+    // Leading-dash values are single-quoted and never parsed as standalone flags
+    const dashCode = buildAgentCliSnippet({
+      target: "cli",
+      scope: "verify",
+      inviteCode: "-weird-code",
+    });
+    expect(dashCode).toContain("--code='-weird-code'");
+
+    // Dock SSR output and constants carry exact brand title and zero em-dashes
+    expect(DOCK_TITLE).toBe("Verify and trade with AI agents or from CLI");
+    expect(DOCK_FOOTER_CAPTION).not.toContain("—");
+    const dockHtml = renderToStaticMarkup(
+      createElement(AgentCliDock, { inviteCode: code, disposableRootHex: root }),
+    );
+    expect(dockHtml).toContain(DOCK_TITLE);
+    expect(dockHtml).toContain(DOCK_COMPACT_TITLE);
+    expect(dockHtml).not.toContain("—");
+  });
+
+  it("provides crisp zero-slop ModeSwitcher descriptors and accessible MVP/POC tabs", () => {
+    expect(MODE_DESCRIPTIONS.mvp.title).toBe("Confidential Terminal");
+    expect(MODE_DESCRIPTIONS.mvp.badge).toBe("PRODUCT");
+    expect(MODE_DESCRIPTIONS.mvp.body).toContain("Full consumer trading screen.");
+
+    expect(MODE_DESCRIPTIONS.poc.title).toBe("Protocol Inspector");
+    expect(MODE_DESCRIPTIONS.poc.badge).toBe("TECHNICAL");
+    expect(MODE_DESCRIPTIONS.poc.body).toContain("live Intel TDX hardware proof.");
+
+    for (const desc of Object.values(MODE_DESCRIPTIONS)) {
+      expect(desc.title).not.toContain("—");
+      expect(desc.badge).not.toContain("—");
+      expect(desc.body).not.toContain("—");
+    }
+
+    const html = renderToStaticMarkup(createElement(ModeSwitcher, { mode: "mvp", onChange: () => {} }));
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('data-testid="mode-tab-mvp"');
+    expect(html).toContain('data-testid="mode-tab-poc"');
+    expect(html).toContain('aria-selected="true"');
+    expect(html).toContain("MVP");
+    expect(html).toContain("POC");
+    expect(html).not.toContain("—");
   });
 });

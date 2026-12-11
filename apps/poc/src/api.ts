@@ -27,6 +27,7 @@ export const FAR_USDC = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31b
 export interface DemoAuthSession {
   readonly sessionToken: string;
   readonly inviteId: string;
+  readonly inviteCode?: string;
   readonly disposableRootHex: string;
   readonly farAccountId: string;
   readonly budgetCapUsd: number;
@@ -670,10 +671,17 @@ export async function getOrCreateBrowserDemoSeed(
 export function resolveDemoLoginSession(
   raw: DemoAuthSession & { readonly boundFarAccountId?: string },
   localSeed: BrowserDemoSeed,
+  inviteCode?: string,
 ): DemoAuthSession {
+  const trimmedInvite = typeof inviteCode === "string" ? inviteCode.trim() : "";
+  const resolvedInvite = trimmedInvite || (typeof raw.inviteCode === "string" ? raw.inviteCode.trim() : "");
+  const invitePatch = resolvedInvite ? { inviteCode: resolvedInvite } : {};
   const serverRoot = typeof raw.disposableRootHex === "string" ? raw.disposableRootHex.trim() : "";
   if (SERVER_ROOT_HEX_RE.test(serverRoot)) {
-    return raw;
+    return {
+      ...raw,
+      ...invitePatch,
+    };
   }
   const boundId = typeof raw.boundFarAccountId === "string" ? raw.boundFarAccountId.trim() : "";
   const respFarId = typeof raw.farAccountId === "string" ? raw.farAccountId.trim() : "";
@@ -687,6 +695,7 @@ export function resolveDemoLoginSession(
   }
   return {
     ...raw,
+    ...invitePatch,
     disposableRootHex: localSeed.rootHex,
     farAccountId: respFarId || localSeed.farAccountId,
   };
@@ -705,7 +714,7 @@ export async function loginInvite(inviteCode: string): Promise<DemoAuthSession> 
   });
   const j = (await r.json()) as DemoAuthSession & { error?: string; boundFarAccountId?: string };
   if (!r.ok) throw new Error(j.error ?? `Login failed (${r.status})`);
-  return resolveDemoLoginSession(j, localSeed);
+  return resolveDemoLoginSession(j, localSeed, trimmed);
 }
 
 export async function fetchCatalog(): Promise<CatalogToken[]> {

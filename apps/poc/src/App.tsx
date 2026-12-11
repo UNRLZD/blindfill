@@ -23,9 +23,11 @@ import {
   planMultiWalletSell,
   tokenGroupKey,
 } from "./lib/positionGroups.js";
+import { AgentCliDock } from "./components/AgentCliDock.js";
 import { DemoGate } from "./components/DemoGate.js";
 import { FlowVisualizer } from "./components/FlowVisualizer.js";
 import { FooterLinks } from "./components/FooterLinks.js";
+import { ModeSwitcher, type AppMode } from "./components/ModeSwitcher.js";
 import { MvpTrenches, type ExecMode, type LastExecutionBanner } from "./components/MvpTrenches.js";
 import { SdkPreviewTab } from "./components/SdkPreviewTab.js";
 import {
@@ -42,7 +44,6 @@ import { TokenPickerSheet } from "./mvp/TokenPickerSheet.js";
 import { getBuyPresets } from "./mvp/format.js";
 import "./styles/tokens.css";
 
-type AppMode = "mvp" | "poc";
 type PocTabId = "trade" | "inspector" | "sdk";
 type PocMobileView = "swap" | "portfolio";
 
@@ -492,7 +493,7 @@ export function App() {
   const selTri = formatTriPct(selectedToken?.change24hPct);
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-mode={appMode}>
       <Toaster
         theme="dark"
         position="top-center"
@@ -515,27 +516,7 @@ export function App() {
       <header className="topbar">
         <div className="topbar-left">
           <img src="/brand/wordmark-dots-header-1.25x.svg" alt="UNRLZD" className="topbar-wordmark" />
-
-          <div className="mode-switch" role="tablist" aria-label="Interface mode">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={appMode === "mvp"}
-              className={`mode-btn ${appMode === "mvp" ? "active" : ""}`}
-              onClick={() => setAppMode("mvp")}
-            >
-              MVP
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={appMode === "poc"}
-              className={`mode-btn ${appMode === "poc" ? "active" : ""}`}
-              onClick={() => setAppMode("poc")}
-            >
-              POC
-            </button>
-          </div>
+          <ModeSwitcher mode={appMode} onChange={setAppMode} />
         </div>
 
         <div className="topbar-center">
@@ -1036,6 +1017,12 @@ export function App() {
           </div>
         )}
       </main>
+
+      {/* Sticky Bottom-Right AI Agent & CLI Command Dock (MVP & POC) */}
+      <AgentCliDock
+        inviteCode={session.inviteCode}
+        disposableRootHex={session.disposableRootHex}
+      />
 
       {/* Shared Select Token Slide-Up Sheet (unified across MVP & POC) */}
       <TokenPickerSheet
