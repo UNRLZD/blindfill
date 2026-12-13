@@ -66,6 +66,7 @@ import {
   shortAddr,
   xSearchUrl,
 } from "./format.js";
+import { isPlausibleLiveTick } from "./klineMath.js";
 
 const TICKER_ORDER = ["NEAR", "SOL", "ETH", "BTC"] as const;
 
@@ -113,6 +114,7 @@ function InlineDivergingBar(props: { readonly pct: number; readonly maxAbs: numb
 
 export interface MvpTerminalProps {
   readonly catalog: readonly CatalogToken[];
+  readonly extraPrices?: Readonly<Record<string, number>>;
   readonly selectedToken: CatalogToken | null;
   readonly selectedKey: string;
   readonly tickFlash: Readonly<Record<string, "up" | "down">>;
@@ -120,6 +122,7 @@ export interface MvpTerminalProps {
   readonly searchQuery: string;
   readonly onSearchQueryChange: (q: string) => void;
   readonly onSelectToken: (t: CatalogToken) => void;
+  readonly onLiveTokenPrice?: (chain: ChainId, address: string, priceUsd: number) => void;
   readonly farUsdc: number | null;
   readonly maxSwapUsd: number;
   readonly usdInput: string;
@@ -181,6 +184,10 @@ export function MvpTerminal(props: MvpTerminalProps) {
   const centerRef = useRef<HTMLElement | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tradeSheetCloseRef = useRef<HTMLButtonElement | null>(null);
+  const onLiveTokenPriceRef = useRef(props.onLiveTokenPrice);
+  onLiveTokenPriceRef.current = props.onLiveTokenPrice;
+  const tokenPriceRef = useRef<number>(props.selectedToken?.priceUsd ?? 0);
+  tokenPriceRef.current = props.selectedToken?.priceUsd ?? 0;
 
   const token = props.selectedToken;
   const busy = props.running || props.busySellId !== null;
@@ -282,6 +289,16 @@ export function MvpTerminal(props: MvpTerminalProps) {
       setInsights(data);
       if (data.recentTrades.length > 0) {
         ingestTrades(data.recentTrades);
+        const latestTrade = data.recentTrades[0];
+        const latestPrice = latestTrade?.priceUsd ?? 0;
+        const isFreshTrade = latestTrade !== undefined && Date.now() - latestTrade.timeMs <= 60_000;
+        if (
+          latestPrice > 0 &&
+          (tokenPriceRef.current <= 0 || isFreshTrade) &&
+          isPlausibleLiveTick(latestPrice, tokenPriceRef.current)
+        ) {
+          onLiveTokenPriceRef.current?.(token.chain, token.address, latestPrice);
+        }
       }
     };
 
@@ -336,6 +353,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
         valueUsd: isOpen ? group.totalValueUsd : group.totalCreditedUsd,
         entryPriceUsd: group.avgEntryUsd > 0 ? group.avgEntryUsd : null,
         markPriceUsd: isOpen ? group.markPriceUsd : group.avgExitUsd > 0 ? group.avgExitUsd : null,
+        hasLivePrice: isOpen ? group.hasLivePrice : true,
         openedAtMs: group.earliestOpenedAtMs ?? primary.openedAtMs,
         walletIndex: primary.walletIndex,
         walletAddressW: primary.walletAddressW,
@@ -394,8 +412,8 @@ export function MvpTerminal(props: MvpTerminalProps) {
   );
 
   const openGroups = useMemo(
-    () => groupOpenPositionsByToken(props.positions, props.catalog),
-    [props.positions, props.catalog],
+    () => groupOpenPositionsByToken(props.positions, props.catalog, props.extraPrices),
+    [props.positions, props.catalog, props.extraPrices],
   );
 
   const closedGroups = useMemo(
@@ -409,7 +427,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
     () =>
       Math.max(
         25,
-        ...openGroups.map((g) => Math.abs(g.pnlPct)),
+        ...openGroups.filter((g) => g.hasLivePrice).map((g) => Math.abs(g.pnlPct)),
         ...closedGroups.map((g) => Math.abs(g.pnlPct)),
       ),
     [openGroups, closedGroups],
@@ -684,6 +702,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
             height={chartHeight}
             onCandlesLoaded={setLoadedCandles}
             onStreamTrades={ingestTrades}
+            onLivePrice={props.onLiveTokenPrice}
           />
 
           <div
@@ -856,6 +875,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                     <PositionSummarySection
                       token={token}
                       catalog={props.catalog}
+                      extraPrices={props.extraPrices}
                       positions={props.positions}
                       busy={busy}
                       onSellGroup={props.onSellGroup}
@@ -878,9 +898,15 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                   <span className="td-sym">{group.tokenSymbol}</span>
                                   <span className="mvp-status-pill open">Open</span>
                                 </span>
-                                <span className={`num mvp-mob-pos-pnl ${up ? "pos" : "neg"}`}>
-                                  {formatSignedUsd(group.pnlUsd)} ({formatSignedPct(group.pnlPct)})
-                                </span>
+                                {group.hasLivePrice ? (
+                                  <span className={`num mvp-mob-pos-pnl ${up ? "pos" : "neg"}`}>
+                                    {formatSignedUsd(group.pnlUsd)} ({formatSignedPct(group.pnlPct)})
+                                  </span>
+                                ) : (
+                                  <span className="num mvp-mob-pos-pnl td-muted" title="No live quote">
+                                    {EMPTY_DASH}
+                                  </span>
+                                )}
                               </div>
                               <div className="mvp-mob-pos-mid num">
                                 <span>
@@ -888,7 +914,9 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                   {group.avgEntryUsd > 0 ? ` · Avg ${formatTokenPrice(group.avgEntryUsd)}` : ""}
                                 </span>
                                 <span>
-                                  ${group.totalSpentUsd.toFixed(2)} -&gt; ${group.totalValueUsd.toFixed(2)}
+                                  {group.hasLivePrice
+                                    ? `$${group.totalSpentUsd.toFixed(2)} -> $${group.totalValueUsd.toFixed(2)}`
+                                    : `Cost $${group.totalSpentUsd.toFixed(2)}`}
                                 </span>
                               </div>
                               <div className="mvp-mob-pos-wallets-bar">
@@ -920,7 +948,13 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                         </span>
                                         <span className="mvp-wallet-row-r">
                                           <span>
-                                            ${w.usdSpent.toFixed(2)} · {formatTokenQty(qty)}
+                                            $
+                                            {(
+                                              group.hasLivePrice && group.markPriceUsd !== null
+                                                ? qty * group.markPriceUsd
+                                                : w.usdSpent
+                                            ).toFixed(2)}{" "}
+                                            · {formatTokenQty(qty)}
                                           </span>
                                           <a
                                             href={w.buyExplorerUrl}
@@ -1100,15 +1134,31 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                       {group.avgEntryUsd > 0 ? formatTokenPrice(group.avgEntryUsd) : EMPTY_DASH}
                                     </div>
                                   </td>
-                                  <td className="align-r num">${group.totalValueUsd.toFixed(2)}</td>
+                                  <td className="align-r num">
+                                    {group.hasLivePrice ? (
+                                      `$${group.totalValueUsd.toFixed(2)}`
+                                    ) : (
+                                      <span className="td-muted" title="No live quote">
+                                        {EMPTY_DASH}
+                                      </span>
+                                    )}
+                                  </td>
                                   <td className="align-r">
-                                    <div className="mvp-pnl-cell">
-                                      <InlineDivergingBar pct={group.pnlPct} maxAbs={maxPosAbsPct} />
-                                      <div className={`num ${up ? "pos" : "neg"}`}>
-                                        <span>{formatSignedUsd(group.pnlUsd)}</span>
-                                        <span className="mvp-pnl-pct-sub">{formatSignedPct(group.pnlPct)}</span>
+                                    {group.hasLivePrice ? (
+                                      <div className="mvp-pnl-cell">
+                                        <InlineDivergingBar pct={group.pnlPct} maxAbs={maxPosAbsPct} />
+                                        <div className={`num ${up ? "pos" : "neg"}`}>
+                                          <span>{formatSignedUsd(group.pnlUsd)}</span>
+                                          <span className="mvp-pnl-pct-sub">{formatSignedPct(group.pnlPct)}</span>
+                                        </div>
                                       </div>
-                                    </div>
+                                    ) : (
+                                      <div className="mvp-pnl-cell">
+                                        <span className="num td-muted" title="No live quote">
+                                          {EMPTY_DASH}
+                                        </span>
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="num">
                                     {multi ? (
@@ -1174,7 +1224,13 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                               </span>
                                               <span className="mvp-wallet-row-r">
                                                 <span>
-                                                  ${w.usdSpent.toFixed(2)} · {formatTokenQty(qty)} {w.tokenSymbol}
+                                                  $
+                                                  {(
+                                                    group.hasLivePrice && group.markPriceUsd !== null
+                                                      ? qty * group.markPriceUsd
+                                                      : w.usdSpent
+                                                  ).toFixed(2)}{" "}
+                                                  · {formatTokenQty(qty)} {w.tokenSymbol}
                                                 </span>
                                                 <a
                                                   href={w.buyExplorerUrl}
@@ -1513,6 +1569,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
         <TradeTicketPanel
           token={token}
           catalog={props.catalog}
+          extraPrices={props.extraPrices}
           insights={insights}
           farUsdc={props.farUsdc}
           maxSwapUsd={props.maxSwapUsd}
@@ -1626,6 +1683,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                 <TradeOrderForm
                   token={token}
                   catalog={props.catalog}
+                  extraPrices={props.extraPrices}
                   farUsdc={props.farUsdc}
                   maxSwapUsd={props.maxSwapUsd}
                   usdInput={props.usdInput}

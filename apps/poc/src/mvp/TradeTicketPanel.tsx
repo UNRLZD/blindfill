@@ -48,7 +48,8 @@ export const SELL_PCT_PRESETS = [25, 50, 75, 100] as const;
 
 const MIN_PARTIAL_SELL_USD = 0.05;
 
-function PnlSemiGauge(props: { readonly pct: number }) {
+function PnlSemiGauge(props: { readonly pct: number; readonly hasLivePrice?: boolean }) {
+  const hasPrice = props.hasLivePrice ?? true;
   const up = props.pct >= 0;
   const arcLen = Math.PI * 38;
   const fillFrac = Math.min(1, Math.max(0.1, Math.sqrt(Math.abs(props.pct) / 100)));
@@ -64,19 +65,21 @@ function PnlSemiGauge(props: { readonly pct: number }) {
           strokeWidth="6"
           strokeLinecap="round"
         />
-        <path
-          d="M 8 46 A 38 38 0 0 1 84 46"
-          fill="none"
-          stroke={up ? "#50e397" : "#f16a6a"}
-          strokeWidth="6"
-          strokeLinecap="round"
-          strokeDasharray={arcLen}
-          strokeDashoffset={dashOffset}
-          style={{ transition: "stroke-dashoffset 320ms cubic-bezier(0.23, 1, 0.32, 1)" }}
-        />
+        {hasPrice && (
+          <path
+            d="M 8 46 A 38 38 0 0 1 84 46"
+            fill="none"
+            stroke={up ? "#50e397" : "#f16a6a"}
+            strokeWidth="6"
+            strokeLinecap="round"
+            strokeDasharray={arcLen}
+            strokeDashoffset={dashOffset}
+            style={{ transition: "stroke-dashoffset 320ms cubic-bezier(0.23, 1, 0.32, 1)" }}
+          />
+        )}
       </svg>
-      <span className={`mvp-pnl-gauge-pct num ${up ? "pos" : "neg"}`}>
-        {formatSignedPct(props.pct)}
+      <span className={`mvp-pnl-gauge-pct num ${hasPrice ? (up ? "pos" : "neg") : "td-muted"}`}>
+        {hasPrice ? formatSignedPct(props.pct) : EMPTY_DASH}
       </span>
     </div>
   );
@@ -251,6 +254,7 @@ function VisualFillStepper(props: {
 export interface TradeTicketProps {
   readonly token: CatalogToken | null;
   readonly catalog: readonly CatalogToken[];
+  readonly extraPrices?: Readonly<Record<string, number>>;
   readonly insights: TokenInsightsResponse | null;
   readonly farUsdc: number | null;
   readonly maxSwapUsd: number;
@@ -277,6 +281,7 @@ export function TradeOrderForm(
     TradeTicketProps,
     | "token"
     | "catalog"
+    | "extraPrices"
     | "farUsdc"
     | "maxSwapUsd"
     | "usdInput"
@@ -319,8 +324,12 @@ export function TradeOrderForm(
   const selectedOpenGroup = useMemo(() => {
     if (!token) return null;
     const targetKey = tokenGroupKey(token.chain, token.address);
-    return groupOpenPositionsByToken(props.positions, props.catalog).find((g) => g.key === targetKey) ?? null;
-  }, [props.positions, props.catalog, token]);
+    return (
+      groupOpenPositionsByToken(props.positions, props.catalog, props.extraPrices).find(
+        (g) => g.key === targetKey,
+      ) ?? null
+    );
+  }, [props.positions, props.catalog, props.extraPrices, token]);
 
   const heldSummary = useMemo(() => {
     if (!selectedOpenGroup) return { tokenQty: 0, valueUsd: 0, walletCount: 0 };
@@ -503,7 +512,11 @@ export function TradeOrderForm(
             <div className="mvp-amount-right">
               <span className="mvp-amount-ccy">{token?.symbol ?? "TOKEN"}</span>
               <span className="mvp-amount-max num" data-testid="sell-slice-usd">
-                {selectedOpenGroup ? `~$${sellSliceUsd.toFixed(2)}` : "$0.00"}
+                {selectedOpenGroup
+                  ? selectedOpenGroup.hasLivePrice
+                    ? `~$${sellSliceUsd.toFixed(2)}`
+                    : EMPTY_DASH
+                  : "$0.00"}
               </span>
             </div>
           </div>
@@ -526,7 +539,9 @@ export function TradeOrderForm(
             <div className="mvp-summary-row">
               <span>Private credit</span>
               <span className="num mvp-summary-val">
-                {selectedOpenGroup ? `~$${sellSliceUsd.toFixed(2)} USDC` : EMPTY_DASH}
+                {selectedOpenGroup && selectedOpenGroup.hasLivePrice
+                  ? `~$${sellSliceUsd.toFixed(2)} USDC`
+                  : EMPTY_DASH}
               </span>
             </div>
             <div className="mvp-summary-row">
@@ -589,6 +604,7 @@ export function TradeOrderForm(
 export function PositionSummarySection(props: {
   readonly token: CatalogToken | null;
   readonly catalog: readonly CatalogToken[];
+  readonly extraPrices?: Readonly<Record<string, number>>;
   readonly positions: readonly PositionRecord[];
   readonly busy: boolean;
   readonly onSellGroup: (wallets: readonly PositionRecord[], pct?: number) => void;
@@ -601,8 +617,12 @@ export function PositionSummarySection(props: {
   const selectedOpenGroup = useMemo(() => {
     if (!token) return null;
     const key = tokenGroupKey(token.chain, token.address);
-    return groupOpenPositionsByToken(props.positions, props.catalog).find((g) => g.key === key) ?? null;
-  }, [props.positions, props.catalog, token]);
+    return (
+      groupOpenPositionsByToken(props.positions, props.catalog, props.extraPrices).find(
+        (g) => g.key === key,
+      ) ?? null
+    );
+  }, [props.positions, props.catalog, props.extraPrices, token]);
 
   const selectedClosedGroup = useMemo(() => {
     if (!token) return null;
@@ -617,6 +637,8 @@ export function PositionSummarySection(props: {
       return {
         costUsd: activeGroup.totalSpentUsd,
         valueUsd: activeGroup.totalValueUsd,
+        markPriceUsd: activeGroup.markPriceUsd,
+        hasLivePrice: activeGroup.hasLivePrice,
         pnlUsd: activeGroup.pnlUsd,
         pnlPct: activeGroup.pnlPct,
         tokenQty: activeGroup.totalTokenQty,
@@ -627,6 +649,8 @@ export function PositionSummarySection(props: {
     return {
       costUsd: activeGroup.totalCostUsd,
       valueUsd: activeGroup.totalCreditedUsd,
+      markPriceUsd: activeGroup.avgExitUsd > 0 ? activeGroup.avgExitUsd : null,
+      hasLivePrice: true,
       pnlUsd: activeGroup.pnlUsd,
       pnlPct: activeGroup.pnlPct,
       tokenQty: 0,
@@ -670,15 +694,24 @@ export function PositionSummarySection(props: {
       {posSummary && activeGroup ? (
         <div className="mvp-pos-body">
           <div className="mvp-pos-toprow">
-            <PnlSemiGauge pct={posSummary.pnlPct} />
+            <PnlSemiGauge pct={posSummary.pnlPct} hasLivePrice={posSummary.hasLivePrice} />
             <div className="mvp-pos-nums">
               <div className="mvp-pos-lbl">{posTab === "open" ? "Unrealized" : "Realized"}</div>
-              <div className={`mvp-pos-hero num ${posSummary.pnlUsd >= 0 ? "pos" : "neg"}`}>
-                {formatSignedUsd(posSummary.pnlUsd)}
-              </div>
-              <div className="mvp-pos-sub num">
-                ${posSummary.costUsd.toFixed(2)} -&gt; ${posSummary.valueUsd.toFixed(2)}
-              </div>
+              {posSummary.hasLivePrice ? (
+                <>
+                  <div className={`mvp-pos-hero num ${posSummary.pnlUsd >= 0 ? "pos" : "neg"}`}>
+                    {formatSignedUsd(posSummary.pnlUsd)}
+                  </div>
+                  <div className="mvp-pos-sub num">
+                    ${posSummary.costUsd.toFixed(2)} -&gt; ${posSummary.valueUsd.toFixed(2)}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="mvp-pos-hero num td-muted">{EMPTY_DASH}</div>
+                  <div className="mvp-pos-sub num">Cost ${posSummary.costUsd.toFixed(2)} · No live quote</div>
+                </>
+              )}
             </div>
             <button
               type="button"
@@ -728,7 +761,11 @@ export function PositionSummarySection(props: {
                       <span>
                         {w.sold
                           ? `+$${(w.creditedUsd ?? 0).toFixed(2)}`
-                          : `$${w.usdSpent.toFixed(2)} · ${formatTokenQty(qty)}`}
+                          : `$${(
+                              posSummary.hasLivePrice && posSummary.markPriceUsd !== null
+                                ? qty * posSummary.markPriceUsd
+                                : w.usdSpent
+                            ).toFixed(2)} · ${formatTokenQty(qty)}`}
                       </span>
                       <a
                         href={w.sold && w.sellExplorerUrl ? w.sellExplorerUrl : w.buyExplorerUrl}
@@ -961,6 +998,7 @@ export function TradeTicketPanel(props: TradeTicketProps) {
       <TradeOrderForm
         token={props.token}
         catalog={props.catalog}
+        extraPrices={props.extraPrices}
         farUsdc={props.farUsdc}
         maxSwapUsd={props.maxSwapUsd}
         usdInput={props.usdInput}
@@ -982,6 +1020,7 @@ export function TradeTicketPanel(props: TradeTicketProps) {
       <PositionSummarySection
         token={props.token}
         catalog={props.catalog}
+        extraPrices={props.extraPrices}
         positions={props.positions}
         busy={busy}
         onSellGroup={props.onSellGroup}

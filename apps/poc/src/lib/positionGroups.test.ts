@@ -103,11 +103,15 @@ describe("positionGroups — multi-buy aggregation & multi-wallet sell planner",
     expect(nvda.totalSpentUsd).toBeCloseTo(2.0, 6);
     expect(nvda.totalValueUsd).toBeCloseTo(2.0, 6);
     expect(nvda.avgEntryUsd).toBeCloseTo(2.0, 6);
+    expect(nvda.markPriceUsd).toBeCloseTo(2.0, 6);
+    expect(nvda.hasLivePrice).toBe(true);
     expect(nvda.pnlUsd).toBeCloseTo(0, 6);
     expect(nvda.pnlPct).toBeCloseTo(0, 6);
 
     const jupGroup = groups[1]!;
     expect(jupGroup.tokenSymbol).toBe("JUP");
+    expect(jupGroup.hasLivePrice).toBe(true);
+    expect(jupGroup.markPriceUsd).toBeCloseTo(0.5, 6);
     expect(jupGroup.totalTokenQty).toBeCloseTo(2.0, 6);
     expect(jupGroup.totalSpentUsd).toBeCloseTo(0.8, 6);
     expect(jupGroup.totalValueUsd).toBeCloseTo(1.0, 6);
@@ -291,5 +295,101 @@ describe("positionGroups — multi-buy aggregation & multi-wallet sell planner",
     expect(plan98[1]!.sellRaw).toBe(100n);
     expect(plan98[1]!.walletPct).toBe(100);
     expect(plan98[1]!.fullExit).toBe(true);
+  });
+
+  it("valuates off-catalog holdings using extraPrices and sets hasLivePrice: true", () => {
+    const qcatAddr = "QcatMint11111111111111111111111111111111111";
+    const qcatPos = makePos({
+      id: "pos-qcat",
+      walletIndex: 0,
+      chain: "solana",
+      tokenAddress: qcatAddr,
+      tokenSymbol: "Qcat",
+      decimals: 6,
+      amountRaw: "100000000", // 100 Qcat bought for $1.00 ($0.01 entry)
+      initialAmountRaw: "100000000",
+      usdSpent: 1.0,
+      initialUsdSpent: 1.0,
+    });
+
+    const extraPrices = {
+      [tokenGroupKey("solana", qcatAddr)]: 0.0124, // +24%
+    };
+
+    const [group] = groupOpenPositionsByToken([qcatPos], CATALOG, extraPrices);
+    expect(group).toBeDefined();
+    expect(group!.hasLivePrice).toBe(true);
+    expect(group!.markPriceUsd).toBeCloseTo(0.0124, 6);
+    expect(group!.totalValueUsd).toBeCloseTo(1.24, 6);
+    expect(group!.pnlUsd).toBeCloseTo(0.24, 6);
+    expect(group!.pnlPct).toBeCloseTo(24, 4);
+
+    // Also works when a catalog entry exists with priceUsd <= 0 (stale/unpriced)
+    const zeroPriceCatalog: CatalogToken[] = [
+      ...CATALOG,
+      {
+        chain: "solana",
+        address: qcatAddr,
+        symbol: "Qcat",
+        name: "Qcat",
+        decimals: 6,
+        priceUsd: 0,
+        liquidityUsd: 0,
+        venue: "Raydium",
+      },
+    ];
+    const [fromZeroCatalog] = groupOpenPositionsByToken([qcatPos], zeroPriceCatalog, {
+      [tokenGroupKey("solana", qcatAddr)]: 0.0075, // -25%
+    });
+    expect(fromZeroCatalog!.hasLivePrice).toBe(true);
+    expect(fromZeroCatalog!.markPriceUsd).toBeCloseTo(0.0075, 6);
+    expect(fromZeroCatalog!.totalValueUsd).toBeCloseTo(0.75, 6);
+    expect(fromZeroCatalog!.pnlUsd).toBeCloseTo(-0.25, 6);
+    expect(fromZeroCatalog!.pnlPct).toBeCloseTo(-25, 4);
+  });
+
+  it("sets hasLivePrice: false and markPriceUsd: null when a token is absent from both catalog and extraPrices", () => {
+    const qcatAddr = "QcatMint22222222222222222222222222222222222";
+    const qcatPos = makePos({
+      id: "pos-unpriced",
+      walletIndex: 0,
+      chain: "solana",
+      tokenAddress: qcatAddr,
+      tokenSymbol: "Qcat",
+      decimals: 6,
+      amountRaw: "100000000",
+      initialAmountRaw: "100000000",
+      usdSpent: 1.0,
+      initialUsdSpent: 1.0,
+    });
+
+    const [unpriced] = groupOpenPositionsByToken([qcatPos], CATALOG, {});
+    expect(unpriced).toBeDefined();
+    expect(unpriced!.hasLivePrice).toBe(false);
+    expect(unpriced!.markPriceUsd).toBeNull();
+    expect(unpriced!.avgEntryUsd).toBeCloseTo(0.01, 6);
+    expect(unpriced!.totalValueUsd).toBeCloseTo(1.0, 6);
+    expect(unpriced!.pnlUsd).toBe(0);
+    expect(unpriced!.pnlPct).toBe(0);
+
+    // Live catalog price takes precedence over extraPrices when both exist
+    const nvdaPos = makePos({ id: "pos-nvda", walletIndex: 1 });
+    const [nvdaCatalogWins] = groupOpenPositionsByToken([nvdaPos], CATALOG, {
+      [tokenGroupKey("base", NVDA_ADDR)]: 99.0,
+    });
+    expect(nvdaCatalogWins!.hasLivePrice).toBe(true);
+    expect(nvdaCatalogWins!.markPriceUsd).toBeCloseTo(2.0, 6);
+
+    const [nvdaWithBadExtra] = groupOpenPositionsByToken([nvdaPos], CATALOG, {
+      [tokenGroupKey("base", NVDA_ADDR)]: Number.NaN,
+    });
+    expect(nvdaWithBadExtra!.hasLivePrice).toBe(true);
+    expect(nvdaWithBadExtra!.markPriceUsd).toBeCloseTo(2.0, 6);
+
+    const [unpricedWithBadExtra] = groupOpenPositionsByToken([qcatPos], CATALOG, {
+      [tokenGroupKey("solana", qcatAddr)]: 0,
+    });
+    expect(unpricedWithBadExtra!.hasLivePrice).toBe(false);
+    expect(unpricedWithBadExtra!.markPriceUsd).toBeNull();
   });
 });

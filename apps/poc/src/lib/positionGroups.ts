@@ -14,6 +14,7 @@ export interface AggregatedTokenPosition {
   readonly totalValueUsd: number;
   readonly avgEntryUsd: number;
   readonly markPriceUsd: number | null;
+  readonly hasLivePrice: boolean;
   readonly pnlUsd: number;
   readonly pnlPct: number;
   readonly earliestOpenedAtMs?: number;
@@ -60,6 +61,7 @@ export function parseRawBigInt(raw: string | undefined): bigint {
 export function groupOpenPositionsByToken(
   positions: readonly PositionRecord[],
   catalog: readonly CatalogToken[],
+  extraPrices?: Readonly<Record<string, number>>,
 ): AggregatedTokenPosition[] {
   const buckets = new Map<string, PositionRecord[]>();
   const order: string[] = [];
@@ -104,16 +106,17 @@ export function groupOpenPositionsByToken(
     const live = catalog.find(
       (c) => c.chain === first.chain && c.address.toLowerCase() === first.tokenAddress.toLowerCase(),
     );
-    const markPriceUsd =
-      live && Number.isFinite(live.priceUsd) && live.priceUsd > 0
-        ? live.priceUsd
-        : avgEntryUsd > 0
-          ? avgEntryUsd
-          : null;
+    const catalogPrice =
+      live && Number.isFinite(live.priceUsd) && live.priceUsd > 0 ? live.priceUsd : null;
+    const rawExtra = extraPrices?.[key];
+    const extraPrice =
+      rawExtra !== undefined && Number.isFinite(rawExtra) && rawExtra > 0 ? rawExtra : null;
+    const markPriceUsd = catalogPrice ?? extraPrice;
+    const hasLivePrice = markPriceUsd !== null;
     const totalValueUsd =
       markPriceUsd !== null && totalTokenQty > 0 ? totalTokenQty * markPriceUsd : totalSpentUsd;
-    const pnlUsd = totalValueUsd - totalSpentUsd;
-    const pnlPct = totalSpentUsd > 0 ? (pnlUsd / totalSpentUsd) * 100 : 0;
+    const pnlUsd = hasLivePrice ? totalValueUsd - totalSpentUsd : 0;
+    const pnlPct = hasLivePrice && totalSpentUsd > 0 ? (pnlUsd / totalSpentUsd) * 100 : 0;
 
     out.push({
       key,
@@ -128,6 +131,7 @@ export function groupOpenPositionsByToken(
       totalValueUsd,
       avgEntryUsd,
       markPriceUsd,
+      hasLivePrice,
       pnlUsd,
       pnlPct,
       earliestOpenedAtMs,

@@ -3,19 +3,21 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AttestationReport } from "@unrlzd/blindfill";
 import {
   PINNED_TDX_COMPOSE_HASH,
   PINNED_TDX_MRTD,
   evaluateLiveAttestation,
   executeStealthSplitBuy,
+  fetchOffCatalogSpotPrices,
   getOrCreateBrowserDemoSeed,
   hexToBytes,
   normalizeCandles,
   normalizeTickers,
   resolveDemoLoginSession,
   SOLVER_URL,
+  type PositionRecord,
 } from "./api.js";
 import {
   AgentCliDock,
@@ -28,7 +30,10 @@ import {
 import { MODE_DESCRIPTIONS, ModeSwitcher } from "./components/ModeSwitcher.js";
 import { NEAR_DOTS_GEOMETRY, parseNearDotsSvg } from "./components/nearDotsGeometry.js";
 import { SdkPreviewTab } from "./components/SdkPreviewTab.js";
+import { TrackerComparison } from "./components/TrackerComparison.js";
 import { ZeroCustodyInspector } from "./components/ZeroCustodyInspector.js";
+import { tokenGroupKey } from "./lib/positionGroups.js";
+import { PositionSummarySection } from "./mvp/TradeTicketPanel.js";
 import {
   buildNearDevelopDots,
   evaluateNearDevelopDot,
@@ -90,6 +95,7 @@ describe("BlindFill POC app", () => {
     expect(connectSrcMatch).not.toBeNull();
     const connectSrc = connectSrcMatch![1]!;
     expect(connectSrc).toContain(LIVE_PHALA_SOLVER_URL);
+    expect(connectSrc).toContain("https://api.dexscreener.com");
     expect(connectSrc).not.toContain("*.phala.network");
 
     const indexHtml = readFileSync(join(import.meta.dirname, "..", "index.html"), "utf8");
@@ -786,5 +792,302 @@ describe("BlindFill POC app", () => {
     expect(html).toContain("MVP");
     expect(html).toContain("POC");
     expect(html).not.toContain("—");
+  });
+
+  it("fetches off-catalog spot prices with strict chainId/baseToken matching, liquidity ranking, batching, and error resilience", async () => {
+    const solMint = "QcatSolMint11111111111111111111111111111111";
+    const baseAddr = "0xAbCdEf0000000000000000000000000000001234";
+    const dustMint = "DustSolMint33333333333333333333333333333333";
+    const microMint = "MicroSolMint4444444444444444444444444444444";
+
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      expect(url).toContain("https://api.dexscreener.com/latest/dex/tokens/");
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      return new Response(
+        JSON.stringify({
+          pairs: [
+            // Wrong chainId (must be rejected even though address matches)
+            {
+              chainId: "ethereum",
+              baseToken: { address: baseAddr },
+              quoteToken: { address: "0xusdc" },
+              priceUsd: "999.99",
+              liquidity: { usd: 99_000_000 },
+              volume: { h24: 50_000_000 },
+            },
+            // Solana case-mismatch spoof (must be rejected because Solana addresses are case-sensitive)
+            {
+              chainId: "solana",
+              baseToken: { address: solMint.toLowerCase() },
+              quoteToken: { address: "So11111111111111111111111111111111111111112" },
+              priceUsd: "888.88",
+              liquidity: { usd: 50_000_000 },
+              volume: { h24: 10_000_000 },
+            },
+            // Quote-token-only pair (requested token is quoteToken, NOT baseToken -> must be rejected)
+            {
+              chainId: "solana",
+              baseToken: { address: "OtherMint2222222222222222222222222222222222" },
+              quoteToken: { address: solMint },
+              priceUsd: "777.77",
+              liquidity: { usd: 90_000_000 },
+              volume: { h24: 10_000_000 },
+            },
+            // Zero-liquidity & $50 dust spoof pools (< $500 liquidity floor -> must be rejected)
+            {
+              chainId: "solana",
+              baseToken: { address: dustMint },
+              quoteToken: { address: "So11111111111111111111111111111111111111112" },
+              priceUsd: "420.00",
+              liquidity: { usd: 0 },
+              volume: { h24: 100 },
+            },
+            {
+              chainId: "solana",
+              baseToken: { address: dustMint },
+              quoteToken: { address: "So11111111111111111111111111111111111111112" },
+              priceUsd: "69.00",
+              liquidity: { usd: 50 },
+              volume: { h24: 5_000 },
+            },
+            // Microcap pool right at $500 liquidity floor -> accepted
+            {
+              chainId: "solana",
+              baseToken: { address: microMint },
+              quoteToken: { address: "So11111111111111111111111111111111111111112" },
+              priceUsd: "0.00085",
+              liquidity: { usd: 500 },
+              volume: { h24: 1_200 },
+            },
+            // Valid Solana low-liquidity pool
+            {
+              chainId: "solana",
+              baseToken: { address: solMint },
+              quoteToken: { address: "So11111111111111111111111111111111111111112" },
+              priceUsd: "0.0040",
+              liquidity: { usd: 5_000 },
+              volume: { h24: 500_000 },
+            },
+            // Valid Solana high-liquidity pool (tie liquidity, lower volume)
+            {
+              chainId: "solana",
+              baseToken: { address: solMint },
+              quoteToken: { address: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" },
+              priceUsd: "0.0045",
+              liquidity: { usd: 120_000 },
+              volume: { h24: 20_000 },
+            },
+            // Valid Solana high-liquidity pool (tie liquidity, HIGHER 24h volume -> wins tie-break!)
+            {
+              chainId: "solana",
+              baseToken: { address: solMint },
+              quoteToken: { address: "So11111111111111111111111111111111111111112" },
+              priceUsd: "0.0052",
+              liquidity: { usd: 120_000 },
+              volume: { h24: 85_000 },
+            },
+            // Valid Base pool (case-insensitive EVM address match)
+            {
+              chainId: "base",
+              baseToken: { address: baseAddr.toLowerCase() },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" },
+              priceUsd: "1.37",
+              liquidity: { usd: 250_000 },
+              volume: { h24: 60_000 },
+            },
+            // Non-positive price (must be ignored)
+            {
+              chainId: "base",
+              baseToken: { address: baseAddr },
+              quoteToken: { address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" },
+              priceUsd: "0",
+              liquidity: { usd: 999_999_999 },
+              volume: { h24: 999_999_999 },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    vi.stubGlobal("fetch", mockFetch);
+    try {
+      const prices = await fetchOffCatalogSpotPrices([
+        { chain: "solana", address: solMint },
+        { chain: "solana", address: dustMint },
+        { chain: "solana", address: microMint },
+        { chain: "base", address: baseAddr },
+        { chain: "base", address: baseAddr.toLowerCase() }, // duplicate -> deduped
+      ]);
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(prices).toEqual({
+        [tokenGroupKey("solana", solMint)]: 0.0052,
+        [tokenGroupKey("solana", microMint)]: 0.00085,
+        [tokenGroupKey("base", baseAddr)]: 1.37,
+      });
+      expect(prices[tokenGroupKey("solana", dustMint)]).toBeUndefined();
+
+      // Chunks > 30 unique addresses into batches of 30
+      mockFetch.mockClear();
+      const many = Array.from({ length: 35 }, (_, i) => ({
+        chain: "base" as const,
+        address: `0x${(i + 1).toString(16).padStart(40, "0")}`,
+      }));
+      await fetchOffCatalogSpotPrices(many);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      // Degrades gracefully on HTTP 429 and network errors without throwing
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("rate limited", { status: 429 })),
+      );
+      await expect(fetchOffCatalogSpotPrices([{ chain: "solana", address: solMint }])).resolves.toEqual({});
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          throw new Error("network offline");
+        }),
+      );
+      await expect(fetchOffCatalogSpotPrices([{ chain: "solana", address: solMint }])).resolves.toEqual({});
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders live mark-to-market Open Value and PnL in TrackerComparison and honest no-quote fallbacks in POC and MVP", () => {
+    const qcatAddr = "QcatSolMint11111111111111111111111111111111";
+    const qcatPos: PositionRecord = {
+      id: "pos-qcat-1",
+      chain: "solana",
+      tokenAddress: qcatAddr,
+      tokenSymbol: "Qcat",
+      decimals: 6,
+      walletIndex: 0,
+      walletAddressW: "9FfM1111111111111111111111111111111177sp",
+      walletPublicKeyW: "pub-qcat",
+      amountRaw: "100000000", // 100 Qcat bought for $1.00 ($0.01 entry)
+      initialAmountRaw: "100000000",
+      usdSpent: 1.0,
+      initialUsdSpent: 1.0,
+      buyTxHash: "buy-qcat",
+      buyExplorerUrl: "https://solscan.io/tx/buy-qcat",
+      solverChainAddress: "solver-sol",
+      buyMs: 1800,
+      openedAtMs: 1_750_000_000_000,
+      sold: false,
+      realizedUsd: 0,
+    };
+
+    const extraPrices = {
+      [tokenGroupKey("solana", qcatAddr)]: 0.0124, // $1.24 (+24.00%)
+    };
+
+    // 1. Off-catalog holding with live price in extraPrices -> shows $1.24 and +$0.24 (+24.00%), NOT frozen $1.00
+    const liveHtml = renderToStaticMarkup(
+      createElement(TrackerComparison, {
+        farAccountId: "a".repeat(64),
+        positions: [qcatPos],
+        catalog: [],
+        extraPrices,
+        busy: false,
+        busyPositionId: null,
+        onSellGroup: () => {},
+      }),
+    );
+    expect(liveHtml).toContain("Open Value");
+    expect(liveHtml).not.toContain("Active Entry");
+    expect(liveHtml).toContain("$1.24");
+    expect(liveHtml).toContain("+$0.24 (+24.00%)");
+    expect(liveHtml).toContain("+24.00%");
+    expect(liveHtml).toContain("100.00 Qcat");
+    expect(liveHtml).not.toContain("$1.00");
+    expect(liveHtml).not.toContain("—");
+
+    // 2. Unpriced holding (missing from both catalog and extraPrices) -> honest entry fallback, no fake +$0.00
+    const unpricedPocHtml = renderToStaticMarkup(
+      createElement(TrackerComparison, {
+        farAccountId: "a".repeat(64),
+        positions: [qcatPos],
+        catalog: [],
+        extraPrices: {},
+        busy: false,
+        busyPositionId: null,
+        onSellGroup: () => {},
+      }),
+    );
+    expect(unpricedPocHtml).toContain("Open Value");
+    expect(unpricedPocHtml).toContain("$1.00");
+    expect(unpricedPocHtml).toContain("entry");
+    expect(unpricedPocHtml).not.toContain('data-testid="poc-open-pnl"');
+    expect(unpricedPocHtml).not.toContain("—");
+
+    // 2b. Mixed priced ($1.00 -> $1.24, +24%) + unpriced ($1.00 cost) -> Open Value $2.24, PnL % computed over priced cost (+24.00%, not diluted +12.00%)
+    const unpricedOther: PositionRecord = {
+      ...qcatPos,
+      id: "pos-other-2",
+      walletIndex: 1,
+      tokenAddress: "NoQuoteMint99999999999999999999999999999999",
+      tokenSymbol: "GHOST",
+    };
+    const mixedPocHtml = renderToStaticMarkup(
+      createElement(TrackerComparison, {
+        farAccountId: "a".repeat(64),
+        positions: [qcatPos, unpricedOther],
+        catalog: [],
+        extraPrices,
+        busy: false,
+        busyPositionId: null,
+        onSellGroup: () => {},
+      }),
+    );
+    expect(mixedPocHtml).toContain("$2.24");
+    expect(mixedPocHtml).toContain("+$0.24 (+24.00%)");
+    expect(mixedPocHtml).not.toContain("+12.00%");
+
+    // 3. MVP PositionSummarySection: off-catalog with extraPrices vs unpriced
+    const qcatToken = {
+      chain: "solana" as const,
+      address: qcatAddr,
+      symbol: "Qcat",
+      name: "Qcat",
+      decimals: 6,
+      priceUsd: 0.0124,
+      liquidityUsd: 50_000,
+      venue: "Raydium",
+    };
+
+    const mvpLiveHtml = renderToStaticMarkup(
+      createElement(PositionSummarySection, {
+        token: qcatToken,
+        catalog: [],
+        extraPrices,
+        positions: [qcatPos],
+        busy: false,
+        onSellGroup: () => {},
+        onOpenShareGroup: () => {},
+      }),
+    );
+    expect(mvpLiveHtml).toContain("+$0.24");
+    expect(mvpLiveHtml).toContain("+24.00%");
+    expect(mvpLiveHtml).toContain("$1.00 -&gt; $1.24");
+
+    const mvpUnpricedHtml = renderToStaticMarkup(
+      createElement(PositionSummarySection, {
+        token: { ...qcatToken, priceUsd: 0 },
+        catalog: [],
+        extraPrices: {},
+        positions: [qcatPos],
+        busy: false,
+        onSellGroup: () => {},
+        onOpenShareGroup: () => {},
+      }),
+    );
+    expect(mvpUnpricedHtml).toContain("--");
+    expect(mvpUnpricedHtml).toContain("Cost $1.00 · No live quote");
+    expect(mvpUnpricedHtml).not.toContain("0.00%");
+    expect(mvpUnpricedHtml).not.toContain("—");
   });
 });

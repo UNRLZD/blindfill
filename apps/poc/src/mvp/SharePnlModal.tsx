@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import type { CandleBar } from "../api.js";
 import {
   CHAIN_META,
+  EMPTY_DASH,
   formatHoldDuration,
   formatSignedPct,
   formatSignedUsd,
@@ -53,6 +54,7 @@ export interface SharePnlData {
   readonly valueUsd: number;
   readonly entryPriceUsd: number | null;
   readonly markPriceUsd: number | null;
+  readonly hasLivePrice?: boolean;
   readonly openedAtMs?: number;
   readonly walletIndex: number;
   readonly walletAddressW: string;
@@ -88,15 +90,20 @@ export function SharePnlModal(props: {
   const figKey = `${castSet}:${charId}`;
 
   const view = useMemo<ShareCardView>(() => {
+    const hasPrice = props.data.hasLivePrice ?? true;
     const up = props.data.pnlPct >= 0;
     const holdMs = props.data.openedAtMs ? Math.max(0, Date.now() - props.data.openedAtMs) : null;
     return {
       symbol: props.data.symbol,
       pill: props.data.status,
       up,
-      pct: formatSignedPct(props.data.pnlPct),
-      pnl: hideAmounts ? null : `${formatSignedUsd(props.data.pnlUsd)} USDC`,
-      pnlSub: hideAmounts ? null : `$${props.data.costUsd.toFixed(2)} -> $${props.data.valueUsd.toFixed(2)}`,
+      pct: hasPrice ? formatSignedPct(props.data.pnlPct) : EMPTY_DASH,
+      pnl: hideAmounts ? null : hasPrice ? `${formatSignedUsd(props.data.pnlUsd)} USDC` : "No live quote",
+      pnlSub: hideAmounts
+        ? null
+        : hasPrice
+          ? `$${props.data.costUsd.toFixed(2)} -> $${props.data.valueUsd.toFixed(2)}`
+          : `Cost $${props.data.costUsd.toFixed(2)}`,
       stats: [
         { label: "Entry", value: formatTokenPrice(props.data.entryPriceUsd) },
         {
@@ -244,8 +251,11 @@ export function SharePnlModal(props: {
     }
   }
 
+  const hasPrice = props.data.hasLivePrice ?? true;
   const tweetText = encodeURIComponent(
-    `${formatSignedPct(props.data.pnlPct)} on $${props.data.symbol} (${ch.label}) via confidential.unrlzd.near`,
+    hasPrice
+      ? `${formatSignedPct(props.data.pnlPct)} on $${props.data.symbol} (${ch.label}) via confidential.unrlzd.near`
+      : `Holding $${props.data.symbol} (${ch.label}) via confidential.unrlzd.near`,
   );
   const xIntent = `https://x.com/intent/tweet?text=${tweetText}`;
 

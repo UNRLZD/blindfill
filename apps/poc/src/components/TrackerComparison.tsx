@@ -7,7 +7,7 @@ import {
   groupOpenPositionsByToken,
   type AggregatedTokenPosition,
 } from "../lib/positionGroups.js";
-import { formatTokenQty } from "../mvp/format.js";
+import { formatSignedPct, formatSignedUsd, formatTokenQty } from "../mvp/format.js";
 import { CHAIN_META } from "./TokenFeedRail.js";
 import { DotLinkBreaker } from "./UnrlzdDotArt.js";
 import "../styles/poc.css";
@@ -31,6 +31,7 @@ export function TrackerComparison(props: {
   readonly farAccountId: string;
   readonly positions: readonly PositionRecord[];
   readonly catalog: readonly CatalogToken[];
+  readonly extraPrices?: Readonly<Record<string, number>>;
   readonly busy: boolean;
   readonly busyPositionId: string | null;
   readonly onSellGroup: (wallets: readonly PositionRecord[], pct?: number) => void | Promise<void>;
@@ -40,17 +41,31 @@ export function TrackerComparison(props: {
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
 
   const openGroups = useMemo(
-    () => groupOpenPositionsByToken(props.positions, props.catalog),
-    [props.positions, props.catalog],
+    () => groupOpenPositionsByToken(props.positions, props.catalog, props.extraPrices),
+    [props.positions, props.catalog, props.extraPrices],
   );
   const closedGroups = useMemo(
     () => groupClosedPositionsByToken(props.positions),
     [props.positions],
   );
   const openValueUsd = useMemo(
+    () => openGroups.reduce((sum, g) => sum + g.totalValueUsd, 0),
+    [openGroups],
+  );
+  const openSpentUsd = useMemo(
     () => openGroups.reduce((sum, g) => sum + g.totalSpentUsd, 0),
     [openGroups],
   );
+  const pricedSpentUsd = useMemo(
+    () => openGroups.filter((g) => g.hasLivePrice).reduce((sum, g) => sum + g.totalSpentUsd, 0),
+    [openGroups],
+  );
+  const anyLivePrice = useMemo(
+    () => openGroups.some((g) => g.hasLivePrice),
+    [openGroups],
+  );
+  const openPnlUsd = openValueUsd - openSpentUsd;
+  const openPnlPct = pricedSpentUsd > 0 ? (openPnlUsd / pricedSpentUsd) * 100 : 0;
 
   function copyAccount() {
     navigator.clipboard?.writeText(props.farAccountId).then(() => {
@@ -88,9 +103,19 @@ export function TrackerComparison(props: {
 
       <div className="ep-proof-scroll">
         <div className="ep-summary-strip">
-          <div className="ep-summary-cell">
-            <div className="ep-field-label">Active Entry</div>
-            <div className="ep-summary-val num">${openValueUsd.toFixed(2)}</div>
+          <div className="ep-summary-cell" data-testid="poc-open-value-cell">
+            <div className="ep-field-label">Open Value</div>
+            <div className="ep-summary-val num" data-testid="poc-open-value">
+              ${openValueUsd.toFixed(2)}
+            </div>
+            {openGroups.length > 0 && anyLivePrice && (
+              <div
+                className={`ep-summary-pnl num ${openPnlUsd > 0 ? "pos" : openPnlUsd < 0 ? "neg" : "td-muted"}`}
+                data-testid="poc-open-pnl"
+              >
+                {formatSignedUsd(openPnlUsd)} ({formatSignedPct(openPnlPct)})
+              </div>
+            )}
           </div>
           <div className="ep-summary-cell">
             <div className="ep-field-label">Private Account</div>
@@ -166,7 +191,20 @@ export function TrackerComparison(props: {
                       )}
                     </div>
                     <span className="ep-pos-meta num">
-                      ${group.totalSpentUsd.toFixed(2)} · {formatTokenQty(group.totalTokenQty)} {group.tokenSymbol}
+                      {group.hasLivePrice ? (
+                        <>
+                          <span className="ep-pos-val">${group.totalValueUsd.toFixed(2)}</span>{" "}
+                          <span className={group.pnlUsd > 0 ? "pos" : group.pnlUsd < 0 ? "neg" : "td-muted"}>
+                            {formatSignedPct(group.pnlPct)}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          ${group.totalSpentUsd.toFixed(2)} <span className="td-muted">entry</span>
+                        </>
+                      )}
+                      {" · "}
+                      {formatTokenQty(group.totalTokenQty)} {group.tokenSymbol}
                     </span>
                   </div>
 
@@ -174,6 +212,10 @@ export function TrackerComparison(props: {
                     <div className="ep-wallet-breakdown" data-testid={`poc-wallets-list-${group.key}`}>
                       {group.wallets.map((w) => {
                         const qty = Number(BigInt(w.amountRaw || "0")) / 10 ** w.decimals;
+                        const walletValUsd =
+                          group.hasLivePrice && group.markPriceUsd !== null
+                            ? qty * group.markPriceUsd
+                            : w.usdSpent;
                         return (
                           <div key={w.id} className="ep-wallet-item num">
                             <span className="ep-wallet-item-l">
@@ -184,7 +226,7 @@ export function TrackerComparison(props: {
                             </span>
                             <span className="ep-wallet-item-r">
                               <span>
-                                ${w.usdSpent.toFixed(2)} · {formatTokenQty(qty)}
+                                ${walletValUsd.toFixed(2)} · {formatTokenQty(qty)}
                               </span>
                               <a
                                 href={w.buyExplorerUrl}

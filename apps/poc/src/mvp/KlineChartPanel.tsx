@@ -1,3 +1,4 @@
+import type { ChainId } from "@unrlzd/blindfill";
 import {
   type Chart,
   type Crosshair,
@@ -230,6 +231,7 @@ export function KlineChartPanel(props: {
   readonly height?: number;
   readonly onCandlesLoaded?: (bars: readonly CandleBar[]) => void;
   readonly onStreamTrades?: (trades: readonly TokenRecentTrade[]) => void;
+  readonly onLivePrice?: (chain: ChainId, address: string, priceUsd: number) => void;
 }) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
@@ -287,6 +289,8 @@ export function KlineChartPanel(props: {
   onStreamTradesRef.current = props.onStreamTrades;
   const onCandlesLoadedRef = useRef(props.onCandlesLoaded);
   onCandlesLoadedRef.current = props.onCandlesLoaded;
+  const onLivePriceRef = useRef(props.onLivePrice);
+  onLivePriceRef.current = props.onLivePrice;
 
   const pairTfKey = token ? `${token.chain}:${token.address.toLowerCase()}:${tf}` : "";
 
@@ -368,6 +372,10 @@ export function KlineChartPanel(props: {
         const merged = Array.from(byTs.values()).sort((a, b) => a.t - b.t);
         rawBarsRef.current = merged;
         setRawBars(merged);
+        const tailSanitized = sanitizedIncoming[sanitizedIncoming.length - 1];
+        if (tailSanitized && tailSanitized.c > 0) {
+          onLivePriceRef.current?.(token.chain, token.address, tailSanitized.c);
+        }
         if (barsRef.current.length > 0 && liveBarCbRef.current) {
           const sf = scaleFactorRef.current;
           const b = sanitizedIncoming[sanitizedIncoming.length - 1]!;
@@ -412,6 +420,9 @@ export function KlineChartPanel(props: {
                 : 0;
           const clean = sanitizeLiveCandle(b, refPriceUsd);
           if (!clean) return;
+          if (clean.c > 0) {
+            onLivePriceRef.current?.(token.chain, token.address, clean.c);
+          }
           const openScaled = prevBar ? prevBar.close : clean.o * sf;
           const closeScaled = clean.c * sf;
           const kBar: KLineData = {
@@ -456,6 +467,7 @@ export function KlineChartPanel(props: {
               ? tail.close / sf
               : 0;
         if (!isPlausibleLiveTick(ev.priceUsd, refPriceUsd)) return;
+        onLivePriceRef.current?.(token.chain, token.address, ev.priceUsd);
         const scaledPrice = ev.priceUsd * sf;
         const updated: KLineData = {
           timestamp: tail.timestamp,

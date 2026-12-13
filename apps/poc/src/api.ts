@@ -723,6 +723,166 @@ export async function fetchCatalog(): Promise<CatalogToken[]> {
   return j.tokens ?? [];
 }
 
+const DEXSCREENER_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens";
+const DEXSCREENER_CHUNK_SIZE = 30;
+const DEXSCREENER_MIN_LIQUIDITY_USD = 500;
+const DEXSCREENER_TIMEOUT_MS = 8_000;
+const DEXSCREENER_CHAIN_ID: Record<ChainId, string> = {
+  solana: "solana",
+  base: "base",
+  robinhood: "robinhood",
+  near: "near",
+};
+
+function createTimedFetchSignal(
+  caller: AbortSignal | undefined,
+  timeoutMs: number,
+): { readonly signal: AbortSignal; readonly cleanup: () => void } {
+  if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    if (!caller) return { signal: timeoutSignal, cleanup: () => {} };
+    if (typeof AbortSignal.any === "function") {
+      return { signal: AbortSignal.any([caller, timeoutSignal]), cleanup: () => {} };
+    }
+  }
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort(caller?.reason);
+  if (caller?.aborted) {
+    ctrl.abort(caller.reason);
+  } else {
+    caller?.addEventListener("abort", onAbort, { once: true });
+  }
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      caller?.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+/**
+ * Fetches live USD spot prices for open holdings that have rotated off the 30-token trending catalog.
+ * Strictly validates chainId + baseToken.address (case-sensitive on Solana) and selects the highest-liquidity pool.
+ */
+export async function fetchOffCatalogSpotPrices(
+  tokens: ReadonlyArray<{ readonly chain: ChainId; readonly address: string }>,
+  signal?: AbortSignal,
+): Promise<Record<string, number>> {
+  const requested = new Map<string, { readonly key: string; readonly chain: ChainId; readonly address: string }>();
+  const uniqueAddresses: string[] = [];
+  const seenQueryAddrs = new Set<string>();
+
+  for (const item of tokens) {
+    const address = typeof item.address === "string" ? item.address.trim() : "";
+    if (!address) continue;
+    const key = `${item.chain}:${address.toLowerCase()}`;
+    if (!requested.has(key)) {
+      requested.set(key, { key, chain: item.chain, address });
+    }
+    const queryKey = item.chain === "solana" ? address : address.toLowerCase();
+    if (!seenQueryAddrs.has(queryKey)) {
+      seenQueryAddrs.add(queryKey);
+      uniqueAddresses.push(address);
+    }
+  }
+
+  if (requested.size === 0 || uniqueAddresses.length === 0) return {};
+
+  // Index requested tokens by `${dexChainId}:${addressLower}` for O(1) lookup per pair
+  const byChainAndAddrLower = new Map<
+    string,
+    Array<{ readonly key: string; readonly chain: ChainId; readonly address: string }>
+  >();
+  for (const req of requested.values()) {
+    const lookupKey = `${DEXSCREENER_CHAIN_ID[req.chain]}:${req.address.toLowerCase()}`;
+    const list = byChainAndAddrLower.get(lookupKey);
+    if (list) list.push(req);
+    else byChainAndAddrLower.set(lookupKey, [req]);
+  }
+
+  const best = new Map<string, { readonly priceUsd: number; readonly liquidityUsd: number; readonly volume24h: number }>();
+
+  for (let i = 0; i < uniqueAddresses.length; i += DEXSCREENER_CHUNK_SIZE) {
+    if (signal?.aborted) break;
+    const chunk = uniqueAddresses.slice(i, i + DEXSCREENER_CHUNK_SIZE);
+    const url = `${DEXSCREENER_TOKENS_URL}/${chunk.map((a) => encodeURIComponent(a)).join(",")}`;
+    const timed = createTimedFetchSignal(signal, DEXSCREENER_TIMEOUT_MS);
+    try {
+      const r = await fetch(url, { signal: timed.signal });
+      if (!r.ok) continue;
+      const raw: unknown = await r.json();
+      const pairs =
+        raw && typeof raw === "object" && Array.isArray((raw as { pairs?: unknown }).pairs)
+          ? (raw as { pairs: unknown[] }).pairs
+          : null;
+      if (!pairs) continue;
+
+      for (const item of pairs) {
+        if (!item || typeof item !== "object") continue;
+        const pair = item as Record<string, unknown>;
+        const pairChain = typeof pair.chainId === "string" ? pair.chainId : "";
+        const baseTok =
+          pair.baseToken && typeof pair.baseToken === "object"
+            ? (pair.baseToken as Record<string, unknown>)
+            : null;
+        const baseAddr = typeof baseTok?.address === "string" ? baseTok.address.trim() : "";
+        if (!pairChain || !baseAddr) continue;
+
+        const candidates = byChainAndAddrLower.get(`${pairChain}:${baseAddr.toLowerCase()}`);
+        if (!candidates) continue;
+
+        const priceUsd = Number(pair.priceUsd);
+        if (!Number.isFinite(priceUsd) || priceUsd <= 0) continue;
+
+        const liqObj =
+          pair.liquidity && typeof pair.liquidity === "object"
+            ? (pair.liquidity as Record<string, unknown>)
+            : null;
+        const volObj =
+          pair.volume && typeof pair.volume === "object"
+            ? (pair.volume as Record<string, unknown>)
+            : null;
+        const rawLiq = Number(liqObj?.usd ?? 0);
+        const rawVol = Number(volObj?.h24 ?? 0);
+        const liquidityUsd = Number.isFinite(rawLiq) && rawLiq > 0 ? rawLiq : 0;
+        if (liquidityUsd < DEXSCREENER_MIN_LIQUIDITY_USD) continue;
+        const volume24h = Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0;
+
+        for (const req of candidates) {
+          if (pairChain !== DEXSCREENER_CHAIN_ID[req.chain]) continue;
+          const addrMatches =
+            req.chain === "solana"
+              ? baseAddr === req.address
+              : baseAddr.toLowerCase() === req.address.toLowerCase();
+          if (!addrMatches) continue;
+
+          const prev = best.get(req.key);
+          if (
+            !prev ||
+            liquidityUsd > prev.liquidityUsd ||
+            (liquidityUsd === prev.liquidityUsd && volume24h > prev.volume24h)
+          ) {
+            best.set(req.key, { priceUsd, liquidityUsd, volume24h });
+          }
+        }
+      }
+    } catch {
+      // Rate-limited, offline, timed out, or aborted -> degrade gracefully without crashing UI
+      continue;
+    } finally {
+      timed.cleanup();
+    }
+  }
+
+  const out: Record<string, number> = {};
+  for (const [k, entry] of best) {
+    out[k] = entry.priceUsd;
+  }
+  return out;
+}
+
 export interface EvaluatedAttestation {
   readonly isLiveTdx: boolean;
   readonly verified: boolean;

@@ -175,6 +175,7 @@ export interface ComputedPositionPnl {
   readonly tokenQty: number;
   readonly entryPriceUsd: number | null;
   readonly markPriceUsd: number | null;
+  readonly hasLivePrice: boolean;
   readonly costUsd: number;
   readonly valueUsd: number;
   readonly realizedUsd: number;
@@ -185,6 +186,7 @@ export interface ComputedPositionPnl {
 export function computePositionPnl(
   pos: PositionRecord,
   catalog: readonly CatalogToken[],
+  extraPrices?: Readonly<Record<string, number>>,
 ): ComputedPositionPnl {
   const tokenQty = Number(pos.amountRaw) / 10 ** pos.decimals;
   const initialQty = Number(pos.initialAmountRaw ?? pos.amountRaw) / 10 ** pos.decimals;
@@ -203,17 +205,44 @@ export function computePositionPnl(
     const pnlUsd = valueUsd - costUsd;
     const pnlPct = costUsd > 0 ? (pnlUsd / costUsd) * 100 : 0;
     const markPriceUsd = initialQty > 0 ? valueUsd / initialQty : entryPriceUsd;
-    return { tokenQty: 0, entryPriceUsd, markPriceUsd, costUsd, valueUsd, realizedUsd: valueUsd, pnlUsd, pnlPct };
+    return {
+      tokenQty: 0,
+      entryPriceUsd,
+      markPriceUsd,
+      hasLivePrice: true,
+      costUsd,
+      valueUsd,
+      realizedUsd: valueUsd,
+      pnlUsd,
+      pnlPct,
+    };
   }
 
   const live = catalog.find(
     (c) => c.chain === pos.chain && c.address.toLowerCase() === pos.tokenAddress.toLowerCase(),
   );
-  const markPriceUsd = live && live.priceUsd > 0 ? live.priceUsd : entryPriceUsd;
+  const catalogPrice =
+    live && Number.isFinite(live.priceUsd) && live.priceUsd > 0 ? live.priceUsd : null;
+  const key = `${pos.chain}:${pos.tokenAddress.toLowerCase()}`;
+  const rawExtra = extraPrices?.[key];
+  const extraPrice =
+    rawExtra !== undefined && Number.isFinite(rawExtra) && rawExtra > 0 ? rawExtra : null;
+  const markPriceUsd = catalogPrice ?? extraPrice;
+  const hasLivePrice = markPriceUsd !== null;
   const valueUsd = markPriceUsd !== null && tokenQty > 0 ? tokenQty * markPriceUsd : costUsd;
-  const pnlUsd = valueUsd - costUsd;
-  const pnlPct = costUsd > 0 ? (pnlUsd / costUsd) * 100 : 0;
-  return { tokenQty, entryPriceUsd, markPriceUsd, costUsd, valueUsd, realizedUsd, pnlUsd, pnlPct };
+  const pnlUsd = hasLivePrice ? valueUsd - costUsd : 0;
+  const pnlPct = hasLivePrice && costUsd > 0 ? (pnlUsd / costUsd) * 100 : 0;
+  return {
+    tokenQty,
+    entryPriceUsd,
+    markPriceUsd,
+    hasLivePrice,
+    costUsd,
+    valueUsd,
+    realizedUsd,
+    pnlUsd,
+    pnlPct,
+  };
 }
 
 export function resolveSecuritySummary(

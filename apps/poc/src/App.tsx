@@ -8,6 +8,7 @@ import {
   executeStealthSplitBuy,
   fetchAttestation,
   fetchCatalog,
+  fetchOffCatalogSpotPrices,
   fetchRebalanceQuotes,
   fetchTickers,
   readFarUsdcBalance,
@@ -70,6 +71,9 @@ export function App() {
   const [watchlist, setWatchlist] = useState<Set<string>>(() => loadWatchlist());
 
   const [catalog, setCatalog] = useState<CatalogToken[]>([]);
+  const [catalogLoaded, setCatalogLoaded] = useState<boolean>(false);
+  const [feedPollSeq, setFeedPollSeq] = useState<number>(0);
+  const [extraPrices, setExtraPrices] = useState<Record<string, number>>({});
   const [tickers, setTickers] = useState<TickerQuote[]>([]);
   const [selectedToken, setSelectedToken] = useState<CatalogToken | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -97,6 +101,7 @@ export function App() {
   const [nowSec, setNowSec] = useState<number>(0);
 
   const prevPricesRef = useRef<Map<string, number>>(new Map());
+  const liveCatalogKeysRef = useRef<Set<string>>(new Set());
   const topSearchRef = useRef<HTMLInputElement | null>(null);
   const mobileSearchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -148,6 +153,8 @@ export function App() {
 
   useEffect(() => {
     if (!session) return;
+    setCatalogLoaded(false);
+    setExtraPrices({});
     try {
       const saved = localStorage.getItem(`blindfill_poc_v1:${session.farAccountId}`);
       if (saved) {
@@ -166,8 +173,12 @@ export function App() {
         const rows = await fetchCatalog();
         if (!active) return;
         const flashes: Record<string, "up" | "down"> = {};
+        const liveCatalogKeys = new Set<string>();
         for (const t of rows) {
-          const k = `${t.chain}:${t.address.toLowerCase()}`;
+          const k = tokenGroupKey(t.chain, t.address);
+          if (Number.isFinite(t.priceUsd) && t.priceUsd > 0) {
+            liveCatalogKeys.add(k);
+          }
           const prev = prevPricesRef.current.get(k);
           if (prev !== undefined && prev > 0 && t.priceUsd > 0 && Math.abs(t.priceUsd - prev) / prev > 0.0001) {
             flashes[k] = t.priceUsd > prev ? "up" : "down";
@@ -175,10 +186,23 @@ export function App() {
           prevPricesRef.current.set(k, t.priceUsd);
         }
         setCatalog(rows);
+        liveCatalogKeysRef.current = liveCatalogKeys;
+        setExtraPrices((prev) => {
+          let changed = false;
+          const next: Record<string, number> = {};
+          for (const [k, price] of Object.entries(prev)) {
+            if (liveCatalogKeys.has(k)) {
+              changed = true;
+            } else {
+              next[k] = price;
+            }
+          }
+          return changed ? next : prev;
+        });
         setSelectedToken((cur) => {
           if (!cur) return rows[0] ?? null;
-          const k = `${cur.chain}:${cur.address.toLowerCase()}`;
-          const refreshed = rows.find((r) => `${r.chain}:${r.address.toLowerCase()}` === k);
+          const k = tokenGroupKey(cur.chain, cur.address);
+          const refreshed = rows.find((r) => tokenGroupKey(r.chain, r.address) === k);
           return refreshed ?? cur;
         });
         setLastPollAt(Date.now());
@@ -194,6 +218,10 @@ export function App() {
         }
       } finally {
         pollBusy = false;
+        if (active) {
+          setCatalogLoaded(true);
+          setFeedPollSeq((n) => n + 1);
+        }
       }
     };
 
@@ -268,9 +296,86 @@ export function App() {
       .slice(0, 12);
   }, [catalog, searchQuery]);
 
+  const offCatalogSig = useMemo(() => {
+    if (!catalogLoaded) return "";
+    const liveCatalogKeys = new Set<string>();
+    for (const c of catalog) {
+      if (Number.isFinite(c.priceUsd) && c.priceUsd > 0) {
+        liveCatalogKeys.add(tokenGroupKey(c.chain, c.address));
+      }
+    }
+    const seen = new Set<string>();
+    const entries: string[] = [];
+    for (const p of positions) {
+      if (p.sold) continue;
+      const k = tokenGroupKey(p.chain, p.tokenAddress);
+      if (liveCatalogKeys.has(k) || seen.has(k)) continue;
+      seen.add(k);
+      entries.push(`${p.chain}|${p.tokenAddress}`);
+    }
+    entries.sort();
+    return entries.join("\n");
+  }, [catalogLoaded, catalog, positions]);
+
+  useEffect(() => {
+    if (!session || !offCatalogSig) return;
+    const targets = offCatalogSig.split("\n").map((row) => {
+      const sep = row.indexOf("|");
+      return { chain: row.slice(0, sep) as ChainId, address: row.slice(sep + 1) };
+    });
+    const ctrl = new AbortController();
+    let active = true;
+    void fetchOffCatalogSpotPrices(targets, ctrl.signal).then((fetched) => {
+      if (!active || ctrl.signal.aborted || Object.keys(fetched).length === 0) return;
+      setExtraPrices((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [k, price] of Object.entries(fetched)) {
+          if (next[k] !== price) {
+            next[k] = price;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setSelectedToken((cur) => {
+        if (!cur) return cur;
+        const k = tokenGroupKey(cur.chain, cur.address);
+        const livePrice = fetched[k];
+        if (livePrice === undefined || livePrice === cur.priceUsd) return cur;
+        return { ...cur, priceUsd: livePrice };
+      });
+    });
+    return () => {
+      active = false;
+      ctrl.abort();
+    };
+  }, [session, offCatalogSig, feedPollSeq]);
+
+  const handleLiveTokenPrice = useCallback((chain: ChainId, address: string, priceUsd: number) => {
+    if (!Number.isFinite(priceUsd) || priceUsd <= 0) return;
+    const k = tokenGroupKey(chain, address);
+    if (!liveCatalogKeysRef.current.has(k)) {
+      setExtraPrices((prev) => {
+        const existing = prev[k];
+        if (existing !== undefined && existing > 0 && Math.abs(existing - priceUsd) / existing <= 0.0001) {
+          return prev;
+        }
+        return { ...prev, [k]: priceUsd };
+      });
+    }
+    setSelectedToken((cur) => {
+      if (!cur || tokenGroupKey(cur.chain, cur.address) !== k) return cur;
+      if (cur.priceUsd > 0 && Math.abs(cur.priceUsd - priceUsd) / cur.priceUsd <= 0.0001) {
+        return cur;
+      }
+      return { ...cur, priceUsd };
+    });
+  }, []);
+
   const openPositionsCount = useMemo(
-    () => groupOpenPositionsByToken(positions, catalog).length,
-    [positions, catalog],
+    () => groupOpenPositionsByToken(positions, catalog, extraPrices).length,
+    [positions, catalog, extraPrices],
   );
 
   const activeSelectedKey = selectedToken ? `${selectedToken.chain}:${selectedToken.address.toLowerCase()}` : "";
@@ -759,6 +864,7 @@ export function App() {
         {appMode === "mvp" ? (
           <MvpTrenches
             catalog={catalog}
+            extraPrices={extraPrices}
             selectedToken={selectedToken}
             selectedKey={activeSelectedKey}
             tickFlash={tickFlash}
@@ -766,6 +872,7 @@ export function App() {
             searchQuery={searchQuery}
             onSearchQueryChange={setSearchQuery}
             onSelectToken={selectToken}
+            onLiveTokenPrice={handleLiveTokenPrice}
             farUsdc={farUsdc}
             maxSwapUsd={session.maxSwapUsd}
             usdInput={usdInput}
@@ -992,6 +1099,7 @@ export function App() {
                   farAccountId={session.farAccountId}
                   positions={positions}
                   catalog={catalog}
+                  extraPrices={extraPrices}
                   busy={busy}
                   busyPositionId={busySellId}
                   onSellGroup={(wallets, pct = 100) => handleSellGroup(wallets, pct)}

@@ -179,11 +179,31 @@ describe("UNRLZD Confidential Trenches MVP", () => {
     expect(after50.updated.usdSpent).toBeCloseTo(1.0, 5);
     expect(after50.updated.realizedUsd).toBeCloseTo(1.25, 5);
 
-    const openPnl = computePositionPnl(after50.updated, catalog);
+    const openPnl = computePositionPnl(after50.updated, catalog, {
+      "solana:jupyiwryjfskupiha7hker8vutaefosybkedznsdvcn": 99.0,
+    });
+    expect(openPnl.hasLivePrice).toBe(true);
+    expect(openPnl.markPriceUsd).toBeCloseTo(0.25, 4);
     expect(openPnl.tokenQty).toBeCloseTo(5, 4);
     expect(openPnl.valueUsd).toBeCloseTo(1.25, 4);
     expect(openPnl.pnlUsd).toBeCloseTo(0.25, 4);
     expect(openPnl.pnlPct).toBeCloseTo(25, 4);
+
+    // Off-catalog token uses extraPrices when provided, and reports hasLivePrice: false + null markPriceUsd when unavailable
+    const offCatalogPnl = computePositionPnl(after50.updated, [], {
+      "solana:jupyiwryjfskupiha7hker8vutaefosybkedznsdvcn": 0.3,
+    });
+    expect(offCatalogPnl.hasLivePrice).toBe(true);
+    expect(offCatalogPnl.markPriceUsd).toBeCloseTo(0.3, 4);
+    expect(offCatalogPnl.valueUsd).toBeCloseTo(1.5, 4);
+    expect(offCatalogPnl.pnlUsd).toBeCloseTo(0.5, 4);
+    expect(offCatalogPnl.pnlPct).toBeCloseTo(50, 4);
+
+    const unpricedPnl = computePositionPnl(after50.updated, []);
+    expect(unpricedPnl.hasLivePrice).toBe(false);
+    expect(unpricedPnl.markPriceUsd).toBeNull();
+    expect(unpricedPnl.pnlUsd).toBe(0);
+    expect(unpricedPnl.pnlPct).toBe(0);
 
     // Sell remaining 100%
     const afterClose = applySellFillToPosition(after50.updated, 100, {
