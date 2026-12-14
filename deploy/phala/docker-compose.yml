@@ -10,7 +10,7 @@
 services:
   blindfill-solver:
     # Pinned immutable GHCR digest emitted by `.github/workflows/docker.yml`.
-    image: ghcr.io/unrlzd/blindfill-solver@sha256:96db7f1ff3998f37048d86d50c4d3874127d08f3e73e1cb66d9cb5ad6aad3f26
+    image: ghcr.io/unrlzd/blindfill-solver@sha256:00ce94c5fb45677db903b214daeed8398d29bde586c7eeed1f4cc13d9fb3621e
     container_name: blindfill-solver
     restart: unless-stopped
     # Bound only to the internal Docker network (not published on public host ports);

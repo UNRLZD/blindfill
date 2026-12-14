@@ -223,7 +223,7 @@ All source code, hardware attestations, tests, and mainnet proofs referenced in 
 - Live Reference Terminal & POC: `https://confidential.unrealized.trade`
 - Live Attested Intel TDX Enclave (Phala `dstack`): `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`
 - Live TDX Attestation Endpoint (`/v1/attestation`): `https://solver.unrealized.trade/v1/attestation`
-- Intel TDX Quote v4 MRTD: `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70` | Pinned Reproducible Solver Image (GHCR): `ghcr.io/unrlzd/blindfill-solver@sha256:96db7f1ff3998f37048d86d50c4d3874127d08f3e73e1cb66d9cb5ad6aad3f26`
+- Intel TDX Quote v4 MRTD: `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70` | Pinned Reproducible Solver Image (GHCR): `ghcr.io/unrlzd/blindfill-solver@sha256:00ce94c5fb45677db903b214daeed8398d29bde586c7eeed1f4cc13d9fb3621e`
 - Open-Source Repository (MIT / Apache-2.0): `https://github.com/UNRLZD/blindfill` | Production Terminal: `https://unrealized.trade`
 - Solana Buy (`slot 479304613`): `idu7nUoenKQFzTRwZooHJkVvQYZNv3oQdswRbohheQ1JjfwpTw5Tueiox3iMmY9oDc6EGvANb4t66WaZ1GdCxXc`
 - Solana Sell + ATA Close (`slot 479304805`): `2xqeRWt1hpdcEu2d8oPNN3ZRXTGTCRDcqwZxzZTSQXEK9dzVXeWe36hCUV3fmPPe399gqDuYsc8Q1dgCjEhvNjFa`
