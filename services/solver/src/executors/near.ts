@@ -794,17 +794,20 @@ export class NearExecutor implements ChainExecutor {
     let hardTimer: ReturnType<typeof setTimeout> | null = null;
 
     const pickBest = (): QuotedNearRoute => {
-      let best = candidates[0]!;
-      for (let i = 1; i < candidates.length; i++) {
-        const c = candidates[i]!;
-        if (
-          c.expectedOut > best.expectedOut ||
-          (c.expectedOut === best.expectedOut && c.kind === "rhea-v1" && best.kind !== "rhea-v1")
-        ) {
-          best = c;
+      let bestV1: Extract<QuotedNearRoute, { kind: "rhea-v1" }> | null = null;
+      let bestDcl: Extract<QuotedNearRoute, { kind: "rhea-dcl" }> | null = null;
+      for (const c of candidates) {
+        if (c.kind === "rhea-v1") {
+          if (!bestV1 || c.expectedOut > bestV1.expectedOut) bestV1 = c;
+        } else {
+          if (!bestDcl || c.expectedOut > bestDcl.expectedOut) bestDcl = c;
         }
       }
-      return best;
+      if (bestV1 && bestDcl) {
+        // Prefer 1-tx Rhea V1 over 2-tx Rhea DCL when within 50 bps (0.5%)
+        return bestV1.expectedOut * 10_000n >= bestDcl.expectedOut * 9_950n ? bestV1 : bestDcl;
+      }
+      return (bestV1 ?? bestDcl)!;
     };
 
     return new Promise<QuotedNearRoute>((resolve, reject) => {
@@ -932,6 +935,8 @@ export class NearExecutor implements ChainExecutor {
     senderAccountId: string,
     waitUntil: "EXECUTED_OPTIMISTIC" | "FINAL" = "EXECUTED_OPTIMISTIC",
   ): Promise<{ checks: { rpc: string; ok: boolean }[]; receiptsOutcome: readonly NearReceiptOutcome[] }> {
+    const rpcWaitUntil = waitUntil === "EXECUTED_OPTIMISTIC" ? "NONE" : "FINAL";
+    const rpcTimeoutMs = waitUntil === "EXECUTED_OPTIMISTIC" ? 2_500 : 4_500;
     const pollUrl = async (url: string, attempts: number, delayMs: number, bailOnTransportErr: boolean) => {
       for (let i = 0; i < attempts; i++) {
         try {
@@ -942,24 +947,31 @@ export class NearExecutor implements ChainExecutor {
               jsonrpc: "2.0",
               id: 1,
               method: "EXPERIMENTAL_tx_status",
-              params: { tx_hash: txHash, sender_account_id: senderAccountId, wait_until: waitUntil },
+              params: { tx_hash: txHash, sender_account_id: senderAccountId, wait_until: rpcWaitUntil },
             }),
-            signal: AbortSignal.timeout(4_500),
+            signal: AbortSignal.timeout(rpcTimeoutMs),
           });
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const j = (await r.json()) as {
             result?: NearSendTxOutcome;
             error?: { cause?: { name?: string }; name?: string };
           };
-          if (
-            j.result &&
-            j.result.status &&
-            (!j.result.final_execution_status || NEAR_EXECUTED_STATUSES.has(j.result.final_execution_status))
-          ) {
-            const fail =
-              Boolean(j.result.status.Failure) ||
-              (j.result.receipts_outcome ?? []).some((ro) => Boolean(ro.outcome?.status?.Failure));
-            return { found: true as const, ok: !fail, receiptsOutcome: j.result.receipts_outcome ?? [] };
+          if (j.result) {
+            if (j.result.status?.Failure || j.result.transaction_outcome?.outcome?.status?.Failure) {
+              return { found: true as const, ok: false, receiptsOutcome: j.result.receipts_outcome ?? [] };
+            }
+            if (waitUntil === "FINAL") {
+              const isFinalStatus = !j.result.final_execution_status || j.result.final_execution_status === "FINAL";
+              if (isFinalStatus && j.result.status) {
+                const fail = (j.result.receipts_outcome ?? []).some((ro) => Boolean(ro.outcome?.status?.Failure));
+                return { found: true as const, ok: !fail, receiptsOutcome: j.result.receipts_outcome ?? [] };
+              }
+            } else {
+              const parsed = parseNearExecutionOutcome(j.result);
+              if (parsed.executed) {
+                return { found: true as const, ok: parsed.ok, receiptsOutcome: j.result.receipts_outcome ?? [] };
+              }
+            }
           }
           // Non-propagation RPC errors (other than UNKNOWN_TRANSACTION / TIMEOUT_ERROR) fail over fast
           const errName = j.error?.cause?.name ?? j.error?.name ?? "";
@@ -976,14 +988,16 @@ export class NearExecutor implements ChainExecutor {
     };
 
     const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
-    const primary = await pollUrl(this.rpcs[0], 30, 250, hasBackup);
+    const primaryAttempts = waitUntil === "EXECUTED_OPTIMISTIC" ? 45 : 30;
+    const backupAttempts = waitUntil === "EXECUTED_OPTIMISTIC" ? 35 : 30;
+    const primary = await pollUrl(this.rpcs[0], primaryAttempts, 250, hasBackup);
     if (primary.found) {
       return { checks: [{ rpc: redactRpcUrl(this.rpcs[0]), ok: primary.ok }], receiptsOutcome: primary.receiptsOutcome };
     }
 
     if (hasBackup) {
       const backupUrl = this.rpcs[1]!;
-      const backup = await pollUrl(backupUrl, 30, 250, false);
+      const backup = await pollUrl(backupUrl, backupAttempts, 250, false);
       return { checks: [{ rpc: redactRpcUrl(backupUrl), ok: backup.ok }], receiptsOutcome: backup.receiptsOutcome };
     }
 
@@ -1495,6 +1509,7 @@ export class NearExecutor implements ChainExecutor {
     signedTxBase64: string,
     txHash: string,
     waitUntil: "EXECUTED_OPTIMISTIC" | "INCLUDED",
+    returnOnIncluded = true,
   ): Promise<{ checks: { rpc: string; ok: boolean }[]; receiptsOutcome: readonly NearReceiptOutcome[] }> {
     const candidates = [this.rpcs[0], ...this.rpcs.filter((u) => u !== this.rpcs[0])];
     let broadcastAccepted = false;
@@ -1513,7 +1528,7 @@ export class NearExecutor implements ChainExecutor {
             method: "send_tx",
             params: { signed_tx_base64: signedTxBase64, wait_until: waitUntil },
           }),
-          signal: AbortSignal.timeout(8_000),
+          signal: AbortSignal.timeout(4_000),
         });
         if (!r.ok) {
           if (r.status >= 500) hadAmbiguousSend = true;
@@ -1547,20 +1562,24 @@ export class NearExecutor implements ChainExecutor {
             receiptsOutcome: j.result?.receipts_outcome ?? [],
           };
         }
+        if (j.result?.status?.Failure || j.result?.transaction_outcome?.outcome?.status?.Failure) {
+          return {
+            checks: [{ rpc: redactRpcUrl(candidate), ok: false }],
+            receiptsOutcome: j.result?.receipts_outcome ?? [],
+          };
+        }
         if (
+          returnOnIncluded &&
           waitUntil === "INCLUDED" &&
           j.result?.final_execution_status &&
           NEAR_INCLUDED_STATUSES.has(j.result.final_execution_status)
         ) {
-          const includedFailed =
-            Boolean(j.result.status?.Failure) ||
-            Boolean(j.result.transaction_outcome?.outcome?.status?.Failure);
           return {
-            checks: [{ rpc: redactRpcUrl(candidate), ok: !includedFailed }],
+            checks: [{ rpc: redactRpcUrl(candidate), ok: true }],
             receiptsOutcome: j.result?.receipts_outcome ?? [],
           };
         }
-        // RPC returned NONE / STARTED / non-execution ack -> fall back cleanly to verifyFinality(EXECUTED_OPTIMISTIC)
+        // RPC returned INCLUDED / NONE / STARTED and execution is still pending -> poll verifyFinality(EXECUTED_OPTIMISTIC -> NONE)
         return this.verifyFinality(txHash, this.floatId, "EXECUTED_OPTIMISTIC");
       } catch (e) {
         if ((e as { isCleanValidationReject?: boolean }).isCleanValidationReject) {
@@ -1599,14 +1618,14 @@ export class NearExecutor implements ChainExecutor {
     signedTxBase64: string,
     txHash: string,
   ): Promise<{ checks: { rpc: string; ok: boolean }[]; receiptsOutcome: readonly NearReceiptOutcome[] }> {
-    return this.sendTxWithWaitUntil(signedTxBase64, txHash, "EXECUTED_OPTIMISTIC");
+    return this.sendTxWithWaitUntil(signedTxBase64, txHash, "INCLUDED", false);
   }
 
   private sendTxIncluded(
     signedTxBase64: string,
     txHash: string,
   ): Promise<{ checks: { rpc: string; ok: boolean }[]; receiptsOutcome: readonly NearReceiptOutcome[] }> {
-    return this.sendTxWithWaitUntil(signedTxBase64, txHash, "INCLUDED");
+    return this.sendTxWithWaitUntil(signedTxBase64, txHash, "INCLUDED", true);
   }
 
   private async dispatchAndAwaitOptimistic(
