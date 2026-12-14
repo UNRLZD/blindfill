@@ -259,7 +259,7 @@ function redactErrorText(err: unknown, targetUrl?: string): string {
   }
   return msg
     .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1")
-    .replace(/([?&](?:api[-_]?key|apikey|key|token|secret)=)[^&\s)'"]+/gi, "$1[REDACTED]");
+    .replace(/([?&](?:api[-_]?key|apikey|d?key|token|access[-_]?token|secret)=)[^&\s)'"]+/gi, "$1[REDACTED]");
 }
 
 function logEvent(level: number, msg: string, fields: Record<string, unknown> = {}): void {
@@ -1026,15 +1026,13 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           });
 
           const ex = executors[stored.response.chain]!;
-          let storagePrepErr: Error | undefined;
           const storagePrepPromise: Promise<PreparedBuyStorage | undefined> = ex?.prepareBuyStorage
             ? chainMutex
                 .runExclusive(stored.response.chain, () => ex.prepareBuyStorage!(stored.buyQuote, body.recipientW))
                 .catch((err) => {
-                  storagePrepErr = err instanceof Error ? err : new Error(String(err));
                   logEvent(40, "prepareBuyStorage skipped", {
                     chain: stored.response.chain,
-                    err: redactErrorText(storagePrepErr),
+                    err: redactErrorText(err),
                   });
                   return undefined;
                 })

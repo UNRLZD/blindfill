@@ -28,20 +28,18 @@ const IMPLICIT_INIT = 2_000_000_000_000_000_000_000n; // 0.002 NEAR
 const DEFAULT_TOKEN_STORAGE = 1_250_000_000_000_000_000_000n; // 0.00125 NEAR
 /** Hard safety cap on NEP-145 token storage_deposit (0.025 NEAR) so permissionless malicious contracts can never drain Solver float. */
 const MAX_NEAR_TOKEN_STORAGE = 25_000_000_000_000_000_000_000n;
+/** Pre-finality griefing cap on NEP-145 token storage_deposit (0.0025 NEAR, covers RHEA/QTC/SWEAT 0.0009-0.00125 NEAR). */
+const MAX_PREFINALITY_TOKEN_STORAGE = 2_500_000_000_000_000_000_000n;
 // Calibrated from Phase 0 live mainnet measurement (0.0144 NEAR total overhead incl. 0.0071 NEAR account_creation_charge)
 const NEAR_OVERHEAD_YOCTO = 15_000_000_000_000_000_000_000n;
 const NEAR_ACCOUNT_RE = /^[a-z0-9._-]{2,64}$/;
 const QUOTE_SOFT_CAP_MS = 1200;
+const QUOTE_HARD_TIMEOUT_MS = 8_000;
 
-/** Strips query params (?apiKey=...) and credentials from RPC URLs before logging or surfacing errors. */
+/** Strips path, query params (?apiKey=...), fragments, and credentials from RPC URLs before logging or surfacing errors. */
 export function redactRpcUrl(url: string): string {
   try {
-    const u = new URL(url);
-    const afterAuthority = url.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]+/, "");
-    if (u.pathname === "/" && !afterAuthority.startsWith("/")) {
-      return u.origin;
-    }
-    return `${u.origin}${u.pathname}`;
+    return new URL(url).origin;
   } catch {
     return url.split(/[?#]/, 1)[0] ?? "";
   }
@@ -367,7 +365,7 @@ export class NearExecutor implements ChainExecutor {
     }
     msg = msg
       .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1")
-      .replace(/([?&](?:api[-_]?key|apikey|key|token|secret)=)[^&\s)'"]+/gi, "$1[REDACTED]");
+      .replace(/([?&](?:api[-_]?key|apikey|d?key|token|access[-_]?token|secret)=)[^&\s)'"]+/gi, "$1[REDACTED]");
     if (msg === base.message) return base;
     const sanitized = new Error(msg);
     sanitized.name = base.name;
@@ -488,14 +486,14 @@ export class NearExecutor implements ChainExecutor {
       slippage: (slippageBps / 10_000).toString(),
     });
     const { signal, cleanup } = createTimeoutAbortController(5_000, parentSignal);
-    let r: Response;
+    let j: RheaSmartRouterResponse | null;
     try {
-      r = await fetch(`${RHEA_SMARTROUTER_URL}?${q}`, { signal });
+      const r = await fetch(`${RHEA_SMARTROUTER_URL}?${q}`, { signal });
+      if (!r.ok) return null;
+      j = (await r.json()) as RheaSmartRouterResponse | null;
     } finally {
       cleanup();
     }
-    if (!r.ok) return null;
-    const j = (await r.json()) as RheaSmartRouterResponse | null;
     if (!j || j.result_code !== 0 || !j.result_data || typeof j.result_data !== "object") {
       return null;
     }
@@ -609,14 +607,7 @@ export class NearExecutor implements ChainExecutor {
       slippage: (boundedSlippage / 10_000).toString(),
     });
     const { signal, cleanup } = createTimeoutAbortController(7_000, parentSignal);
-    let r: Response;
-    try {
-      r = await fetch(`https://router.intear.tech/route?${q}`, { signal });
-    } finally {
-      cleanup();
-    }
-    if (!r.ok) throw new Error(`Intear router HTTP ${r.status}`);
-    const routes = (await r.json()) as Array<{
+    let routes: Array<{
       dex_id?: string;
       estimated_amount?: { amount_out?: string };
       worst_case_amount?: { amount_out?: string };
@@ -627,6 +618,13 @@ export class NearExecutor implements ChainExecutor {
         };
       }>;
     }>;
+    try {
+      const r = await fetch(`https://router.intear.tech/route?${q}`, { signal });
+      if (!r.ok) throw new Error(`Intear router HTTP ${r.status}`);
+      routes = (await r.json()) as typeof routes;
+    } finally {
+      cleanup();
+    }
     if (!Array.isArray(routes)) return [];
 
     const candidates: QuotedNearRoute[] = [];
@@ -764,6 +762,7 @@ export class NearExecutor implements ChainExecutor {
     let softCapExpired = false;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let hardTimer: ReturnType<typeof setTimeout> | null = null;
 
     const pickBest = (): QuotedNearRoute => {
       let best = candidates[0]!;
@@ -787,6 +786,10 @@ export class NearExecutor implements ChainExecutor {
           clearTimeout(timer);
           timer = null;
         }
+        if (hardTimer) {
+          clearTimeout(hardTimer);
+          hardTimer = null;
+        }
         ac.abort();
         if (candidates.length === 0) {
           reject(new Error(`No Rhea route found for ${tokenIn} -> ${tokenOut}`));
@@ -809,6 +812,11 @@ export class NearExecutor implements ChainExecutor {
         maybeFinish();
       }, QUOTE_SOFT_CAP_MS);
       timer.unref?.();
+
+      hardTimer = setTimeout(() => {
+        finish();
+      }, QUOTE_HARD_TIMEOUT_MS);
+      hardTimer.unref?.();
 
       this.quoteRheaSmartRouter(tokenIn, tokenOut, amountIn, slippageBps, ac.signal)
         .then((res) => {
@@ -1078,17 +1086,28 @@ export class NearExecutor implements ChainExecutor {
         throw new Error(`Refusing NEAR token storage_deposit (${storageMin}) exceeding safety cap (${MAX_NEAR_TOKEN_STORAGE})`);
       }
 
+      const allowPrefinalityStorage = storageMin <= MAX_PREFINALITY_TOKEN_STORAGE;
       const [wrapBal, tokStorage, floatTokStorage] = await Promise.all([
         this.view<string>(WRAP, "ft_balance_of", { account_id: this.floatId }, "optimistic")
           .then((v) => BigInt(v))
           .catch(() => 0n),
-        this.view<unknown>(quote.tokenOut, "storage_balance_of", { account_id: recipientW }, "optimistic").catch(() => null),
-        isDcl
+        allowPrefinalityStorage
+          ? this.view<unknown>(quote.tokenOut, "storage_balance_of", { account_id: recipientW }, "optimistic").catch(() => null)
+          : Promise.resolve<unknown>(null),
+        allowPrefinalityStorage && isDcl
           ? this.view<unknown>(quote.tokenOut, "storage_balance_of", { account_id: this.floatId }, "optimistic").catch(() => null)
           : Promise.resolve<unknown>(null),
       ]);
 
       await this.ensureWnearBuffer(amountIn, wrapBal);
+
+      if (!allowPrefinalityStorage) {
+        return {
+          txHashes: [],
+          recipientRegistered: false,
+          floatRegistered: false,
+        };
+      }
 
       const txHashes: string[] = [];
       const storageTxHash = await this.ensureBatchedTokenStorage({
@@ -1106,7 +1125,6 @@ export class NearExecutor implements ChainExecutor {
         txHashes,
         recipientRegistered: true,
         floatRegistered: true,
-        preWrapped: true,
       };
     });
   }
@@ -1135,17 +1153,15 @@ export class NearExecutor implements ChainExecutor {
     // permanently drops the lower nonce such as storage_deposit).
     // Pre-buy read checks are independent and run in parallel via Promise.all.
     const additionalTxHashes: string[] = [...(preparedStorage?.txHashes ?? [])];
-    const needWrapCheck = !preparedStorage?.preWrapped;
     const needRecipientStorageCheck = !preparedStorage?.recipientRegistered;
     const needFloatStorageCheck = isDcl && !preparedStorage?.floatRegistered;
+    let checkedWrapBalInSetup = false;
 
-    if (needWrapCheck || needRecipientStorageCheck || needFloatStorageCheck) {
+    if (needRecipientStorageCheck || needFloatStorageCheck) {
       const [wrapBal, initialTokStorage, initialFloatTokStorage] = await Promise.all([
-        needWrapCheck
-          ? this.view<string>(WRAP, "ft_balance_of", { account_id: this.floatId }, "optimistic")
-              .then((v) => BigInt(v))
-              .catch(() => 0n)
-          : Promise.resolve(amountIn),
+        this.view<string>(WRAP, "ft_balance_of", { account_id: this.floatId }, "optimistic")
+          .then((v) => BigInt(v))
+          .catch(() => 0n),
         needRecipientStorageCheck
           ? this.view<unknown>(quote.tokenOut, "storage_balance_of", { account_id: recipientW }, "optimistic").catch(() => null)
           : Promise.resolve<unknown>(true),
@@ -1155,9 +1171,8 @@ export class NearExecutor implements ChainExecutor {
       ]);
 
       // 1. Ensure float has wrap.near storage & pre-wrapped wNEAR buffer so 75%+ of buys skip near_deposit
-      if (needWrapCheck) {
-        await this.ensureWnearBuffer(amountIn, wrapBal);
-      }
+      await this.ensureWnearBuffer(amountIn, wrapBal);
+      checkedWrapBalInSetup = true;
 
       // 2. Ensure W (and floatId for DCL) has NEP-145 token storage registered BEFORE swapping
       // in a SINGLE batched NEAR transaction on quote.tokenOut.
@@ -1176,11 +1191,21 @@ export class NearExecutor implements ChainExecutor {
     if (isDcl) {
       // 3 (DCL): Swap wNEAR -> tokenOut on dclv2.ref-labs.near into floatId, verify floatDelta,
       // then deliver exact floatDelta via ft_transfer to recipientW.
-      const [preFloatTokBalRaw, preRecipientTokBalRaw, swapTxParams] = await Promise.all([
+      const [preFloatTokBalRaw, preRecipientTokBalRaw, initialWrapBal, initialSwapTxParams] = await Promise.all([
         this.view<string>(quote.tokenOut, "ft_balance_of", { account_id: this.floatId }, "optimistic"),
         this.view<string>(quote.tokenOut, "ft_balance_of", { account_id: recipientW }, "optimistic"),
+        checkedWrapBalInSetup
+          ? Promise.resolve(amountIn)
+          : this.view<string>(WRAP, "ft_balance_of", { account_id: this.floatId }, "optimistic")
+              .then((v) => BigInt(v))
+              .catch(() => 0n),
         this.resolveTxParams(),
       ]);
+      let swapTxParams = initialSwapTxParams;
+      if (!checkedWrapBalInSetup && initialWrapBal < amountIn) {
+        await this.ensureWnearBuffer(amountIn, initialWrapBal);
+        swapTxParams = await this.resolveTxParams();
+      }
       const preFloatTokBal = BigInt(preFloatTokBalRaw);
       const preRecipientTokBal = BigInt(preRecipientTokBalRaw);
       const minOut = BigInt(quote.minAmountOut);
@@ -1282,10 +1307,20 @@ export class NearExecutor implements ChainExecutor {
     }
 
     // 3 (V1): Execute swap into registered W using fast EXECUTED_OPTIMISTIC confirmation
-    const [preTokBalRaw, swapTxParams] = await Promise.all([
+    const [preTokBalRaw, initialWrapBal, initialSwapTxParams] = await Promise.all([
       this.view<string>(quote.tokenOut, "ft_balance_of", { account_id: recipientW }, "optimistic"),
+      checkedWrapBalInSetup
+        ? Promise.resolve(amountIn)
+        : this.view<string>(WRAP, "ft_balance_of", { account_id: this.floatId }, "optimistic")
+            .then((v) => BigInt(v))
+            .catch(() => 0n),
       this.resolveTxParams(),
     ]);
+    let swapTxParams = initialSwapTxParams;
+    if (!checkedWrapBalInSetup && initialWrapBal < amountIn) {
+      await this.ensureWnearBuffer(amountIn, initialWrapBal);
+      swapTxParams = await this.resolveTxParams();
+    }
     const preTokBal = BigInt(preTokBalRaw);
     const swapMsg = { actions: ctx.actions, swap_out_recipient: recipientW, skip_unwrap_near: true, skip_degen_price_sync: true };
     const swapTx = createTransaction(
@@ -1336,7 +1371,7 @@ export class NearExecutor implements ChainExecutor {
   private async nextFloatNonce(): Promise<{ nonce: bigint; blockHash?: string }> {
     const ak = await this.rpc<{ nonce: string | number; block_hash?: string }>("query", {
       request_type: "view_access_key",
-      finality: "optimistic",
+      finality: "final",
       account_id: this.floatId,
       public_key: this.kp.getPublicKey().toString(),
     });

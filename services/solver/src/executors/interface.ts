@@ -50,7 +50,6 @@ export interface PreparedBuyStorage {
   readonly txHashes: readonly string[];
   readonly recipientRegistered: boolean;
   readonly floatRegistered: boolean;
-  readonly preWrapped: boolean;
 }
 
 export interface ChainExecutor {
