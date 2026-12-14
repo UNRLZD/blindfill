@@ -3,11 +3,12 @@ import {
   type SellPrepareResponse,
   type SellSubmitRequest,
 } from "@unrlzd/blindfill";
-import { encodeFunctionData, parseAbi, parseEther, parseTransaction, recoverTransactionAddress } from "viem";
+import { encodeFunctionData, keccak256, parseAbi, parseEther, parseTransaction, recoverTransactionAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { EXPLORER_TX_URL } from "../config.js";
 import { AsyncKeyedMutex } from "../fs-atomic.js";
 import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type ExecutedBuyResult, type ExecutedSellResult } from "./interface.js";
+import { redactRpcUrl } from "./near.js";
 import { getLiveNativeUsdPrice } from "./price-cache.js";
 
 const MC3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
@@ -137,6 +138,23 @@ export class EvmExecutor implements ChainExecutor {
     return this.account.address;
   }
 
+  private sanitizeRpcError(err: unknown): Error {
+    const base = err instanceof Error ? err : new Error(String(err));
+    let msg = base.message;
+    for (const rawUrl of this.rpcs) {
+      if (rawUrl && msg.includes(rawUrl)) {
+        msg = msg.split(rawUrl).join(redactRpcUrl(rawUrl));
+      }
+    }
+    msg = msg
+      .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1")
+      .replace(/([?&](?:api[-_]?key|apikey|d?key|token|access[-_]?token|secret)=)[^&\s)'"]+/gi, "$1[REDACTED]");
+    if (msg === base.message) return base;
+    const sanitized = new Error(msg);
+    sanitized.name = base.name;
+    return sanitized;
+  }
+
   private async rpc<T>(method: string, params: unknown[], url = this.rpcs[0]): Promise<T> {
     let lastErr: unknown;
     for (const candidate of [url, ...this.rpcs.filter((u) => u !== url)]) {
@@ -147,14 +165,15 @@ export class EvmExecutor implements ChainExecutor {
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
           signal: AbortSignal.timeout(15_000),
         });
+        if (!r.ok) throw new Error(`${method} (${redactRpcUrl(candidate)}): HTTP ${r.status}`);
         const j = (await r.json()) as { result?: T; error?: { message?: string } };
-        if (j.error) throw new Error(`${method} (${candidate}): ${j.error.message ?? JSON.stringify(j.error)}`);
+        if (j.error) throw new Error(`${method} (${redactRpcUrl(candidate)}): ${j.error.message ?? JSON.stringify(j.error)}`);
         return j.result as T;
       } catch (e) {
         lastErr = e;
       }
     }
-    throw lastErr;
+    throw this.sanitizeRpcError(lastErr);
   }
 
   async getFloatBalance(): Promise<bigint> {
@@ -223,6 +242,7 @@ export class EvmExecutor implements ChainExecutor {
           }),
           signal: AbortSignal.timeout(4_000),
         });
+        if (!r.ok) continue;
         j = (await r.json()) as { result?: string; error?: { code?: number; message?: string } } | null;
       } catch {
         // Transient RPC timeout / HTTP gateway HTML / network failure: try backup or degrade gracefully
@@ -287,16 +307,92 @@ export class EvmExecutor implements ChainExecutor {
   }
 
   private async rpcSingle<T>(url: string, method: string, params: unknown[]): Promise<T> {
-    const r = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (!r.ok) throw new Error(`${method} (${url}): HTTP ${r.status}`);
-    const j = (await r.json()) as { result?: T; error?: { message?: string } };
-    if (j.error) throw new Error(`${method} (${url}): ${j.error.message ?? JSON.stringify(j.error)}`);
-    return j.result as T;
+    try {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!r.ok) throw new Error(`${method} (${redactRpcUrl(url)}): HTTP ${r.status}`);
+      const j = (await r.json()) as { result?: T; error?: { message?: string } };
+      if (j.error) throw new Error(`${method} (${redactRpcUrl(url)}): ${j.error.message ?? JSON.stringify(j.error)}`);
+      return j.result as T;
+    } catch (e) {
+      throw this.sanitizeRpcError(e);
+    }
+  }
+
+  private async isTxSeenOnChain(txHash: string, candidates: readonly string[]): Promise<boolean> {
+    for (const url of candidates) {
+      const [rec, tx] = await Promise.all([
+        this.rpcSingle<unknown | null>(url, "eth_getTransactionReceipt", [txHash]).catch(() => null),
+        this.rpcSingle<unknown | null>(url, "eth_getTransactionByHash", [txHash]).catch(() => null),
+      ]);
+      if (rec || tx) return true;
+    }
+    return false;
+  }
+
+  private async sendRawTxSafe(rawSigned: string): Promise<string> {
+    const computedHash = keccak256(rawSigned as `0x${string}`);
+    const candidates = this.rpcs[1] && this.rpcs[1] !== this.rpcs[0] ? [this.rpcs[0], this.rpcs[1]] : [this.rpcs[0]];
+    let hadAmbiguousSend = false;
+    let checkOnChain = false;
+    let lastErr: unknown;
+
+    for (let idx = 0; idx < candidates.length; idx++) {
+      const candidate = candidates[idx]!;
+      try {
+        const r = await fetch(candidate, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransaction", params: [rawSigned] }),
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (!r.ok) {
+          hadAmbiguousSend = true;
+          throw new Error(`eth_sendRawTransaction (${redactRpcUrl(candidate)}): HTTP ${r.status}`);
+        }
+        const j = (await r.json()) as { result?: string; error?: { code?: number; message?: string } };
+        if (j.error) {
+          const msg = j.error.message ?? JSON.stringify(j.error);
+          const rpcErr = new Error(`eth_sendRawTransaction (${redactRpcUrl(candidate)}): ${msg}`);
+          if (/already known|known transaction/i.test(msg)) {
+            checkOnChain = true;
+            lastErr = rpcErr;
+            break;
+          }
+          if (
+            idx === 0 &&
+            !hadAmbiguousSend &&
+            /insufficient funds|nonce too low|invalid sender|execution reverted|intrinsic gas too low/i.test(msg)
+          ) {
+            throw Object.assign(rpcErr, { isDeterministicReject: true });
+          }
+          hadAmbiguousSend = true;
+          throw rpcErr;
+        }
+        if (typeof j.result === "string" && j.result.startsWith("0x")) {
+          return j.result;
+        }
+        hadAmbiguousSend = true;
+        throw new Error(`eth_sendRawTransaction (${redactRpcUrl(candidate)}): missing txHash result`);
+      } catch (e) {
+        if ((e as { isDeterministicReject?: boolean }).isDeterministicReject) {
+          throw this.sanitizeRpcError(e);
+        }
+        lastErr = e;
+        if (!String((e as Error)?.message ?? "").startsWith("eth_sendRawTransaction (")) {
+          hadAmbiguousSend = true;
+        }
+      }
+    }
+
+    if ((checkOnChain || hadAmbiguousSend) && (await this.isTxSeenOnChain(computedHash, candidates))) {
+      return computedHash;
+    }
+    throw this.sanitizeRpcError(lastErr);
   }
 
   /**
@@ -328,16 +424,16 @@ export class EvmExecutor implements ChainExecutor {
     const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
     const primary = await pollUrl(this.rpcs[0], 40, 150, hasBackup);
     if (primary.found) {
-      return [{ rpc: this.rpcs[0], ok: primary.ok, blockNumber: primary.blockNumber }];
+      return [{ rpc: redactRpcUrl(this.rpcs[0]), ok: primary.ok, blockNumber: primary.blockNumber }];
     }
 
     if (hasBackup) {
       const backupUrl = this.rpcs[1]!;
       const backup = await pollUrl(backupUrl, 16, 600, false);
-      return [{ rpc: backupUrl, ok: backup.ok, blockNumber: backup.blockNumber }];
+      return [{ rpc: redactRpcUrl(backupUrl), ok: backup.ok, blockNumber: backup.blockNumber }];
     }
 
-    return [{ rpc: this.rpcs[0], ok: false, blockNumber: null }];
+    return [{ rpc: redactRpcUrl(this.rpcs[0]), ok: false, blockNumber: null }];
   }
 
   private async waitReceiptPrimary(txHash: string): Promise<void> {
@@ -363,7 +459,7 @@ export class EvmExecutor implements ChainExecutor {
     }
     const txHash = await this.floatMutex.runExclusive("float", async () => {
       const nonceHex = await this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]);
-      const maxFeePerGas = (baseFee * 15n) / 10n + prio + 100_000n;
+      const maxFeePerGas = baseFee * 2n + prio + 1_000_000n;
       const rawSigned = await this.account.signTransaction({
         type: "eip1559",
         chainId: this.chainId,
@@ -375,7 +471,7 @@ export class EvmExecutor implements ChainExecutor {
         maxFeePerGas,
         maxPriorityFeePerGas: prio,
       });
-      return this.rpc<string>("eth_sendRawTransaction", [rawSigned]);
+      return this.sendRawTxSafe(rawSigned);
     });
     await this.waitReceiptPrimary(txHash);
     return txHash;
@@ -418,7 +514,7 @@ export class EvmExecutor implements ChainExecutor {
       ]);
       const baseFee = BigInt(block.baseFeePerGas ?? "0x1");
       const prio = BigInt(prioHex);
-      const maxFeePerGas = (baseFee * 15n) / 10n + prio + 100_000n;
+      const maxFeePerGas = baseFee * 2n + prio + 1_000_000n;
       const estGas = BigInt(estGasHex);
       const rawSigned = await this.account.signTransaction({
         type: "eip1559",
@@ -427,12 +523,12 @@ export class EvmExecutor implements ChainExecutor {
         to: MC3 as `0x${string}`,
         value: totalValue,
         data: mcData,
-        gas: (estGas * 125n) / 100n,
+        gas: (estGas * 130n) / 100n,
         maxFeePerGas,
         maxPriorityFeePerGas: prio,
       });
 
-      return this.rpc<string>("eth_sendRawTransaction", [rawSigned]);
+      return this.sendRawTxSafe(rawSigned);
     });
     let checks;
     let postTokBal;
@@ -483,7 +579,7 @@ export class EvmExecutor implements ChainExecutor {
     let nonce = Number(BigInt(nonceHex));
     const baseFee = BigInt(block.baseFeePerGas ?? "0x1");
     const prio = BigInt(prioHex);
-    const maxFeePerGas = (baseFee * 135n) / 100n + prio + 50_000n;
+    const maxFeePerGas = baseFee * 2n + prio + 1_000_000n;
 
     const stepsOut: Array<{
       readonly stepId: string;
@@ -510,7 +606,7 @@ export class EvmExecutor implements ChainExecutor {
           chainId: this.chainId,
         });
         const gasStr = d.gas !== undefined && d.gas !== null ? String(d.gas) : "";
-        const relayGas = /^\d+$/.test(gasStr) ? (BigInt(gasStr) * 125n) / 100n : 0n;
+        const relayGas = /^\d+$/.test(gasStr) ? (BigInt(gasStr) * 130n) / 100n : 0n;
         let gasLimit = relayGas > 600_000n ? relayGas : 600_000n;
         try {
           const est = BigInt(
@@ -518,7 +614,7 @@ export class EvmExecutor implements ChainExecutor {
               { from: req.walletAddressW, to: d.to, value: `0x${val.toString(16)}`, data: d.data },
             ]),
           );
-          gasLimit = (est * 125n) / 100n;
+          gasLimit = (est * 130n) / 100n;
         } catch {
           if (stepId === "approve") gasLimit = 65_000n;
         }
@@ -638,7 +734,7 @@ export class EvmExecutor implements ChainExecutor {
 
     let checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }> = [];
     for (const rawHex of req.signedPayload.signedTxsHex) {
-      const hash = await this.rpc<string>("eth_sendRawTransaction", [rawHex]);
+      const hash = await this.sendRawTxSafe(rawHex);
       hashes.push(hash);
       checks = await this.verifyFinality(hash);
       if (!checks.every((c) => c.ok)) throw new Error(`${this.chain} sell step ${hash} failed on-chain finality check`);

@@ -109,7 +109,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
   config: SolverConfig;
   secrets: SolverSecrets;
 } {
-  const heliusKey = env.HELIUS_API_KEY;
+  const heliusKey = env.HELIUS_API_KEY?.trim() || undefined;
   const solRpc1 = heliusKey ? `https://mainnet.helius-rpc.com/?api-key=${heliusKey}` : "https://api.mainnet-beta.solana.com";
   const inviteRaw = env.BLINDFILL_INVITE_CODES ?? "unrlzd-blindfill-2026";
 
@@ -128,9 +128,9 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     codexMaxCallsPerDay: Number(env.CODEX_MAX_CALLS_PER_DAY ?? "300"),
     inviteCodes: inviteRaw.split(",").map((s) => s.trim()).filter(Boolean),
     nearRpcs: [env.NEAR_RPC_1?.trim() || "https://free.rpc.fastnear.com", env.NEAR_RPC_2?.trim() || "https://near.drpc.org"],
-    solRpcs: [env.SOL_RPC_1 ?? solRpc1, env.SOL_RPC_2 ?? "https://solana-rpc.publicnode.com"],
-    baseRpcs: [env.BASE_RPC_1 ?? "https://base-rpc.publicnode.com", env.BASE_RPC_2 ?? "https://mainnet.base.org"],
-    hoodRpcs: [env.HOOD_RPC_1 ?? "https://rpc.mainnet.chain.robinhood.com", env.HOOD_RPC_2 ?? "https://robinhood-rpc.publicnode.com"],
+    solRpcs: [env.SOL_RPC_1?.trim() || solRpc1, env.SOL_RPC_2?.trim() || "https://solana-rpc.publicnode.com"],
+    baseRpcs: [env.BASE_RPC_1?.trim() || "https://base-rpc.publicnode.com", env.BASE_RPC_2?.trim() || "https://mainnet.base.org"],
+    hoodRpcs: [env.HOOD_RPC_1?.trim() || "https://rpc.mainnet.chain.robinhood.com", env.HOOD_RPC_2?.trim() || "https://robinhood-rpc.publicnode.com"],
     journalDir: env.JOURNAL_DIR,
     rebalance: {
       enabled: env.REBALANCE_ENABLED === "true" || env.REBALANCE_ENABLED === "1",
