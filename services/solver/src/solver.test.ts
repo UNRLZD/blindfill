@@ -5320,6 +5320,9 @@ describe("@unrlzd/blindfill-solver", () => {
       }
       if (u.startsWith("https://router.intear.tech/route")) {
         intearHits += 1;
+        if (mode === "missing_min_out") {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
         const innerArgs = Buffer.from(
           JSON.stringify({
             receiver_id: "v2.ref-finance.near",
@@ -5371,11 +5374,11 @@ describe("@unrlzd/blindfill-solver", () => {
         rpcs: ["https://near-sr-a.invalid", "https://near-sr-b.invalid"],
       });
 
-      // 1) Single-hop RHEA direct quote: Intear is NEVER called
+      // 1) Single-hop RHEA parallel quote: SmartRouter beats Intear by output
       mode = "single_hop";
       const qRhea = await near.quoteBuy("token.rhealab.near", 1, 300, 0);
       expect(rheaHits).toBe(1);
-      expect(intearHits).toBe(0);
+      expect(intearHits).toBe(1);
       expect(new URL(lastRheaUrl).searchParams.get("pathDeep")).toBe("3");
       expect(new URL(lastRheaUrl).searchParams.get("slippage")).toBe("0.03");
       expect(qRhea.expectedOut).toBe("55906627875156528337");
@@ -5395,7 +5398,7 @@ describe("@unrlzd/blindfill-solver", () => {
       mode = "two_hop_pearl";
       const qPearl = await near.quoteBuy("prl.omft.near", 1, 300, 0);
       expect(rheaHits).toBe(2);
-      expect(intearHits).toBe(0);
+      expect(intearHits).toBe(2);
       expect(qPearl.expectedOut).toBe("80569384");
       expect(qPearl.minAmountOut).toBe("78152302");
       const pearlCtx = qPearl.rawContext as { actions: Array<Record<string, unknown>> };
@@ -5431,29 +5434,29 @@ describe("@unrlzd/blindfill-solver", () => {
           min_amount_out: "9700",
         },
       ]);
-      expect(intearHits).toBe(0);
+      expect(intearHits).toBe(3);
 
       // 3b) Multi-route response missing per-route min_amount_out is rejected cleanly and falls back to Intear (never submits min_amount_out: "0")
       mode = "multi_route_missing_min_out";
       const qMultiMissingMin = await near.quoteBuy("token.rhealab.near", 1, 300, 0);
-      expect(intearHits).toBe(1);
+      expect(intearHits).toBe(4);
       expect(qMultiMissingMin.expectedOut).toBe("999000");
-      expect(qMultiMissingMin.minAmountOut).toBe("969000");
+      expect(qMultiMissingMin.minAmountOut).toBe("969030");
 
       // 4) Empty routes from Rhea SmartRouter seamlessly fall back to Intear
       mode = "empty_routes";
       const qFallback = await near.quoteBuy("token.rhealab.near", 1, 300, 0);
-      expect(intearHits).toBe(2);
+      expect(intearHits).toBe(5);
       expect(qFallback.expectedOut).toBe("999000");
-      expect(qFallback.minAmountOut).toBe("969000");
+      expect(qFallback.minAmountOut).toBe("969030");
 
       // 5) Malformed split-route amount_in sum mismatch is rejected and falls back to Intear
       mode = "bad_split_sum";
       const qBadSplit = await near.quoteBuy("token.rhealab.near", 1, 300, 0);
-      expect(intearHits).toBe(3);
+      expect(intearHits).toBe(6);
       expect(qBadSplit.expectedOut).toBe("999000");
 
-      // 6) prepareSell ALSO uses Rhea SmartRouter first without hitting Intear
+      // 6) prepareSell ALSO queries SmartRouter + Intear in parallel and picks best route
       mode = "sell_single_hop";
       const sellPrep = await near.prepareSell({
         quoteId: "sell_rhea_direct_1",
@@ -5463,7 +5466,7 @@ describe("@unrlzd/blindfill-solver", () => {
         walletPublicKeyW: wWallet.publicKey,
         slippageBps: 300,
       });
-      expect(intearHits).toBe(3);
+      expect(intearHits).toBe(7);
       expect(sellPrep.expectedOut).toBe("500000000000000000000000");
       expect(sellPrep.minAmountOut).toBe("485000000000000000000000");
       expect(sellPrep.signingPayload.kind).toBe("near-delegate");
@@ -5697,6 +5700,804 @@ describe("@unrlzd/blindfill-solver", () => {
       await expect(evm.executeBuy(buyQ, wAccount.address)).rejects.toThrow(
         "Relay base buy re-quote returned 2 tx steps (expected 1)",
       );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("NearExecutor parallel best-route quoting picks RheaDcl when DCL beats V1, prefers Rhea V1 on win or exact tie, and sends max_wait_ms=2500 & dexes=Rhea,RheaDcl", async () => {
+    const kp = KeyPair.fromRandom("ed25519");
+    const floatId = "c".repeat(64);
+    const qtc = "qtc.omft.near";
+    const usdc = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+    const dclPools = [`${usdc}|wrap.near|100`, `${usdc}|${qtc}|2000`];
+    const origFetch = globalThis.fetch;
+
+    type QuoteCase = "dcl_13x_better" | "v1_beats_dcl" | "exact_tie" | "malformed_dcl_fallback";
+    let qCase: QuoteCase = "dcl_13x_better";
+    let lastIntearUrl = "";
+
+    const makeDclRoute = (
+      expectedOut: string,
+      minOut: string | undefined,
+      worstOut: string | undefined,
+      poolIds: unknown = dclPools,
+      outputToken = qtc,
+    ) => {
+      const swapObj: Record<string, unknown> = {
+        pool_ids: poolIds,
+        output_token: outputToken,
+        skip_unwrap_near: true,
+      };
+      if (minOut !== undefined) swapObj.min_output_amount = minOut;
+      const args = Buffer.from(
+        JSON.stringify({
+          receiver_id: "dclv2.ref-labs.near",
+          amount: "500000000000000000000000",
+          msg: JSON.stringify({ Swap: swapObj }),
+        }),
+      ).toString("base64");
+      return {
+        dex_id: "RheaDcl",
+        estimated_amount: { amount_out: expectedOut },
+        worst_case_amount: worstOut !== undefined ? { amount_out: worstOut } : {},
+        execution_instructions: [
+          {
+            NearTransaction: {
+              receiver_id: "wrap.near",
+              actions: [{ FunctionCall: { method_name: "ft_transfer_call", args } }],
+            },
+          },
+        ],
+      };
+    };
+
+    const makeV1SmartResp = (amountIn: string, expectedOut: string, minOut: string) => ({
+      result_code: 0,
+      result_data: {
+        routes: [
+          {
+            pools: [
+              {
+                pool_id: "5500",
+                token_in: "wrap.near",
+                token_out: qtc,
+                amount_in: amountIn,
+                min_amount_out: minOut,
+              },
+            ],
+            amount_in: amountIn,
+            min_amount_out: minOut,
+          },
+        ],
+        contract_in: "wrap.near",
+        contract_out: qtc,
+        amount_in: amountIn,
+        amount_out: expectedOut,
+      },
+    });
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(JSON.stringify({ status: { nearUsd: 2.0 } }), { status: 200 });
+      }
+      if (u.startsWith("https://smartrouter.rhea.finance/findPath")) {
+        const amtIn = new URL(u).searchParams.get("amountIn") ?? "500000000000000000000000";
+        if (qCase === "dcl_13x_better") {
+          return new Response(JSON.stringify(makeV1SmartResp(amtIn, "3200000000", "3100000000")), { status: 200 });
+        }
+        if (qCase === "v1_beats_dcl") {
+          return new Response(JSON.stringify(makeV1SmartResp(amtIn, "50000000000", "48500000000")), { status: 200 });
+        }
+        if (qCase === "exact_tie") {
+          return new Response(JSON.stringify(makeV1SmartResp(amtIn, "42000000000", "40740000000")), { status: 200 });
+        }
+        return new Response(JSON.stringify(makeV1SmartResp(amtIn, "3200000000", "3100000000")), { status: 200 });
+      }
+      if (u.startsWith("https://router.intear.tech/route")) {
+        lastIntearUrl = u;
+        if (qCase === "dcl_13x_better") {
+          return new Response(
+            JSON.stringify([makeDclRoute("42804024372", "41519903641", "41519903641")]),
+            { status: 200 },
+          );
+        }
+        if (qCase === "v1_beats_dcl") {
+          return new Response(
+            JSON.stringify([makeDclRoute("42000000000", "40740000000", "40740000000")]),
+            { status: 200 },
+          );
+        }
+        if (qCase === "exact_tie") {
+          return new Response(
+            JSON.stringify([makeDclRoute("42000000000", "40740000000", "40740000000")]),
+            { status: 200 },
+          );
+        }
+        // Malformed DCL routes (bad pool_id separator, 4 hops, wrong output_token) must all be rejected
+        return new Response(
+          JSON.stringify([
+            makeDclRoute("99999999999", "90000000000", "90000000000", ["bad_pool_without_pipes"]),
+            makeDclRoute("99999999999", "90000000000", "90000000000", ["a|b|1", "b|c|1", "c|d|1", "d|e|1"]),
+            makeDclRoute("99999999999", "90000000000", "90000000000", dclPools, "wrong.token.near"),
+          ]),
+          { status: 200 },
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      if (body.method === "query" && body.params.method_name === "storage_balance_bounds") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, result: { result: [...Buffer.from(JSON.stringify({ min: "1250000000000000000000" }))] } }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${u}`);
+    }) as typeof fetch;
+
+    try {
+      const near = new NearExecutor({
+        accountId: floatId,
+        privateKey: kp.toString(),
+        rpcs: ["https://near-dcl-q1.invalid", "https://near-dcl-q2.invalid"],
+      });
+
+      // 1) DCL 13x better than V1 -> picks RheaDcl and passes max_wait_ms=2500 & dexes=Rhea,RheaDcl
+      qCase = "dcl_13x_better";
+      const qDcl = await near.quoteBuy(qtc, 1, 300, 0);
+      const parsedIntear = new URL(lastIntearUrl);
+      expect(parsedIntear.searchParams.get("max_wait_ms")).toBe("2500");
+      expect(parsedIntear.searchParams.get("dexes")).toBe("Rhea,RheaDcl");
+      expect(qDcl.expectedOut).toBe("42804024372");
+      expect(qDcl.minAmountOut).toBe("41519903641");
+      expect(qDcl.rawContext).toMatchObject({ routeKind: "rhea-dcl", poolIds: dclPools });
+
+      // 2) V1 beats DCL -> picks Rhea V1
+      qCase = "v1_beats_dcl";
+      const qV1 = await near.quoteBuy(qtc, 1, 300, 0);
+      expect(qV1.expectedOut).toBe("50000000000");
+      expect(qV1.rawContext).toMatchObject({ routeKind: "rhea-v1" });
+
+      // 3) Exact tie -> prefers Rhea V1 (atomic 1-tx delivery)
+      qCase = "exact_tie";
+      const qTie = await near.quoteBuy(qtc, 1, 300, 0);
+      expect(qTie.expectedOut).toBe("42000000000");
+      expect(qTie.rawContext).toMatchObject({ routeKind: "rhea-v1" });
+
+      // 4) Malformed DCL candidates are rejected; valid V1 candidate wins
+      qCase = "malformed_dcl_fallback";
+      const qClean = await near.quoteBuy(qtc, 1, 300, 0);
+      expect(qClean.expectedOut).toBe("3200000000");
+      expect(qClean.rawContext).toMatchObject({ routeKind: "rhea-v1" });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("NearExecutor quoteBuy + executeBuy on rhea-dcl registers floatId storage, calls dclv2.ref-labs.near with hop-based gas, and delivers via ft_transfer", async () => {
+    const kp = KeyPair.fromRandom("ed25519");
+    const floatId = "d".repeat(64);
+    const recipientW = "e".repeat(64);
+    const qtc = "qtc.omft.near";
+    const usdc = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+    const twoHopPools = [`${usdc}|wrap.near|100`, `${usdc}|${qtc}|2000`];
+    const origFetch = globalThis.fetch;
+
+    let wRegistered = false;
+    let floatRegistered = false;
+    let floatTokBal = 0n;
+    let wTokBal = 0n;
+    const sentTxBuffers: Buffer[] = [];
+    const storageCheckedFor: string[] = [];
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(JSON.stringify({ status: { nearUsd: 2.0 } }), { status: 200 });
+      }
+      if (u.startsWith("https://smartrouter.rhea.finance/findPath")) {
+        return new Response(JSON.stringify({ result_code: 0, result_data: { routes: [], amount_out: "0" } }), { status: 200 });
+      }
+      if (u.startsWith("https://router.intear.tech/route")) {
+        const dclArgs = Buffer.from(
+          JSON.stringify({
+            receiver_id: "dclv2.ref-labs.near",
+            amount: "500000000000000000000000",
+            msg: JSON.stringify({
+              Swap: {
+                pool_ids: twoHopPools,
+                output_token: qtc,
+                min_output_amount: "41519903641",
+                skip_unwrap_near: true,
+              },
+            }),
+          }),
+        ).toString("base64");
+        return new Response(
+          JSON.stringify([
+            {
+              dex_id: "RheaDcl",
+              estimated_amount: { amount_out: "42804024372" },
+              worst_case_amount: { amount_out: "41519903641" },
+              execution_instructions: [
+                {
+                  NearTransaction: {
+                    receiver_id: "wrap.near",
+                    actions: [{ FunctionCall: { method_name: "ft_transfer_call", args: dclArgs } }],
+                  },
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      if (body.method === "block") return ok({ header: { hash: "11111111111111111111111111111111", height: 228_300_000 } });
+      if (body.method === "query") {
+        const p = body.params;
+        if (p.request_type === "view_account" && p.account_id === recipientW) {
+          return ok({ amount: "2000000000000000000000" });
+        }
+        if (p.request_type === "view_access_key") {
+          return ok({ nonce: "400" });
+        }
+        if (p.request_type === "call_function") {
+          const decodedArgs = JSON.parse(Buffer.from(String(p.args_base64), "base64").toString()) as { account_id?: string };
+          if (p.method_name === "storage_balance_bounds") {
+            return ok({ result: [...Buffer.from(JSON.stringify({ min: "1250000000000000000000" }))] });
+          }
+          if (p.account_id === "wrap.near" && p.method_name === "ft_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify("5000000000000000000000000"))] });
+          }
+          if (p.account_id === qtc && p.method_name === "storage_balance_of") {
+            storageCheckedFor.push(decodedArgs.account_id ?? "");
+            const isReg = decodedArgs.account_id === recipientW ? wRegistered : floatRegistered;
+            return ok({ result: [...Buffer.from(JSON.stringify(isReg ? { total: "1250000000000000000000" } : null))] });
+          }
+          if (p.account_id === qtc && p.method_name === "ft_balance_of") {
+            const bal = decodedArgs.account_id === recipientW ? wTokBal : floatTokBal;
+            return ok({ result: [...Buffer.from(JSON.stringify(bal.toString()))] });
+          }
+        }
+      }
+      if (body.method === "send_tx") {
+        const raw = Buffer.from(String(body.params.signed_tx_base64), "base64");
+        sentTxBuffers.push(raw);
+        const step = sentTxBuffers.length;
+        if (step === 1) {
+          // storage_deposit for recipientW
+          wRegistered = true;
+        } else if (step === 2) {
+          // storage_deposit for floatId
+          floatRegistered = true;
+        } else if (step === 3) {
+          // DCL swap on wrap.near -> dclv2.ref-labs.near -> credits floatId
+          floatTokBal += 42_500_000_000n;
+        } else if (step === 4) {
+          // ft_transfer exact floatDelta from floatId -> recipientW
+          floatTokBal -= 42_500_000_000n;
+          wTokBal += 42_500_000_000n;
+        }
+        return ok({
+          final_execution_status: "EXECUTED_OPTIMISTIC",
+          status: { SuccessValue: "" },
+          receipts_outcome: [{ outcome: { status: { SuccessValue: "" } } }],
+        });
+      }
+      throw new Error(`Unexpected DCL buy call: ${u} ${JSON.stringify(init?.body ?? "")}`);
+    }) as typeof fetch;
+
+    try {
+      const near = new NearExecutor({
+        accountId: floatId,
+        privateKey: kp.toString(),
+        rpcs: ["https://near-dcl-buy-a.invalid", "https://near-dcl-buy-b.invalid"],
+      });
+
+      const quote = await near.quoteBuy(qtc, 1, 300, 0);
+      expect(quote.rawContext).toMatchObject({ routeKind: "rhea-dcl", poolIds: twoHopPools });
+
+      const res = await near.executeBuy(quote, recipientW);
+      expect(storageCheckedFor).toContain(recipientW);
+      expect(storageCheckedFor).toContain(floatId);
+      expect(sentTxBuffers).toHaveLength(4);
+      expect(res.deliveredAmount).toBe("42500000000");
+      // additionalTxHashes includes recipientW storage, floatId storage, and DCL swap tx
+      expect(res.additionalTxHashes).toHaveLength(3);
+
+      // Verify tx #3 (DCL swap) targets dclv2.ref-labs.near with exact Swap msg and 125 TGas (2-hop)
+      const swapTxBuf = sentTxBuffers[2]!;
+      expect(swapTxBuf.toString("utf8")).toContain("ft_transfer_call");
+      const swapArgsOffset = swapTxBuf.indexOf(Buffer.from('{"receiver_id":"dclv2.ref-labs.near"'));
+      expect(swapArgsOffset).toBeGreaterThan(4);
+      const swapArgsLen = swapTxBuf.readUInt32LE(swapArgsOffset - 4);
+      const parsedSwapArgs = JSON.parse(swapTxBuf.subarray(swapArgsOffset, swapArgsOffset + swapArgsLen).toString("utf8")) as {
+        receiver_id: string;
+        amount: string;
+        msg: string;
+      };
+      expect(parsedSwapArgs.receiver_id).toBe("dclv2.ref-labs.near");
+      expect(JSON.parse(parsedSwapArgs.msg)).toEqual({
+        Swap: {
+          pool_ids: twoHopPools,
+          output_token: qtc,
+          min_output_amount: "41519903641",
+          skip_unwrap_near: true,
+        },
+      });
+      const expected2HopGas = Buffer.alloc(8);
+      expected2HopGas.writeBigUInt64LE(125n * 10n ** 12n);
+      expect(swapTxBuf.includes(expected2HopGas)).toBe(true);
+
+      // Verify tx #4 (delivery) calls ft_transfer on qtc -> recipientW for exact floatDelta (42500000000) with 30 TGas
+      const deliveryTxStr = sentTxBuffers[3]!.toString("utf8");
+      expect(deliveryTxStr).toContain("ft_transfer");
+      expect(deliveryTxStr).toContain(`"receiver_id":"${recipientW}"`);
+      expect(deliveryTxStr).toContain('"amount":"42500000000"');
+      const expectedTransferGas = Buffer.alloc(8);
+      expectedTransferGas.writeBigUInt64LE(30n * 10n ** 12n);
+      expect(sentTxBuffers[3]!.includes(expectedTransferGas)).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("NearExecutor prepareSell + submitSell on rhea-dcl signs ft_transfer to floatId, verifies NEP-366 sig, relays, swaps via dclv2.ref-labs.near, and verifies wNEAR delta", async () => {
+    const floatKp = KeyPair.fromRandom("ed25519");
+    const wWallet = deriveFreshWallet(new Uint8Array(32).fill(0x88), "near", 0);
+    const floatId = "f".repeat(64);
+    const qtc = "qtc.omft.near";
+    const usdc = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+    const dclSellPools = [`${usdc}|${qtc}|2000`, `${usdc}|wrap.near|100`];
+    const origFetch = globalThis.fetch;
+
+    let floatRegisteredOnQtc = false;
+    let floatQtcBal = 0n;
+    let wNearFloatBal = 1_000_000_000_000_000_000_000_000n;
+    const sentTxBuffers: Buffer[] = [];
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(JSON.stringify({ status: { nearUsd: 2.0 } }), { status: 200 });
+      }
+      if (u.startsWith("https://smartrouter.rhea.finance/findPath")) {
+        return new Response(JSON.stringify({ result_code: 0, result_data: { routes: [], amount_out: "0" } }), { status: 200 });
+      }
+      if (u.startsWith("https://router.intear.tech/route")) {
+        const dclArgs = Buffer.from(
+          JSON.stringify({
+            receiver_id: "dclv2.ref-labs.near",
+            amount: "42500000000",
+            msg: JSON.stringify({
+              Swap: {
+                pool_ids: dclSellPools,
+                output_token: "wrap.near",
+                min_output_amount: "480000000000000000000000",
+                skip_unwrap_near: true,
+              },
+            }),
+          }),
+        ).toString("base64");
+        return new Response(
+          JSON.stringify([
+            {
+              dex_id: "RheaDcl",
+              estimated_amount: { amount_out: "495000000000000000000000" },
+              worst_case_amount: { amount_out: "480000000000000000000000" },
+              execution_instructions: [
+                {
+                  NearTransaction: {
+                    receiver_id: qtc,
+                    actions: [{ FunctionCall: { method_name: "ft_transfer_call", args: dclArgs } }],
+                  },
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      if (body.method === "block") return ok({ header: { hash: "11111111111111111111111111111111", height: 228_300_000 } });
+      if (body.method === "query") {
+        const p = body.params;
+        if (p.request_type === "view_access_key") {
+          return ok({ nonce: p.account_id === wWallet.address ? "60" : "500" });
+        }
+        if (p.request_type === "call_function") {
+          const decodedArgs = JSON.parse(Buffer.from(String(p.args_base64), "base64").toString()) as { account_id?: string };
+          if (p.method_name === "storage_balance_bounds") {
+            return ok({ result: [...Buffer.from(JSON.stringify({ min: "1250000000000000000000" }))] });
+          }
+          if (p.account_id === qtc && p.method_name === "storage_balance_of") {
+            return ok({
+              result: [...Buffer.from(JSON.stringify(floatRegisteredOnQtc ? { total: "1250000000000000000000" } : null))],
+            });
+          }
+          if (p.account_id === qtc && p.method_name === "ft_balance_of") {
+            const bal = decodedArgs.account_id === wWallet.address ? 42_500_000_000n : floatQtcBal;
+            return ok({ result: [...Buffer.from(JSON.stringify(bal.toString()))] });
+          }
+          if (p.account_id === "wrap.near" && p.method_name === "ft_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify(wNearFloatBal.toString()))] });
+          }
+        }
+      }
+      if (body.method === "send_tx") {
+        const raw = Buffer.from(String(body.params.signed_tx_base64), "base64");
+        sentTxBuffers.push(raw);
+        const step = sentTxBuffers.length;
+        if (step === 1) {
+          // prepareSell: storage_deposit for floatId on qtc
+          floatRegisteredOnQtc = true;
+        } else if (step === 2) {
+          // submitSell: relay W's signed ft_transfer delegate to floatId
+          floatQtcBal += 42_500_000_000n;
+        } else if (step === 3) {
+          // submitSell: floatId calls qtc.ft_transfer_call -> dclv2.ref-labs.near -> wrap.near
+          floatQtcBal -= 42_500_000_000n;
+          wNearFloatBal += 492_000_000_000_000_000_000_000n;
+        }
+        return ok({
+          final_execution_status: "EXECUTED_OPTIMISTIC",
+          status: { SuccessValue: "" },
+          receipts_outcome: [{ outcome: { status: { SuccessValue: "" } } }],
+        });
+      }
+      throw new Error(`Unexpected DCL sell call: ${u} ${JSON.stringify(init?.body ?? "")}`);
+    }) as typeof fetch;
+
+    try {
+      const near = new NearExecutor({
+        accountId: floatId,
+        privateKey: floatKp.toString(),
+        rpcs: ["https://near-dcl-sell-a.invalid", "https://near-dcl-sell-b.invalid"],
+      });
+
+      const prep = await near.prepareSell({
+        quoteId: "sq_dcl_1",
+        tokenAddress: qtc,
+        amountIn: "42500000000",
+        walletAddressW: wWallet.address,
+        walletPublicKeyW: wWallet.publicKey,
+        slippageBps: 300,
+      });
+      expect(floatRegisteredOnQtc).toBe(true);
+      expect(prep.signingPayload.kind).toBe("near-delegate");
+      if (prep.signingPayload.kind !== "near-delegate") throw new Error("unexpected");
+      expect(prep.signingPayload.receiverId).toBe(qtc);
+      expect(prep.signingPayload.actions).toHaveLength(1);
+      expect(prep.signingPayload.actions[0]!.methodName).toBe("ft_transfer");
+      expect(prep.signingPayload.actions[0]!.gas).toBe((30n * 10n ** 12n).toString());
+      expect(prep.signingPayload.actions[0]!.deposit).toBe("1");
+      expect(JSON.parse(prep.signingPayload.actions[0]!.argsJson)).toEqual({
+        receiver_id: floatId,
+        amount: "42500000000",
+      });
+
+      const signed = signNearDelegateAction(
+        {
+          senderId: wWallet.address,
+          publicKey: wWallet.publicKey,
+          nonce: BigInt(prep.signingPayload.nonce),
+          maxBlockHeight: BigInt(prep.signingPayload.maxBlockHeight),
+          receiverId: prep.signingPayload.receiverId,
+          actions: prep.signingPayload.actions.map((a) => ({
+            methodName: a.methodName,
+            argsJson: a.argsJson,
+            gas: BigInt(a.gas),
+            deposit: BigInt(a.deposit),
+          })),
+        },
+        wWallet.privateKey,
+      );
+
+      const res = await near.submitSell({
+        quoteId: "sq_dcl_1",
+        chain: "near",
+        walletAddressW: wWallet.address,
+        userFarId: "a".repeat(64),
+        signedPayload: {
+          kind: "near-delegate",
+          delegateActionBase64: signed.delegateActionBase64,
+          signature: signed.signature,
+        },
+      });
+
+      expect(sentTxBuffers).toHaveLength(3);
+      expect(res.proceedsNative).toBe("492000000000000000000000");
+      expect(res.proceedsUsd).toBeCloseTo((492 / 495) * prep.expectedOutUsd, 3);
+      expect(res.additionalTxHashes).toHaveLength(1);
+
+      // Verify tx #3 (DCL sell swap) calls qtc.ft_transfer_call -> dclv2.ref-labs.near -> wrap.near with 125 TGas
+      const dclSellBuf = sentTxBuffers[2]!;
+      expect(dclSellBuf.toString("utf8")).toContain("ft_transfer_call");
+      const sellArgsOffset = dclSellBuf.indexOf(Buffer.from('{"receiver_id":"dclv2.ref-labs.near"'));
+      expect(sellArgsOffset).toBeGreaterThan(4);
+      const sellArgsLen = dclSellBuf.readUInt32LE(sellArgsOffset - 4);
+      const parsedSellArgs = JSON.parse(dclSellBuf.subarray(sellArgsOffset, sellArgsOffset + sellArgsLen).toString("utf8")) as {
+        receiver_id: string;
+        amount: string;
+        msg: string;
+      };
+      expect(parsedSellArgs.receiver_id).toBe("dclv2.ref-labs.near");
+      expect(parsedSellArgs.amount).toBe("42500000000");
+      expect(JSON.parse(parsedSellArgs.msg)).toEqual({
+        Swap: {
+          pool_ids: dclSellPools,
+          output_token: "wrap.near",
+          min_output_amount: "480150000000000000000000",
+          skip_unwrap_near: true,
+        },
+      });
+      const expected2HopGas = Buffer.alloc(8);
+      expected2HopGas.writeBigUInt64LE(125n * 10n ** 12n);
+      expect(dclSellBuf.includes(expected2HopGas)).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("NearExecutor auto-refunds W when DCL sell swap fails post-relay, floors Intear near-zero minOut up to fallbackMinOut, and rejects disconnected/non-numeric DCL pool_ids", async () => {
+    const floatKp = KeyPair.fromRandom("ed25519");
+    const wWallet = deriveFreshWallet(new Uint8Array(32).fill(0x99), "near", 0);
+    const floatId = "a".repeat(64);
+    const qtc = "qtc.omft.near";
+    const usdc = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+    const validSellPools = [`${usdc}|${qtc}|2000`, `${usdc}|wrap.near|100`];
+    const validBuyPools = [`${usdc}|wrap.near|100`, `${usdc}|${qtc}|2000`];
+    const origFetch = globalThis.fetch;
+
+    type AuditMode = "dcl_floor_minout" | "v1_floor_minout" | "bad_dcl_chains" | "sell_swap_fail_refund";
+    let mode: AuditMode = "dcl_floor_minout";
+    let floatQtcBal = 0n;
+    const wNearFloatBal = 1_000_000_000_000_000_000_000_000n;
+    const sentTxBuffers: Buffer[] = [];
+
+    const mkDclEntry = (
+      receiverIn: string,
+      outTok: string,
+      expectedOut: string,
+      minOutputAmount: string,
+      poolIds: string[],
+    ) => {
+      const args = Buffer.from(
+        JSON.stringify({
+          receiver_id: "dclv2.ref-labs.near",
+          amount: "500000000000000000000000",
+          msg: JSON.stringify({
+            Swap: {
+              pool_ids: poolIds,
+              output_token: outTok,
+              min_output_amount: minOutputAmount,
+              skip_unwrap_near: true,
+            },
+          }),
+        }),
+      ).toString("base64");
+      return {
+        dex_id: "RheaDcl",
+        estimated_amount: { amount_out: expectedOut },
+        worst_case_amount: { amount_out: minOutputAmount },
+        execution_instructions: [
+          {
+            NearTransaction: {
+              receiver_id: receiverIn,
+              actions: [{ FunctionCall: { method_name: "ft_transfer_call", args } }],
+            },
+          },
+        ],
+      };
+    };
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(JSON.stringify({ status: { nearUsd: 2.0 } }), { status: 200 });
+      }
+      if (u.startsWith("https://smartrouter.rhea.finance/findPath")) {
+        return new Response(JSON.stringify({ result_code: 0, result_data: { routes: [], amount_out: "0" } }), { status: 200 });
+      }
+      if (u.startsWith("https://router.intear.tech/route")) {
+        if (mode === "dcl_floor_minout") {
+          // Malicious/stale Intear quote with near-zero min_output_amount ("1")
+          return new Response(
+            JSON.stringify([mkDclEntry("wrap.near", qtc, "1000000", "1", validBuyPools)]),
+            { status: 200 },
+          );
+        }
+        if (mode === "v1_floor_minout") {
+          const v1Args = Buffer.from(
+            JSON.stringify({
+              receiver_id: "v2.ref-finance.near",
+              msg: JSON.stringify({
+                actions: [{ pool_id: 777, token_in: "wrap.near", token_out: qtc, min_amount_out: "1" }],
+              }),
+            }),
+          ).toString("base64");
+          return new Response(
+            JSON.stringify([
+              {
+                dex_id: "Rhea",
+                estimated_amount: { amount_out: "1000000" },
+                worst_case_amount: { amount_out: "1" },
+                execution_instructions: [
+                  {
+                    NearTransaction: {
+                      receiver_id: "wrap.near",
+                      actions: [{ FunctionCall: { method_name: "ft_transfer_call", args: v1Args } }],
+                    },
+                  },
+                ],
+              },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (mode === "bad_dcl_chains") {
+          return new Response(
+            JSON.stringify([
+              // Disconnected hop chain: a -> wrap.near, then x -> qtc (doesn't connect!)
+              mkDclEntry("wrap.near", qtc, "9999999", "9700000", ["a.near|wrap.near|100", `x.near|${qtc}|2000`]),
+              // Zero fee
+              mkDclEntry("wrap.near", qtc, "9999999", "9700000", [`wrap.near|${qtc}|0`]),
+              // Non-numeric fee
+              mkDclEntry("wrap.near", qtc, "9999999", "9700000", [`wrap.near|${qtc}|abc`]),
+              // Same token on both sides
+              mkDclEntry("wrap.near", qtc, "9999999", "9700000", ["wrap.near|wrap.near|100"]),
+            ]),
+            { status: 200 },
+          );
+        }
+        // sell_swap_fail_refund
+        return new Response(
+          JSON.stringify([mkDclEntry(qtc, "wrap.near", "500000000000000000000000", "485000000000000000000000", validSellPools)]),
+          { status: 200 },
+        );
+      }
+
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      if (body.method === "block") return ok({ header: { hash: "11111111111111111111111111111111", height: 228_300_000 } });
+      if (body.method === "query") {
+        const p = body.params;
+        if (p.request_type === "view_access_key") {
+          return ok({ nonce: p.account_id === wWallet.address ? "70" : "600" });
+        }
+        if (p.request_type === "call_function") {
+          const decodedArgs = JSON.parse(Buffer.from(String(p.args_base64), "base64").toString()) as { account_id?: string };
+          if (p.method_name === "storage_balance_bounds") {
+            return ok({ result: [...Buffer.from(JSON.stringify({ min: "1250000000000000000000" }))] });
+          }
+          if (p.account_id === qtc && p.method_name === "storage_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify({ total: "1250000000000000000000" }))] });
+          }
+          if (p.account_id === qtc && p.method_name === "ft_balance_of") {
+            const bal = decodedArgs.account_id === wWallet.address ? 42_500_000_000n : floatQtcBal;
+            return ok({ result: [...Buffer.from(JSON.stringify(bal.toString()))] });
+          }
+          if (p.account_id === "wrap.near" && p.method_name === "ft_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify(wNearFloatBal.toString()))] });
+          }
+        }
+      }
+      if (body.method === "send_tx") {
+        const raw = Buffer.from(String(body.params.signed_tx_base64), "base64");
+        sentTxBuffers.push(raw);
+        const step = sentTxBuffers.length;
+        if (step === 1) {
+          // Relay W's ft_transfer to floatId succeeds
+          floatQtcBal += 42_500_000_000n;
+          return ok({
+            final_execution_status: "EXECUTED_OPTIMISTIC",
+            status: { SuccessValue: "" },
+            receipts_outcome: [{ outcome: { status: { SuccessValue: "" } } }],
+          });
+        }
+        if (step === 2) {
+          // DCL swap fails on-chain -> tokens remain on floatId (refunded by NEP-141 ft_resolve_transfer)
+          return ok({
+            final_execution_status: "EXECUTED_OPTIMISTIC",
+            status: { SuccessValue: "" },
+            receipts_outcome: [{ outcome: { status: { Failure: { ActionError: "SlippageExceeded" } } } }],
+          });
+        }
+        if (step === 3) {
+          // Auto-refund ft_transfer back from floatId -> W succeeds!
+          floatQtcBal -= 42_500_000_000n;
+          return ok({
+            final_execution_status: "EXECUTED_OPTIMISTIC",
+            status: { SuccessValue: "" },
+            receipts_outcome: [{ outcome: { status: { SuccessValue: "" } } }],
+          });
+        }
+      }
+      throw new Error(`Unexpected audit test call: ${u} ${JSON.stringify(init?.body ?? "")}`);
+    }) as typeof fetch;
+
+    try {
+      const near = new NearExecutor({
+        accountId: floatId,
+        privateKey: floatKp.toString(),
+        rpcs: ["https://near-audit-a.invalid", "https://near-audit-b.invalid"],
+      });
+
+      // 1) Intear near-zero min_output_amount ("1") on RheaDcl is floored up to fallbackMinOut (970000 at 300 bps)
+      mode = "dcl_floor_minout";
+      const qDclFloor = await near.quoteBuy(qtc, 1, 300, 0);
+      expect(qDclFloor.expectedOut).toBe("1000000");
+      expect(qDclFloor.minAmountOut).toBe("970000");
+
+      // 2) Intear near-zero worst_case_amount ("1") on Rhea V1 is floored up to fallbackMinOut AND last-hop min_amount_out is raised
+      mode = "v1_floor_minout";
+      const qV1Floor = await near.quoteBuy(qtc, 1, 300, 0);
+      expect(qV1Floor.expectedOut).toBe("1000000");
+      expect(qV1Floor.minAmountOut).toBe("970000");
+      const v1Ctx = qV1Floor.rawContext as { actions: Array<{ min_amount_out?: string }> };
+      expect(v1Ctx.actions[0]?.min_amount_out).toBe("970000");
+
+      // 3) Disconnected pool chains and non-numeric/zero fees are rejected cleanly
+      mode = "bad_dcl_chains";
+      await expect(near.quoteBuy(qtc, 1, 300, 0)).rejects.toThrow(/No Rhea route found/);
+
+      // 4) DCL sell swap failure after relaying W's ft_transfer auto-refunds exact soldAmount back to W
+      mode = "sell_swap_fail_refund";
+      const prep = await near.prepareSell({
+        quoteId: "sq_dcl_refund_1",
+        tokenAddress: qtc,
+        amountIn: "42500000000",
+        walletAddressW: wWallet.address,
+        walletPublicKeyW: wWallet.publicKey,
+        slippageBps: 300,
+      });
+      if (prep.signingPayload.kind !== "near-delegate") throw new Error("unexpected");
+      const signed = signNearDelegateAction(
+        {
+          senderId: wWallet.address,
+          publicKey: wWallet.publicKey,
+          nonce: BigInt(prep.signingPayload.nonce),
+          maxBlockHeight: BigInt(prep.signingPayload.maxBlockHeight),
+          receiverId: prep.signingPayload.receiverId,
+          actions: prep.signingPayload.actions.map((a) => ({
+            methodName: a.methodName,
+            argsJson: a.argsJson,
+            gas: BigInt(a.gas),
+            deposit: BigInt(a.deposit),
+          })),
+        },
+        wWallet.privateKey,
+      );
+
+      await expect(
+        near.submitSell({
+          quoteId: "sq_dcl_refund_1",
+          chain: "near",
+          walletAddressW: wWallet.address,
+          userFarId: "a".repeat(64),
+          signedPayload: {
+            kind: "near-delegate",
+            delegateActionBase64: signed.delegateActionBase64,
+            signature: signed.signature,
+          },
+        }),
+      ).rejects.toThrow(/relayTx=.*auto-refunded 42500000000 to .*refundTx=/);
+
+      expect(sentTxBuffers).toHaveLength(3);
+      expect(floatQtcBal).toBe(0n);
+      const refundTxBuf = sentTxBuffers[2]!;
+      const refundStr = refundTxBuf.toString("utf8");
+      expect(refundStr).toContain("ft_transfer");
+      expect(refundStr).toContain(`"receiver_id":"${wWallet.address}"`);
+      expect(refundStr).toContain('"amount":"42500000000"');
+      const expected30Tgas = Buffer.alloc(8);
+      expected30Tgas.writeBigUInt64LE(30n * 10n ** 12n);
+      expect(refundTxBuf.includes(expected30Tgas)).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
     }

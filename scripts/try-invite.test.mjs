@@ -529,24 +529,73 @@ function createMockHandler(sdk, state, certSpkiSha256, dcapChain) {
         } else if (body.chain === "near") {
           const badAmount = state.maliciousSellMode === "near-bad-amount";
           const badRouter = state.maliciousSellMode === "near-bad-router";
-          signingPayload = {
-            kind: "near-delegate",
-            receiverId: body.tokenAddress,
-            nonce: "100",
-            maxBlockHeight: "230000000",
-            actions: [
-              {
-                methodName: "ft_transfer_call",
-                argsJson: JSON.stringify({
-                  receiver_id: badRouter ? "evil.near" : "v2.ref-finance.near",
-                  amount: badAmount ? "999999999" : body.amountIn,
-                  msg: JSON.stringify({ actions: [], swap_out_recipient: MOCK_CHAIN_ADDRS.near }),
-                }),
-                gas: "100000000000000",
-                deposit: "1",
-              },
-            ],
-          };
+          const isDcl =
+            state.maliciousSellMode === "near-dcl-valid" ||
+            state.maliciousSellMode === "near-dcl-rogue-receiver" ||
+            state.maliciousSellMode === "near-dcl-bad-amount" ||
+            state.maliciousSellMode === "near-dcl-bad-deposit";
+          if (state.maliciousSellMode === "near-bad-method") {
+            signingPayload = {
+              kind: "near-delegate",
+              receiverId: body.tokenAddress,
+              nonce: "100",
+              maxBlockHeight: "230000000",
+              actions: [
+                {
+                  methodName: "storage_withdraw",
+                  argsJson: JSON.stringify({ amount: body.amountIn }),
+                  gas: "30000000000000",
+                  deposit: "1",
+                },
+              ],
+            };
+          } else if (isDcl) {
+            signingPayload = {
+              kind: "near-delegate",
+              receiverId: body.tokenAddress,
+              nonce: "100",
+              maxBlockHeight: "230000000",
+              actions: [
+                {
+                  methodName: "ft_transfer",
+                  argsJson: JSON.stringify({
+                    receiver_id:
+                      state.maliciousSellMode === "near-dcl-rogue-receiver"
+                        ? "evil.near"
+                        : MOCK_CHAIN_ADDRS.near,
+                    amount:
+                      state.maliciousSellMode === "near-dcl-bad-amount"
+                        ? "999999999"
+                        : body.amountIn,
+                  }),
+                  gas: "30000000000000",
+                  deposit:
+                    state.maliciousSellMode === "near-dcl-bad-deposit"
+                      ? "1000000000000000000000"
+                      : "1",
+                },
+              ],
+            };
+          } else {
+            signingPayload = {
+              kind: "near-delegate",
+              receiverId: body.tokenAddress,
+              nonce: "100",
+              maxBlockHeight: "230000000",
+              actions: [
+                {
+                  methodName: "ft_transfer_call",
+                  argsJson: JSON.stringify({
+                    receiver_id: badRouter ? "evil.near" : "v2.ref-finance.near",
+                    amount: badAmount ? "999999999" : body.amountIn,
+                    msg: JSON.stringify({ actions: [], swap_out_recipient: MOCK_CHAIN_ADDRS.near }),
+                  }),
+                  gas: "100000000000000",
+                  deposit: "1",
+                },
+              ],
+            };
+          }
         } else {
           const swapTo = state.maliciousSellMode === "evm-rogue-to" ? ROGUE_ADDR : RELAY_ROUTER;
           const swapVal = state.maliciousSellMode === "evm-nonzero-value" ? "1000000000000000" : "0";
@@ -1094,6 +1143,10 @@ describe("scripts/try-invite.mjs CLI", () => {
       { chain: "base", mode: "evm-excess-approve", match: /ERC-20 approve amount.*exceeding/i },
       { chain: "near", mode: "near-bad-amount", match: /ft_transfer_call with amount/i },
       { chain: "near", mode: "near-bad-router", match: /unexpected router/i },
+      { chain: "near", mode: "near-dcl-rogue-receiver", match: /ft_transfer to unexpected receiver/i },
+      { chain: "near", mode: "near-dcl-bad-amount", match: /ft_transfer with amount/i },
+      { chain: "near", mode: "near-dcl-bad-deposit", match: /ft_transfer with deposit/i },
+      { chain: "near", mode: "near-bad-method", match: /unexpected method/i },
     ];
 
     for (const tc of cases) {
@@ -1123,6 +1176,27 @@ describe("scripts/try-invite.mjs CLI", () => {
         `${tc.mode}: must never submit malicious sell tx`,
       );
     }
+
+    // Valid NEAR Rhea V2 DCL sell (ft_transfer directly to hardware-attested solver NEAR float) passes verifier & completes
+    mock.reset();
+    mock.state.maliciousSellMode = "near-dcl-valid";
+    const dclOk = await runCli([
+      "--code",
+      INVITE_CODE,
+      "--chain",
+      "near",
+      "--solver",
+      mock.httpUrl,
+      "--key-dir",
+      join(tmpRoot, "near-dcl-valid"),
+      "--usd",
+      "1",
+      "--json",
+      "--allow-non-tee",
+    ]);
+    assert.equal(dclOk.code, 0, `near-dcl-valid failed: ${dclOk.stderr} ${dclOk.stdout}`);
+    assert.equal(JSON.parse(dclOk.stdout).ok, true);
+    assert.equal(mock.state.calls.includes("POST /v1/sell-submit"), true);
   });
 
   it("(g) handles legacy root, bound mismatch, non-string server errors, and missing --code cleanly", async () => {

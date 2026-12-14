@@ -7,11 +7,13 @@ import {
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { KeyPair, KeyPairSigner, PublicKey, Signature, actions as A, baseDecode, baseEncode, buildDelegateAction, createTransaction } from "near-api-js";
 import { EXPLORER_TX_URL } from "../config.js";
+import { AsyncKeyedMutex } from "../fs-atomic.js";
 import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type ExecutedBuyResult, type ExecutedSellResult } from "./interface.js";
 import { getLiveNativeUsdPrice } from "./price-cache.js";
 
 const WRAP = "wrap.near";
 const REF = "v2.ref-finance.near";
+const RHEA_DCL = "dclv2.ref-labs.near";
 const RHEA_SMARTROUTER_URL = "https://smartrouter.rhea.finance/findPath";
 const TGAS = 10n ** 12n;
 const ONE_NEAR = 10n ** 24n;
@@ -22,14 +24,67 @@ const MAX_NEAR_TOKEN_STORAGE = 25_000_000_000_000_000_000_000n;
 // Calibrated from Phase 0 live mainnet measurement (0.0144 NEAR total overhead incl. 0.0071 NEAR account_creation_charge)
 const NEAR_OVERHEAD_YOCTO = 15_000_000_000_000_000_000_000n;
 
-interface NearBuyContext {
-  readonly actions: readonly Record<string, unknown>[];
-  readonly tokenStorageMin: string;
-  readonly amountInYocto: string;
-  readonly nearUsdPrice: number;
+function dclSwapGas(hopCount: number): bigint {
+  if (hopCount <= 1) return 100n * TGAS;
+  if (hopCount === 2) return 125n * TGAS;
+  return 150n * TGAS;
 }
 
+function parsePositiveBigInt(raw: unknown): bigint | null {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
+  const v = BigInt(raw);
+  return v > 0n ? v : null;
+}
+
+function isValidDclPoolId(id: unknown): id is string {
+  if (typeof id !== "string" || id.length === 0) return false;
+  const parts = id.split("|");
+  return (
+    parts.length === 3 &&
+    parts[0]!.length > 0 &&
+    parts[1]!.length > 0 &&
+    parts[0] !== parts[1] &&
+    /^[1-9]\d*$/.test(parts[2]!)
+  );
+}
+
+function isValidDclPoolChain(poolIds: readonly unknown[], tokenIn: string, tokenOut: string): poolIds is string[] {
+  if (poolIds.length < 1 || poolIds.length > 3) return false;
+  let current = tokenIn;
+  for (const id of poolIds) {
+    if (!isValidDclPoolId(id)) return false;
+    const [a, b] = id.split("|") as [string, string, string];
+    if (current === a) {
+      current = b;
+    } else if (current === b) {
+      current = a;
+    } else {
+      return false;
+    }
+  }
+  return current === tokenOut;
+}
+
+type NearBuyContext =
+  | {
+      readonly routeKind?: "rhea-v1";
+      readonly actions: readonly Record<string, unknown>[];
+      readonly tokenStorageMin: string;
+      readonly amountInYocto: string;
+      readonly nearUsdPrice: number;
+    }
+  | {
+      readonly routeKind: "rhea-dcl";
+      readonly poolIds: readonly string[];
+      readonly tokenStorageMin: string;
+      readonly amountInYocto: string;
+      readonly nearUsdPrice: number;
+    };
+
 interface PendingNearSell {
+  readonly routeKind: "rhea-v1" | "rhea-dcl";
+  readonly dclPoolIds?: readonly string[];
+  readonly innerMethod: "ft_transfer_call" | "ft_transfer";
   readonly tokenAddress: string;
   readonly soldAmount: string;
   readonly receiverId: string;
@@ -87,11 +142,20 @@ interface RheaSmartRouterResponse {
   };
 }
 
-interface RheaQuotedRoute {
-  readonly expectedOut: bigint;
-  readonly minOut: bigint;
-  readonly actions: readonly Record<string, unknown>[];
-}
+type QuotedNearRoute =
+  | {
+      readonly kind: "rhea-v1";
+      readonly expectedOut: bigint;
+      readonly minOut: bigint;
+      readonly actions: readonly Record<string, unknown>[];
+    }
+  | {
+      readonly kind: "rhea-dcl";
+      readonly expectedOut: bigint;
+      readonly minOut: bigint;
+      readonly poolIds: readonly string[];
+      readonly outputToken: string;
+    };
 
 const NEAR_EXECUTED_STATUSES = new Set(["EXECUTED_OPTIMISTIC", "EXECUTED", "FINAL"]);
 
@@ -120,6 +184,7 @@ export class NearExecutor implements ChainExecutor {
   private readonly rpcs: readonly [string, string];
   private readonly pendingSells = new Map<string, PendingNearSell>();
   private readonly lastDelegateNonces = new Map<string, bigint>();
+  private readonly floatMutex = new AsyncKeyedMutex();
   private lastFloatNonce = 0n;
 
   constructor(opts: { readonly accountId: string; readonly privateKey: string; readonly rpcs: readonly [string, string] }) {
@@ -216,7 +281,7 @@ export class NearExecutor implements ChainExecutor {
     tokenOut: string,
     amountIn: bigint,
     slippageBps: number,
-  ): Promise<RheaQuotedRoute | null> {
+  ): Promise<Extract<QuotedNearRoute, { kind: "rhea-v1" }> | null> {
     const q = new URLSearchParams({
       amountIn: amountIn.toString(),
       tokenIn,
@@ -246,11 +311,6 @@ export class NearExecutor implements ChainExecutor {
 
     const boundedSlippage = Number.isFinite(slippageBps) ? Math.round(Math.max(0, Math.min(10_000, slippageBps))) : 0;
     const fallbackMinOut = (expectedOut * BigInt(10_000 - boundedSlippage)) / 10_000n;
-    const parsePositiveBigInt = (raw: string | undefined): bigint | null => {
-      if (typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
-      const v = BigInt(raw);
-      return v > 0n ? v : null;
-    };
 
     const actions: Record<string, unknown>[] = [];
     let firstHopAmountInSum = 0n;
@@ -322,7 +382,7 @@ export class NearExecutor implements ChainExecutor {
 
     const minOut = lastHopMinOutSum > expectedOut ? expectedOut : lastHopMinOutSum;
 
-    return { expectedOut, minOut, actions };
+    return { kind: "rhea-v1", expectedOut, minOut, actions };
   }
 
   private async quoteIntearRheaRoute(
@@ -331,49 +391,152 @@ export class NearExecutor implements ChainExecutor {
     amountIn: bigint,
     slippageBps: number,
     trader: string,
-  ): Promise<RheaQuotedRoute> {
+  ): Promise<QuotedNearRoute[]> {
+    const boundedSlippage = Number.isFinite(slippageBps) ? Math.round(Math.max(0, Math.min(10_000, slippageBps))) : 0;
     const q = new URLSearchParams({
       token_in: tokenIn,
       token_out: tokenOut,
       amount_in: amountIn.toString(),
-      max_wait_ms: "800",
+      max_wait_ms: "2500",
       trader_account_id: trader,
-      dexes: "Rhea",
+      dexes: "Rhea,RheaDcl",
       slippage_type: "Fixed",
-      slippage: (slippageBps / 10_000).toString(),
+      slippage: (boundedSlippage / 10_000).toString(),
     });
-    const r = await fetch(`https://router.intear.tech/route?${q}`, { signal: AbortSignal.timeout(6_000) });
+    const r = await fetch(`https://router.intear.tech/route?${q}`, { signal: AbortSignal.timeout(7_000) });
     if (!r.ok) throw new Error(`Intear router HTTP ${r.status}`);
     const routes = (await r.json()) as Array<{
-      dex_id: string;
-      estimated_amount: { amount_out: string };
-      worst_case_amount: { amount_out: string };
-      execution_instructions: Array<{
+      dex_id?: string;
+      estimated_amount?: { amount_out?: string };
+      worst_case_amount?: { amount_out?: string };
+      execution_instructions?: Array<{
         NearTransaction?: {
-          receiver_id: string;
-          actions: Array<{ FunctionCall?: { method_name: string; args: string } }>;
+          receiver_id?: string;
+          actions?: Array<{ FunctionCall?: { method_name?: string; args?: string } }>;
         };
       }>;
     }>;
+    if (!Array.isArray(routes)) return [];
 
+    const candidates: QuotedNearRoute[] = [];
     for (const rt of routes) {
-      if (rt.dex_id !== "Rhea") continue;
-      for (const ins of rt.execution_instructions) {
-        const tx = ins.NearTransaction;
-        if (!tx || tx.receiver_id !== tokenIn) continue;
-        const fc = tx.actions.find((a) => a.FunctionCall?.method_name === "ft_transfer_call")?.FunctionCall;
-        if (!fc) continue;
-        const parsedArgs = JSON.parse(Buffer.from(fc.args, "base64").toString()) as { receiver_id: string; msg: string };
-        if (parsedArgs.receiver_id !== REF) continue;
-        const msg = JSON.parse(parsedArgs.msg) as { actions: Record<string, unknown>[] };
-        return {
-          expectedOut: BigInt(rt.estimated_amount.amount_out),
-          minOut: BigInt(rt.worst_case_amount.amount_out),
-          actions: msg.actions,
-        };
+      if (!rt || typeof rt !== "object") continue;
+      if (rt.dex_id !== "Rhea" && rt.dex_id !== "RheaDcl") continue;
+
+      const expectedOut = parsePositiveBigInt(rt.estimated_amount?.amount_out);
+      if (!expectedOut) continue;
+      const fallbackMinOut = (expectedOut * BigInt(10_000 - boundedSlippage)) / 10_000n;
+      const instructions = Array.isArray(rt.execution_instructions) ? rt.execution_instructions : [];
+
+      for (const ins of instructions) {
+        const tx = ins?.NearTransaction;
+        if (!tx || tx.receiver_id !== tokenIn || !Array.isArray(tx.actions)) continue;
+        const fc = tx.actions.find((a) => a?.FunctionCall?.method_name === "ft_transfer_call")?.FunctionCall;
+        if (!fc || typeof fc.args !== "string") continue;
+
+        let parsedArgs: { receiver_id?: unknown; msg?: unknown };
+        try {
+          parsedArgs = JSON.parse(Buffer.from(fc.args, "base64").toString()) as { receiver_id?: unknown; msg?: unknown };
+        } catch {
+          continue;
+        }
+        if (typeof parsedArgs.msg !== "string") continue;
+
+        if (rt.dex_id === "RheaDcl") {
+          if (parsedArgs.receiver_id !== RHEA_DCL) continue;
+          let parsedMsg: { Swap?: { pool_ids?: unknown; output_token?: unknown; min_output_amount?: unknown } };
+          try {
+            parsedMsg = JSON.parse(parsedArgs.msg) as {
+              Swap?: { pool_ids?: unknown; output_token?: unknown; min_output_amount?: unknown };
+            };
+          } catch {
+            continue;
+          }
+          const swap = parsedMsg?.Swap;
+          if (!swap || typeof swap !== "object") continue;
+          if (!Array.isArray(swap.pool_ids) || !isValidDclPoolChain(swap.pool_ids, tokenIn, tokenOut)) continue;
+          if (swap.output_token !== tokenOut) continue;
+
+          const parsedMinOut =
+            parsePositiveBigInt(swap.min_output_amount) ?? parsePositiveBigInt(rt.worst_case_amount?.amount_out);
+          let minOut = parsedMinOut !== null && parsedMinOut > fallbackMinOut ? parsedMinOut : fallbackMinOut;
+          if (minOut <= 0n) continue;
+          if (minOut > expectedOut) minOut = expectedOut;
+
+          candidates.push({
+            kind: "rhea-dcl",
+            expectedOut,
+            minOut,
+            poolIds: swap.pool_ids,
+            outputToken: swap.output_token,
+          });
+          break;
+        }
+
+        if (rt.dex_id === "Rhea") {
+          if (parsedArgs.receiver_id !== REF) continue;
+          let parsedMsg: { actions?: unknown };
+          try {
+            parsedMsg = JSON.parse(parsedArgs.msg) as { actions?: unknown };
+          } catch {
+            continue;
+          }
+          if (!Array.isArray(parsedMsg?.actions) || parsedMsg.actions.length === 0) continue;
+          if (
+            !parsedMsg.actions.every(
+              (a): a is Record<string, unknown> => Boolean(a) && typeof a === "object" && !Array.isArray(a),
+            )
+          ) {
+            continue;
+          }
+
+          const actions = parsedMsg.actions.map((a) => ({ ...a }));
+          const firstAct = actions[0]!;
+          const lastAct = actions[actions.length - 1]!;
+          if (typeof firstAct.token_in === "string" && firstAct.token_in !== tokenIn) continue;
+          if (typeof lastAct.token_out === "string" && lastAct.token_out !== tokenOut) continue;
+
+          const parsedMinOut = parsePositiveBigInt(rt.worst_case_amount?.amount_out);
+          let minOut = parsedMinOut !== null && parsedMinOut > fallbackMinOut ? parsedMinOut : fallbackMinOut;
+          if (minOut <= 0n) continue;
+          if (minOut > expectedOut) minOut = expectedOut;
+
+          const splitStarts = actions.reduce<number[]>((acc, act, idx) => {
+            if (parsePositiveBigInt(act.amount_in) !== null) acc.push(idx);
+            return acc;
+          }, []);
+          if (splitStarts.length > 1) {
+            if (splitStarts[0] !== 0) continue;
+            let branchMinSum = 0n;
+            let allBranchMinsValid = true;
+            for (let s = 0; s < splitStarts.length; s++) {
+              const endIdx = s + 1 < splitStarts.length ? splitStarts[s + 1]! - 1 : actions.length - 1;
+              const branchMin = parsePositiveBigInt(actions[endIdx]?.min_amount_out);
+              if (branchMin === null) {
+                allBranchMinsValid = false;
+                break;
+              }
+              branchMinSum += branchMin;
+            }
+            if (!allBranchMinsValid || branchMinSum < minOut) continue;
+          } else {
+            const existingLastMin = parsePositiveBigInt(lastAct.min_amount_out);
+            if (existingLastMin === null || existingLastMin < minOut) {
+              lastAct.min_amount_out = minOut.toString();
+            }
+          }
+
+          candidates.push({
+            kind: "rhea-v1",
+            expectedOut,
+            minOut,
+            actions,
+          });
+          break;
+        }
       }
     }
-    throw new Error(`No Rhea route found for ${tokenIn} -> ${tokenOut}`);
+    return candidates;
   }
 
   private async quoteRheaRoute(
@@ -382,14 +545,35 @@ export class NearExecutor implements ChainExecutor {
     amountIn: bigint,
     slippageBps: number,
     trader: string,
-  ): Promise<RheaQuotedRoute> {
-    try {
-      const direct = await this.quoteRheaSmartRouter(tokenIn, tokenOut, amountIn, slippageBps);
-      if (direct) return direct;
-    } catch {
-      // Fall back cleanly to Intear router when Rhea SmartRouter is unreachable or returns an error
+  ): Promise<QuotedNearRoute> {
+    const [srResult, intearResult] = await Promise.allSettled([
+      this.quoteRheaSmartRouter(tokenIn, tokenOut, amountIn, slippageBps),
+      this.quoteIntearRheaRoute(tokenIn, tokenOut, amountIn, slippageBps, trader),
+    ]);
+
+    const candidates: QuotedNearRoute[] = [];
+    if (srResult.status === "fulfilled" && srResult.value) {
+      candidates.push(srResult.value);
     }
-    return this.quoteIntearRheaRoute(tokenIn, tokenOut, amountIn, slippageBps, trader);
+    if (intearResult.status === "fulfilled" && intearResult.value.length > 0) {
+      candidates.push(...intearResult.value);
+    }
+
+    if (candidates.length === 0) {
+      throw new Error(`No Rhea route found for ${tokenIn} -> ${tokenOut}`);
+    }
+
+    let best = candidates[0]!;
+    for (let i = 1; i < candidates.length; i++) {
+      const c = candidates[i]!;
+      if (
+        c.expectedOut > best.expectedOut ||
+        (c.expectedOut === best.expectedOut && c.kind === "rhea-v1" && best.kind !== "rhea-v1")
+      ) {
+        best = c;
+      }
+    }
+    return best;
   }
 
   async quoteBuy(tokenAddress: string, usdAmount: number, slippageBps: number, tokenUsdPrice: number): Promise<BuyQuoteResult> {
@@ -408,6 +592,23 @@ export class NearExecutor implements ChainExecutor {
     const overheadUsd = Number(NEAR_OVERHEAD_YOCTO) / 1e24 * nearUsd;
     const outUsd = tokenUsdPrice > 0 ? usdAmount * 0.995 : usdAmount * 0.99;
 
+    const rawContext: NearBuyContext =
+      rt.kind === "rhea-dcl"
+        ? {
+            routeKind: "rhea-dcl",
+            poolIds: rt.poolIds,
+            tokenStorageMin: storageMin.toString(),
+            amountInYocto: amountInYocto.toString(),
+            nearUsdPrice: nearUsd,
+          }
+        : {
+            routeKind: "rhea-v1",
+            actions: rt.actions,
+            tokenStorageMin: storageMin.toString(),
+            amountInYocto: amountInYocto.toString(),
+            nearUsdPrice: nearUsd,
+          };
+
     return {
       chain: "near",
       tokenOut: tokenAddress,
@@ -424,12 +625,7 @@ export class NearExecutor implements ChainExecutor {
         description: "Implicit W creation (0.002 N + 0.0071 N NEAR creation gas) + token storage_deposit (0.00125 N) + NEP-366 gas",
       },
       solverChainAddress: this.floatId,
-      rawContext: {
-        actions: rt.actions,
-        tokenStorageMin: storageMin.toString(),
-        amountInYocto: amountInYocto.toString(),
-        nearUsdPrice: nearUsd,
-      } satisfies NearBuyContext,
+      rawContext,
     };
   }
 
@@ -494,8 +690,15 @@ export class NearExecutor implements ChainExecutor {
   }
 
   async executeBuy(quote: BuyQuoteResult, recipientW: string): Promise<ExecutedBuyResult> {
+    return this.floatMutex.runExclusive("near", async () => {
     const t0 = performance.now();
     const ctx = quote.rawContext as NearBuyContext;
+    const isDcl = ctx.routeKind === "rhea-dcl";
+    if (isDcl) {
+      if (!Array.isArray(ctx.poolIds) || !isValidDclPoolChain(ctx.poolIds, WRAP, quote.tokenOut)) {
+        throw new Error("Invalid NEAR DCL route context: missing or malformed poolIds");
+      }
+    }
     const amountIn = BigInt(ctx.amountInYocto);
     const storageMin = BigInt(ctx.tokenStorageMin);
     if (storageMin < 0n || storageMin > MAX_NEAR_TOKEN_STORAGE) {
@@ -508,7 +711,7 @@ export class NearExecutor implements ChainExecutor {
     // Pre-buy read checks are independent and run in parallel via Promise.all.
     const additionalTxHashes: string[] = [];
 
-    const [wrapBal, wExists, initialTokStorage] = await Promise.all([
+    const [wrapBal, wExists, initialTokStorage, initialFloatTokStorage] = await Promise.all([
       this.view<string>(WRAP, "ft_balance_of", { account_id: this.floatId }, "optimistic")
         .then((v) => BigInt(v))
         .catch(() => 0n),
@@ -519,6 +722,9 @@ export class NearExecutor implements ChainExecutor {
           throw e;
         }),
       this.view<unknown>(quote.tokenOut, "storage_balance_of", { account_id: recipientW }, "optimistic").catch(() => null),
+      isDcl
+        ? this.view<unknown>(quote.tokenOut, "storage_balance_of", { account_id: this.floatId }, "optimistic").catch(() => null)
+        : Promise.resolve<unknown>(null),
     ]);
 
     // 1. Ensure float has wrap.near storage & pre-wrapped wNEAR buffer so 75%+ of buys skip near_deposit
@@ -574,7 +780,143 @@ export class NearExecutor implements ChainExecutor {
       }
     }
 
-    // 4. Execute swap into registered W using fast EXECUTED_OPTIMISTIC confirmation
+    // 3b. For Rhea V2 DCL, dclv2.ref-labs.near always returns swap output to sender_id (floatId),
+    // so ensure floatId also has NEP-145 token storage on quote.tokenOut before swapping.
+    if (isDcl) {
+      let floatTokStorage = initialFloatTokStorage;
+      if (!floatTokStorage) {
+        const floatStorageRes = await this.dispatchAndAwaitOptimistic(quote.tokenOut, [
+          A.functionCall("storage_deposit", { account_id: this.floatId, registration_only: true }, 15n * TGAS, storageMin),
+        ]);
+        additionalTxHashes.push(floatStorageRes.txHash);
+        const storageConfirmUrl = floatStorageRes.checks.find((c) => c.ok)?.rpc ?? this.rpcs[0];
+        const altStorageUrl = this.rpcs.find((u) => u !== storageConfirmUrl);
+        for (let i = 0; i < 4; i++) {
+          const targetUrl = i === 2 && altStorageUrl ? altStorageUrl : storageConfirmUrl;
+          const fin: "optimistic" | "final" = i >= 3 ? "final" : "optimistic";
+          floatTokStorage = await this.view<unknown>(quote.tokenOut, "storage_balance_of", { account_id: this.floatId }, fin, targetUrl).catch(() => null);
+          if (floatTokStorage) break;
+          if (i + 1 < 4) await new Promise((r) => setTimeout(r, 250));
+        }
+        if (!floatTokStorage) {
+          throw new Error(`NEAR token storage_deposit finalized but storage_balance_of(${this.floatId}) is still null`);
+        }
+      }
+
+      // 4 (DCL): Swap wNEAR -> tokenOut on dclv2.ref-labs.near into floatId, verify floatDelta,
+      // then deliver exact floatDelta via ft_transfer to recipientW.
+      const [preFloatTokBalRaw, preRecipientTokBalRaw, b, swapNonce] = await Promise.all([
+        this.view<string>(quote.tokenOut, "ft_balance_of", { account_id: this.floatId }, "optimistic"),
+        this.view<string>(quote.tokenOut, "ft_balance_of", { account_id: recipientW }, "optimistic"),
+        this.rpc<{ header: { hash: string } }>("block", { finality: "final" }),
+        this.nextFloatNonce(),
+      ]);
+      const preFloatTokBal = BigInt(preFloatTokBalRaw);
+      const preRecipientTokBal = BigInt(preRecipientTokBalRaw);
+      const minOut = BigInt(quote.minAmountOut);
+      const dclSwapMsg = {
+        Swap: {
+          pool_ids: ctx.poolIds,
+          output_token: quote.tokenOut,
+          min_output_amount: minOut.toString(),
+          skip_unwrap_near: true,
+        },
+      };
+      const swapTx = createTransaction(
+        this.floatId,
+        this.kp.getPublicKey(),
+        WRAP,
+        swapNonce,
+        [
+          A.functionCall(
+            "ft_transfer_call",
+            { receiver_id: RHEA_DCL, amount: amountIn.toString(), msg: JSON.stringify(dclSwapMsg) },
+            dclSwapGas(ctx.poolIds.length),
+            1n,
+          ),
+        ],
+        baseDecode(b.header.hash),
+      );
+      const { signedTransaction, txHash } = await this.signer.signTransaction(swapTx);
+      const swapTxHash = baseEncode(txHash);
+
+      let floatDelta = 0n;
+      try {
+        const swapChecks = await this.sendTxOptimistic(Buffer.from(signedTransaction.encode()).toString("base64"), swapTxHash);
+        if (!swapChecks.every((c) => c.ok)) throw new Error("NEAR DCL buy swap tx failed on-chain finality verification");
+        const swapConfirmUrl = swapChecks.find((c) => c.ok)?.rpc ?? this.rpcs[0];
+        const altSwapUrl = this.rpcs.find((u) => u !== swapConfirmUrl);
+        for (let i = 0; i < 4; i++) {
+          const targetUrl = i === 2 && altSwapUrl ? altSwapUrl : swapConfirmUrl;
+          const fin: "optimistic" | "final" = i >= 3 ? "final" : "optimistic";
+          const bal = await this.view<string>(quote.tokenOut, "ft_balance_of", { account_id: this.floatId }, fin, targetUrl);
+          floatDelta = BigInt(bal) > preFloatTokBal ? BigInt(bal) - preFloatTokBal : 0n;
+          if (floatDelta >= minOut) break;
+          if (i + 1 < 4) await new Promise((r) => setTimeout(r, 250));
+        }
+      } catch (e) {
+        throw new BroadcastError((e as Error).message, swapTxHash);
+      }
+      if (floatDelta < minOut) {
+        throw new BroadcastError(`NEAR DCL float delta ${floatDelta} < minAmountOut ${quote.minAmountOut}`, swapTxHash);
+      }
+      additionalTxHashes.push(swapTxHash);
+
+      let signedTransferTx: Awaited<ReturnType<KeyPairSigner["signTransaction"]>>["signedTransaction"];
+      let transferTxHash: string;
+      try {
+        const [bTransfer, transferNonce] = await Promise.all([
+          this.rpc<{ header: { hash: string } }>("block", { finality: "final" }),
+          this.nextFloatNonce(),
+        ]);
+        const transferTx = createTransaction(
+          this.floatId,
+          this.kp.getPublicKey(),
+          quote.tokenOut,
+          transferNonce,
+          [A.functionCall("ft_transfer", { receiver_id: recipientW, amount: floatDelta.toString() }, 30n * TGAS, 1n)],
+          baseDecode(bTransfer.header.hash),
+        );
+        const signed = await this.signer.signTransaction(transferTx);
+        signedTransferTx = signed.signedTransaction;
+        transferTxHash = baseEncode(signed.txHash);
+      } catch (e) {
+        throw new BroadcastError((e as Error).message, swapTxHash);
+      }
+
+      let transferChecks;
+      let deliveredDelta = 0n;
+      try {
+        transferChecks = await this.sendTxOptimistic(Buffer.from(signedTransferTx.encode()).toString("base64"), transferTxHash);
+        if (!transferChecks.every((c) => c.ok)) throw new Error("NEAR DCL delivery ft_transfer tx failed on-chain finality verification");
+        const deliveryConfirmUrl = transferChecks.find((c) => c.ok)?.rpc ?? this.rpcs[0];
+        const altDeliveryUrl = this.rpcs.find((u) => u !== deliveryConfirmUrl);
+        for (let i = 0; i < 4; i++) {
+          const targetUrl = i === 2 && altDeliveryUrl ? altDeliveryUrl : deliveryConfirmUrl;
+          const fin: "optimistic" | "final" = i >= 3 ? "final" : "optimistic";
+          const bal = await this.view<string>(quote.tokenOut, "ft_balance_of", { account_id: recipientW }, fin, targetUrl);
+          deliveredDelta = BigInt(bal) > preRecipientTokBal ? BigInt(bal) - preRecipientTokBal : 0n;
+          if (deliveredDelta >= minOut) break;
+          if (i + 1 < 4) await new Promise((r) => setTimeout(r, 250));
+        }
+      } catch (e) {
+        throw new BroadcastError((e as Error).message, transferTxHash);
+      }
+      if (deliveredDelta < minOut) {
+        throw new BroadcastError(`NEAR DCL delivered delta ${deliveredDelta} < minAmountOut ${quote.minAmountOut}`, transferTxHash);
+      }
+
+      return {
+        txHash: transferTxHash,
+        additionalTxHashes,
+        deliveredAmount: deliveredDelta.toString(),
+        explorerUrl: `${EXPLORER_TX_URL.near}${transferTxHash}`,
+        chainMs: Math.round(performance.now() - t0),
+        rpcChecks: transferChecks,
+      };
+    }
+
+    // 4 (V1): Execute swap into registered W using fast EXECUTED_OPTIMISTIC confirmation
     const [preTokBalRaw, b, swapNonce] = await Promise.all([
       this.view<string>(quote.tokenOut, "ft_balance_of", { account_id: recipientW }, "optimistic"),
       this.rpc<{ header: { hash: string } }>("block", { finality: "final" }),
@@ -625,6 +967,7 @@ export class NearExecutor implements ChainExecutor {
       chainMs: Math.round(performance.now() - t0),
       rpcChecks: swapChecks,
     };
+    });
   }
 
   private async nextFloatNonce(): Promise<bigint> {
@@ -771,18 +1114,86 @@ export class NearExecutor implements ChainExecutor {
     const prevNonce = this.lastDelegateNonces.get(delKey) ?? 0n;
     const nonce = (chainNonce > prevNonce ? chainNonce : prevNonce) + 1n;
     const maxBlockHeight = BigInt(b.header.height) + 600n;
-    const innerMsg = JSON.stringify({
-      actions: rt.actions,
-      swap_out_recipient: this.floatId,
-      skip_unwrap_near: true,
-      skip_degen_price_sync: true,
-    });
-    const argsJson = JSON.stringify({ receiver_id: REF, amount: req.amountIn, msg: innerMsg });
-    const gas = 100n * TGAS;
+
+    let innerMethod: "ft_transfer_call" | "ft_transfer";
+    let argsJson: string;
+    let gas: bigint;
     const deposit = 1n;
+
+    if (rt.kind === "rhea-dcl") {
+      // Ensure floatId is registered on req.tokenAddress before W transfers tokens to floatId
+      let floatTokStorage = await this.view<unknown>(
+        req.tokenAddress,
+        "storage_balance_of",
+        { account_id: this.floatId },
+        "optimistic",
+      ).catch(() => null);
+      if (!floatTokStorage) {
+        let storageMin = DEFAULT_TOKEN_STORAGE;
+        try {
+          const bounds = await this.view<{ min?: string }>(req.tokenAddress, "storage_balance_bounds", {});
+          if (bounds?.min) storageMin = BigInt(bounds.min);
+        } catch {}
+        if (storageMin > MAX_NEAR_TOKEN_STORAGE) {
+          throw new Error(
+            `Refusing malicious NEAR token with extreme storage_balance_bounds.min (${storageMin} > cap ${MAX_NEAR_TOKEN_STORAGE})`,
+          );
+        }
+        await this.floatMutex.runExclusive("near", async () => {
+          const recheck = await this.view<unknown>(
+            req.tokenAddress,
+            "storage_balance_of",
+            { account_id: this.floatId },
+            "optimistic",
+          ).catch(() => null);
+          if (recheck) {
+            floatTokStorage = recheck;
+            return;
+          }
+          const storageRes = await this.dispatchAndAwaitOptimistic(req.tokenAddress, [
+            A.functionCall("storage_deposit", { account_id: this.floatId, registration_only: true }, 15n * TGAS, storageMin),
+          ]);
+          const storageConfirmUrl = storageRes.checks.find((c) => c.ok)?.rpc ?? this.rpcs[0];
+          const altStorageUrl = this.rpcs.find((u) => u !== storageConfirmUrl);
+          for (let i = 0; i < 4; i++) {
+            const targetUrl = i === 2 && altStorageUrl ? altStorageUrl : storageConfirmUrl;
+            const fin: "optimistic" | "final" = i >= 3 ? "final" : "optimistic";
+            floatTokStorage = await this.view<unknown>(
+              req.tokenAddress,
+              "storage_balance_of",
+              { account_id: this.floatId },
+              fin,
+              targetUrl,
+            ).catch(() => null);
+            if (floatTokStorage) break;
+            if (i + 1 < 4) await new Promise((r) => setTimeout(r, 250));
+          }
+          if (!floatTokStorage) {
+            throw new Error(`NEAR token storage_deposit finalized but storage_balance_of(${this.floatId}) is still null`);
+          }
+        });
+      }
+
+      innerMethod = "ft_transfer";
+      argsJson = JSON.stringify({ receiver_id: this.floatId, amount: req.amountIn });
+      gas = 30n * TGAS;
+    } else {
+      innerMethod = "ft_transfer_call";
+      const innerMsg = JSON.stringify({
+        actions: rt.actions,
+        swap_out_recipient: this.floatId,
+        skip_unwrap_near: true,
+        skip_degen_price_sync: true,
+      });
+      argsJson = JSON.stringify({ receiver_id: REF, amount: req.amountIn, msg: innerMsg });
+      gas = 100n * TGAS;
+    }
 
     const expiresAtMs = Date.now() + 25_000;
     this.pendingSells.set(req.quoteId, {
+      routeKind: rt.kind,
+      ...(rt.kind === "rhea-dcl" ? { dclPoolIds: rt.poolIds } : {}),
+      innerMethod,
       tokenAddress: req.tokenAddress,
       soldAmount: req.amountIn,
       receiverId: req.tokenAddress,
@@ -812,12 +1223,13 @@ export class NearExecutor implements ChainExecutor {
         receiverId: req.tokenAddress,
         nonce: nonce.toString(),
         maxBlockHeight: maxBlockHeight.toString(),
-        actions: [{ methodName: "ft_transfer_call", argsJson, gas: gas.toString(), deposit: deposit.toString() }],
+        actions: [{ methodName: innerMethod, argsJson, gas: gas.toString(), deposit: deposit.toString() }],
       },
     };
   }
 
   async submitSell(req: SellSubmitRequest): Promise<ExecutedSellResult> {
+    return this.floatMutex.runExclusive("near", async () => {
     if (req.signedPayload.kind !== "near-delegate") throw new Error("Expected near-delegate signedPayload");
     const pending = this.pendingSells.get(req.quoteId);
     if (!pending) throw new Error(`Unknown or expired NEAR sell quote ${req.quoteId}`);
@@ -837,7 +1249,7 @@ export class NearExecutor implements ChainExecutor {
         nonce: pending.nonce,
         maxBlockHeight: pending.maxBlockHeight,
         receiverId: pending.receiverId,
-        actions: [{ methodName: "ft_transfer_call", argsJson: pending.innerMsg, gas: pending.innerGas, deposit: pending.innerDeposit }],
+        actions: [{ methodName: pending.innerMethod, argsJson: pending.innerMsg, gas: pending.innerGas, deposit: pending.innerDeposit }],
       },
       new Uint8Array(32).fill(1),
     );
@@ -851,7 +1263,12 @@ export class NearExecutor implements ChainExecutor {
       throw new Error("Invalid NEAR DelegateAction signature from W");
     }
 
-    const innerAct = A.functionCall("ft_transfer_call", JSON.parse(pending.innerMsg) as Record<string, unknown>, pending.innerGas, pending.innerDeposit);
+    const innerAct = A.functionCall(
+      pending.innerMethod,
+      JSON.parse(pending.innerMsg) as Record<string, unknown>,
+      pending.innerGas,
+      pending.innerDeposit,
+    );
     const da = buildDelegateAction({
       actions: [innerAct],
       maxBlockHeight: pending.maxBlockHeight,
@@ -861,6 +1278,128 @@ export class NearExecutor implements ChainExecutor {
       senderId: pending.walletW,
     });
     const sigObj = new Signature({ keyType: 0, data: userSigBytes });
+
+    if (pending.routeKind === "rhea-dcl") {
+      const poolIds = pending.dclPoolIds;
+      if (!poolIds || !isValidDclPoolChain(poolIds, pending.tokenAddress, WRAP)) {
+        throw new Error("Missing or invalid DCL poolIds on pending NEAR DCL sell");
+      }
+      const soldAmt = BigInt(pending.soldAmount);
+      const preFloatTokBal = BigInt(
+        await this.view<string>(pending.tokenAddress, "ft_balance_of", { account_id: this.floatId }, "optimistic"),
+      );
+
+      const { txHash: relayTxHash, checks: relayChecks } = await this.dispatchAndAwaitOptimistic(pending.walletW, [
+        A.signedDelegate({ delegateAction: da, signature: sigObj }) as unknown as ReturnType<typeof A.functionCall>,
+      ]);
+
+      const delKey = `${pending.walletW}:${pending.walletPubKey}`;
+      const prevDelNonce = this.lastDelegateNonces.get(delKey) ?? 0n;
+      if (pending.nonce > prevDelNonce) {
+        this.lastDelegateNonces.set(delKey, pending.nonce);
+      }
+
+      // Confirm floatId received the transferred tokens before executing DCL swap
+      const relayConfirmUrl = relayChecks.find((c) => c.ok)?.rpc ?? this.rpcs[0];
+      const altRelayUrl = this.rpcs.find((u) => u !== relayConfirmUrl);
+      let receivedDelta = 0n;
+      for (let i = 0; i < 4; i++) {
+        const targetUrl = i === 2 && altRelayUrl ? altRelayUrl : relayConfirmUrl;
+        const fin: "optimistic" | "final" = i >= 3 ? "final" : "optimistic";
+        const curFloatTokBal = BigInt(
+          await this.view<string>(pending.tokenAddress, "ft_balance_of", { account_id: this.floatId }, fin, targetUrl),
+        );
+        receivedDelta = curFloatTokBal > preFloatTokBal ? curFloatTokBal - preFloatTokBal : 0n;
+        if (receivedDelta >= soldAmt) break;
+        if (i + 1 < 4) await new Promise((r) => setTimeout(r, 250));
+      }
+      if (receivedDelta < soldAmt) {
+        throw new Error(`NEAR DCL sell relay delta ${receivedDelta} < soldAmount ${pending.soldAmount} (relayTx=${relayTxHash})`);
+      }
+
+      const preWnearBal = BigInt(await this.view<string>(WRAP, "ft_balance_of", { account_id: this.floatId }, "optimistic"));
+      const dclSwapMsg = {
+        Swap: {
+          pool_ids: poolIds,
+          output_token: WRAP,
+          min_output_amount: pending.minOutYocto.toString(),
+          skip_unwrap_near: true,
+        },
+      };
+
+      const tryRefundTokensToW = async (): Promise<string | null> => {
+        try {
+          const curTokBal = BigInt(
+            await this.view<string>(pending.tokenAddress, "ft_balance_of", { account_id: this.floatId }, "optimistic"),
+          );
+          if (curTokBal < soldAmt) return null;
+          const refundRes = await this.dispatchAndAwaitOptimistic(pending.tokenAddress, [
+            A.functionCall("ft_transfer", { receiver_id: pending.walletW, amount: pending.soldAmount }, 30n * TGAS, 1n),
+          ]);
+          return refundRes.txHash;
+        } catch {
+          return null;
+        }
+      };
+
+      let swapTxHash = "";
+      let swapChecks: { rpc: string; ok: boolean }[];
+      let delta = 0n;
+      try {
+        const swapRes = await this.dispatchAndAwaitOptimistic(pending.tokenAddress, [
+          A.functionCall(
+            "ft_transfer_call",
+            { receiver_id: RHEA_DCL, amount: pending.soldAmount, msg: JSON.stringify(dclSwapMsg) },
+            dclSwapGas(poolIds.length),
+            1n,
+          ),
+        ]);
+        swapTxHash = swapRes.txHash;
+        swapChecks = swapRes.checks;
+        if (!swapChecks.every((c) => c.ok)) {
+          throw new Error(`NEAR DCL sell swap tx ${swapTxHash} failed on-chain finality check`);
+        }
+
+        const sellConfirmUrl = swapChecks.find((c) => c.ok)?.rpc ?? this.rpcs[0];
+        const altSellUrl = this.rpcs.find((u) => u !== sellConfirmUrl);
+        for (let i = 0; i < 4; i++) {
+          const targetUrl = i === 2 && altSellUrl ? altSellUrl : sellConfirmUrl;
+          const fin: "optimistic" | "final" = i >= 3 ? "final" : "optimistic";
+          const postWnearBal = BigInt(await this.view<string>(WRAP, "ft_balance_of", { account_id: this.floatId }, fin, targetUrl));
+          delta = postWnearBal > preWnearBal ? postWnearBal - preWnearBal : 0n;
+          if (delta >= pending.minOutYocto) break;
+          if (i + 1 < 4) await new Promise((r) => setTimeout(r, 250));
+        }
+        if (delta < pending.minOutYocto) {
+          throw new Error(`NEAR DCL sell proceeds mismatch: delta ${delta} < minOut ${pending.minOutYocto}`);
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        let refundTxHash: string | null = null;
+        if (delta === 0n) {
+          refundTxHash = await tryRefundTokensToW();
+        }
+        const suffix = refundTxHash
+          ? ` (relayTx=${relayTxHash}; auto-refunded ${pending.soldAmount} to ${pending.walletW} via refundTx=${refundTxHash})`
+          : ` (relayTx=${relayTxHash}${swapTxHash ? `; swapTx=${swapTxHash}` : ""}; auto-refund unavailable)`;
+        throw new Error(`${reason}${suffix}`);
+      }
+      const proceedsUsd = (Number(delta) / 1e24) * pending.nearUsdPrice;
+
+      return {
+        txHash: swapTxHash,
+        additionalTxHashes: [relayTxHash],
+        walletAddressW: pending.walletW,
+        tokenAddress: pending.tokenAddress,
+        soldAmount: pending.soldAmount,
+        proceedsNative: delta.toString(),
+        proceedsUsd: Number(proceedsUsd.toFixed(4)),
+        explorerUrl: `${EXPLORER_TX_URL.near}${swapTxHash}`,
+        chainMs: Math.round(performance.now() - t0),
+        rpcChecks: swapChecks,
+      };
+    }
+
     const wBefore = BigInt(await this.view<string>(WRAP, "ft_balance_of", { account_id: this.floatId }, "optimistic").catch(() => "0"));
 
     const { txHash, checks: chks } = await this.dispatchAndAwaitOptimistic(pending.walletW, [
@@ -900,5 +1439,6 @@ export class NearExecutor implements ChainExecutor {
       chainMs: Math.round(performance.now() - t0),
       rpcChecks: chks,
     };
+    });
   }
 }

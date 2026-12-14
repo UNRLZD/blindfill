@@ -1220,11 +1220,69 @@ export async function executePrivateSell(params: {
       signedTxBase64: signSolanaVersionedTx(prep.signingPayload.txBase64, w.address, w.privateKey),
     };
   } else if (prep.signingPayload.kind === "near-delegate") {
+    if (
+      position.solverChainAddress &&
+      (!prep.solverChainAddress ||
+        prep.solverChainAddress.toLowerCase() !== position.solverChainAddress.toLowerCase())
+    ) {
+      throw new Error(
+        `Refusing NEAR sell with solverChainAddress "${prep.solverChainAddress}" != attested position solver "${position.solverChainAddress}"`,
+      );
+    }
     if (prep.signingPayload.receiverId.toLowerCase() !== position.tokenAddress.toLowerCase()) {
       throw new Error(`Refusing NEAR sell targeting unexpected receiver ${prep.signingPayload.receiverId}`);
     }
-    if (!prep.signingPayload.actions.length || prep.signingPayload.actions.some((a) => a.methodName !== "ft_transfer_call")) {
-      throw new Error("Refusing NEAR DelegateAction with non-ft_transfer_call action");
+    if (prep.signingPayload.actions.length !== 1) {
+      throw new Error(`Refusing NEAR DelegateAction with unexpected action count (${prep.signingPayload.actions.length})`);
+    }
+    const act = prep.signingPayload.actions[0]!;
+    if (act.methodName !== "ft_transfer_call" && act.methodName !== "ft_transfer") {
+      throw new Error(`Refusing NEAR DelegateAction with unexpected method "${act.methodName}"`);
+    }
+    if (String(act.deposit) !== "1") {
+      throw new Error(`Refusing NEAR ${act.methodName} with deposit "${act.deposit}" (expected "1")`);
+    }
+    let parsedArgs: { receiver_id?: unknown; amount?: unknown; msg?: unknown };
+    try {
+      parsedArgs = JSON.parse(act.argsJson) as { receiver_id?: unknown; amount?: unknown; msg?: unknown };
+    } catch {
+      throw new Error(`Refusing NEAR ${act.methodName} with non-JSON args`);
+    }
+    if (parsedArgs?.amount !== amountIn) {
+      throw new Error(`Refusing NEAR ${act.methodName} with amount "${String(parsedArgs?.amount)}" (expected "${amountIn}")`);
+    }
+    if (act.methodName === "ft_transfer_call") {
+      if (parsedArgs?.receiver_id !== "v2.ref-finance.near") {
+        throw new Error(`Refusing NEAR ft_transfer_call to unexpected router "${String(parsedArgs?.receiver_id)}"`);
+      }
+      if (typeof parsedArgs?.msg !== "string" || !parsedArgs.msg.trim().startsWith("{")) {
+        throw new Error("Refusing NEAR ft_transfer_call with missing or non-JSON swap msg");
+      }
+      let innerMsg: { swap_out_recipient?: unknown };
+      try {
+        innerMsg = JSON.parse(parsedArgs.msg) as { swap_out_recipient?: unknown };
+      } catch {
+        throw new Error("Refusing NEAR ft_transfer_call with malformed swap msg JSON");
+      }
+      if (
+        !prep.solverChainAddress ||
+        typeof innerMsg?.swap_out_recipient !== "string" ||
+        innerMsg.swap_out_recipient.toLowerCase() !== prep.solverChainAddress.toLowerCase()
+      ) {
+        throw new Error(
+          `Refusing NEAR sell swap_out_recipient "${String(innerMsg?.swap_out_recipient)}" != solver "${prep.solverChainAddress}"`,
+        );
+      }
+    } else {
+      if (
+        !prep.solverChainAddress ||
+        typeof parsedArgs?.receiver_id !== "string" ||
+        parsedArgs.receiver_id.toLowerCase() !== prep.solverChainAddress.toLowerCase()
+      ) {
+        throw new Error(
+          `Refusing NEAR ft_transfer to unexpected receiver "${String(parsedArgs?.receiver_id)}" (expected "${prep.solverChainAddress}")`,
+        );
+      }
     }
     const da = signNearDelegateAction(
       {
