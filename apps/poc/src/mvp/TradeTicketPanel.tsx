@@ -16,6 +16,14 @@ import {
 import { motion } from "motion/react";
 import type { CatalogToken, PositionRecord, TokenInsightsResponse } from "../api.js";
 import type { ExecMode, LastExecutionBanner } from "../components/MvpTrenches.js";
+import { SlippageControl } from "../components/SlippageControl.js";
+import {
+  DEFAULT_BUY_SLIPPAGE_BPS,
+  MIN_STEALTH_SPLIT_USD,
+  computeEffectiveMaxBuyUsd,
+  formatMaxUsd,
+  validateBuyRequest,
+} from "../lib/buyLimits.js";
 import {
   groupClosedPositionsByToken,
   groupOpenPositionsByToken,
@@ -262,6 +270,8 @@ export interface TradeTicketProps {
   readonly onUsdInputChange: (v: string) => void;
   readonly execMode: ExecMode;
   readonly onExecModeChange: (m: ExecMode) => void;
+  readonly slippageBps?: number;
+  readonly onSlippageBpsChange?: (bps: number) => void;
   readonly running: boolean;
   readonly busySellId: string | null;
   readonly error: string | null;
@@ -288,6 +298,8 @@ export function TradeOrderForm(
     | "onUsdInputChange"
     | "execMode"
     | "onExecModeChange"
+    | "slippageBps"
+    | "onSlippageBpsChange"
     | "running"
     | "busySellId"
     | "error"
@@ -354,10 +366,61 @@ export function TradeOrderForm(
   );
 
   const parsedUsd = Number(props.usdInput);
-  const estReceive =
-    token && Number.isFinite(parsedUsd) && parsedUsd > 0 && token.priceUsd > 0
-      ? formatTokenQty(parsedUsd / token.priceUsd)
-      : EMPTY_DASH;
+  const activeChain = token?.chain ?? "solana";
+  const buyLimits = useMemo(
+    () =>
+      computeEffectiveMaxBuyUsd({
+        maxSwapUsd: props.maxSwapUsd,
+        farUsdc: props.farUsdc,
+        chain: activeChain,
+        execMode: props.execMode,
+      }),
+    [props.maxSwapUsd, props.farUsdc, activeChain, props.execMode],
+  );
+  const buyValidation = useMemo(
+    () =>
+      validateBuyRequest({
+        usdAmount: parsedUsd,
+        maxSwapUsd: props.maxSwapUsd,
+        farUsdc: props.farUsdc,
+        chain: activeChain,
+        execMode: props.execMode,
+      }),
+    [parsedUsd, props.maxSwapUsd, props.farUsdc, activeChain, props.execMode],
+  );
+  const buyInlineWarn = useMemo(() => {
+    if (props.usdInput.trim() !== "") {
+      return buyValidation.ok ? null : buyValidation.reason;
+    }
+    if (props.farUsdc !== null) {
+      if (props.execMode === "split" && buyLimits.effectiveMaxUsd < MIN_STEALTH_SPLIT_USD) {
+        const probe = validateBuyRequest({
+          usdAmount: MIN_STEALTH_SPLIT_USD,
+          maxSwapUsd: props.maxSwapUsd,
+          farUsdc: props.farUsdc,
+          chain: activeChain,
+          execMode: props.execMode,
+        });
+        return probe.ok ? null : probe.reason;
+      }
+      if (buyLimits.effectiveMaxUsd <= 0) {
+        const probe = validateBuyRequest({
+          usdAmount: 0.01,
+          maxSwapUsd: props.maxSwapUsd,
+          farUsdc: props.farUsdc,
+          chain: activeChain,
+          execMode: props.execMode,
+        });
+        return probe.ok ? null : probe.reason;
+      }
+    }
+    return null;
+  }, [props.usdInput, props.farUsdc, props.execMode, props.maxSwapUsd, activeChain, buyLimits, buyValidation]);
+
+  const hasEstReceive = Boolean(token && Number.isFinite(parsedUsd) && parsedUsd > 0 && token.priceUsd > 0);
+  const estReceiveNum = hasEstReceive && token ? parsedUsd / token.priceUsd : 0;
+  const estReceive = hasEstReceive ? formatTokenQty(estReceiveNum) : EMPTY_DASH;
+  const estReceiveUsd = hasEstReceive && token ? estReceiveNum * token.priceUsd : null;
 
   const steps = props.traceSteps ?? [];
   const showStepper = busy || props.lastExec !== null || steps.length > 0;
@@ -433,17 +496,31 @@ export function TradeOrderForm(
                 <img src="/chains/usdc.svg" alt="" width={14} height={14} />
                 <span>USDC</span>
               </span>
-              <span className="mvp-amount-max num">Max ${props.maxSwapUsd.toFixed(0)}</span>
+              <button
+                type="button"
+                className="mvp-amount-max mvp-amount-max-btn num"
+                data-testid="buy-max-btn"
+                disabled={busy || buyLimits.effectiveMaxUsd <= 0}
+                onClick={() => props.onUsdInputChange(buyLimits.effectiveMaxUsd.toFixed(2))}
+              >
+                Max {formatMaxUsd(buyLimits.effectiveMaxUsd, buyLimits.cappedByBalance)}
+              </button>
             </div>
           </div>
 
           <div className="mvp-presets mvp-presets-4">
             {getBuyPresets(props.maxSwapUsd).map((p) => {
-              const active = Number(props.usdInput) === Number(p.value) && props.usdInput !== "";
+              const presetVal = Number(p.value);
+              const presetDisabled =
+                busy ||
+                (props.farUsdc !== null && presetVal > buyLimits.effectiveMaxUsd + 1e-9) ||
+                (props.execMode === "split" && presetVal < MIN_STEALTH_SPLIT_USD);
+              const active = Number(props.usdInput) === presetVal && props.usdInput !== "" && !presetDisabled;
               return (
                 <button
                   key={p.value}
                   type="button"
+                  disabled={presetDisabled}
                   className={`mvp-preset-btn buy num ${active ? "active" : ""}`}
                   onClick={() => props.onUsdInputChange(p.value)}
                 >
@@ -453,11 +530,24 @@ export function TradeOrderForm(
             })}
           </div>
 
+          {buyInlineWarn && (
+            <div className="mvp-inline-warn" role="alert" data-testid="buy-inline-warn">
+              {buyInlineWarn}
+            </div>
+          )}
+
           <div className="mvp-summary">
             <div className="mvp-summary-row">
               <span>You receive</span>
-              <span className="num mvp-summary-val">
-                {token ? `~${estReceive} ${token.symbol}` : EMPTY_DASH}
+              <span className="num mvp-summary-val" data-testid="buy-est-receive">
+                {token && hasEstReceive && estReceiveUsd !== null ? (
+                  <>
+                    {`≈ ${estReceive} ${token.symbol} `}
+                    <span className="mvp-summary-usd">{`($${estReceiveUsd.toFixed(2)})`}</span>
+                  </>
+                ) : (
+                  EMPTY_DASH
+                )}
               </span>
             </div>
             <div className="mvp-summary-row">
@@ -473,7 +563,8 @@ export function TradeOrderForm(
           <button
             type="button"
             className="mvp-cta mvp-cta-buy"
-            disabled={busy || !token}
+            data-testid="ticket-buy-cta"
+            disabled={busy || !token || !buyValidation.ok}
             onClick={props.onBuy}
           >
             {props.running
@@ -514,7 +605,7 @@ export function TradeOrderForm(
               <span className="mvp-amount-max num" data-testid="sell-slice-usd">
                 {selectedOpenGroup
                   ? selectedOpenGroup.hasLivePrice
-                    ? `~$${sellSliceUsd.toFixed(2)}`
+                    ? `≈ $${sellSliceUsd.toFixed(2)}`
                     : EMPTY_DASH
                   : "$0.00"}
               </span>
@@ -540,7 +631,7 @@ export function TradeOrderForm(
               <span>Private credit</span>
               <span className="num mvp-summary-val">
                 {selectedOpenGroup && selectedOpenGroup.hasLivePrice
-                  ? `~$${sellSliceUsd.toFixed(2)} USDC`
+                  ? `≈ $${sellSliceUsd.toFixed(2)} USDC`
                   : EMPTY_DASH}
               </span>
             </div>
@@ -580,9 +671,14 @@ export function TradeOrderForm(
         </>
       )}
 
-      <div className="mvp-exec-foot num">
-        <span>Slippage Auto 3% · Zero wallet link · Non-custodial</span>
-      </div>
+      <SlippageControl
+        slippageBps={props.slippageBps ?? DEFAULT_BUY_SLIPPAGE_BPS}
+        onChange={(bps) => props.onSlippageBpsChange?.(bps)}
+        metaText="Zero wallet link · Non-custodial"
+        disabled={busy}
+        className="mvp-exec-foot-wrap"
+        testIdPrefix="mvp-slippage"
+      />
 
       {showStepper && (
         <VisualFillStepper
@@ -796,7 +892,7 @@ export function PositionSummarySection(props: {
                     disabled={disabled}
                     title={
                       disabled && pct < 100
-                        ? `Slice ~$${estSlice.toFixed(2)} is under $0.05 minimum`
+                        ? `Slice ≈ $${estSlice.toFixed(2)} is under $0.05 minimum`
                         : `Sell ${pct}% of ${token?.symbol ?? "position"}`
                     }
                     onClick={() => props.onSellGroup(selectedOpenGroup.wallets, pct)}
@@ -1005,6 +1101,8 @@ export function TradeTicketPanel(props: TradeTicketProps) {
         onUsdInputChange={props.onUsdInputChange}
         execMode={props.execMode}
         onExecModeChange={props.onExecModeChange}
+        slippageBps={props.slippageBps}
+        onSlippageBpsChange={props.onSlippageBpsChange}
         running={props.running}
         busySellId={props.busySellId}
         error={props.error}

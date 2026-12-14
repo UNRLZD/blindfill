@@ -1974,6 +1974,32 @@
   color: var(--text-3);
 }
 
+.mvp-amount-max-btn {
+  padding: 2px 5px;
+  margin: -2px -5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.mvp-amount-max-btn:hover:not(:disabled) {
+  color: var(--text-1);
+  border-color: #2b2b2b;
+  background: #181818;
+}
+
+.mvp-amount-max-btn:focus-visible {
+  outline: 1.5px solid rgba(244, 244, 242, 0.7);
+  outline-offset: 1px;
+}
+
+.mvp-amount-max-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 /* Flat equal-width preset rows */
 .mvp-presets {
   display: grid;
@@ -1997,10 +2023,18 @@
   transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 
-.mvp-preset-btn:hover {
+.mvp-preset-btn:hover:not(:disabled) {
   color: var(--text-1);
   background: #1b1b1b;
   border-color: #2b2b2b;
+}
+
+.mvp-preset-btn:disabled {
+  background: #101011;
+  border-color: #19191b;
+  color: #4f4f52;
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .mvp-preset-btn.buy.active,
@@ -2028,6 +2062,11 @@
 
 .mvp-summary-val {
   color: var(--text-2);
+}
+
+.mvp-summary-usd {
+  color: var(--text-3);
+  font-weight: 400;
 }
 
 .mvp-inline-warn {
@@ -3738,7 +3777,8 @@
     padding: 12px 14px;
   }
 
-  .mvp-exec-foot {
+  .mvp-exec-foot,
+  .mvp-exec-foot-wrap .bf-slip-foot {
     font-size: 9.8px;
     letter-spacing: -0.015em;
     white-space: nowrap;

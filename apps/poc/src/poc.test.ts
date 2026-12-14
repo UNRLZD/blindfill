@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { AttestationReport } from "@unrlzd/blindfill";
+import { deriveFarAccount, type AttestationReport } from "@unrlzd/blindfill";
 import {
   PINNED_TDX_COMPOSE_HASH,
   PINNED_TDX_MRTD,
@@ -30,10 +30,16 @@ import {
 import { MODE_DESCRIPTIONS, ModeSwitcher } from "./components/ModeSwitcher.js";
 import { NEAR_DOTS_GEOMETRY, parseNearDotsSvg } from "./components/nearDotsGeometry.js";
 import { SdkPreviewTab } from "./components/SdkPreviewTab.js";
+import {
+  commitSlippageCustomInput,
+  parseLivePreviewSlippageBps,
+  sanitizeSlippageInput,
+  syncSlippageCustomInput,
+} from "./components/SlippageControl.js";
 import { TrackerComparison } from "./components/TrackerComparison.js";
 import { ZeroCustodyInspector } from "./components/ZeroCustodyInspector.js";
 import { tokenGroupKey } from "./lib/positionGroups.js";
-import { PositionSummarySection } from "./mvp/TradeTicketPanel.js";
+import { PositionSummarySection, TradeTicketPanel } from "./mvp/TradeTicketPanel.js";
 import {
   buildNearDevelopDots,
   evaluateNearDevelopDot,
@@ -234,10 +240,10 @@ describe("BlindFill POC app", () => {
         rebalanceRoutes: [],
       }),
     );
-    expect(html).toContain("Attested Intel TDX Enclave (Phala dstack) + 1Click HTTP (~3.5-4.8 s)");
+    expect(html).toContain("Attested Intel TDX Enclave (Phala dstack) + 1Click HTTP (≈ 3.5-4.8 s)");
     expect(html).toContain("Direct Solver Bus WS (targets 0.76-2.25 s) + Multi-Solver Depth");
     expect(html).toContain(
-      "Targets 0.76-2.25 s across Base, Robinhood, and Solana (~0.2-0.4 s direct WS finality + measured chain fills)",
+      "Targets 0.76-2.25 s across Base, Robinhood, and Solana (≈ 0.2-0.4 s direct WS finality + measured chain fills)",
     );
     expect(html).toContain("Live: Sealed Enclave");
     expect(html).toContain("Sealed Enclave (Verified)");
@@ -1089,5 +1095,313 @@ describe("BlindFill POC app", () => {
     expect(mvpUnpricedHtml).toContain("Cost $1.00 · No live quote");
     expect(mvpUnpricedHtml).not.toContain("0.00%");
     expect(mvpUnpricedHtml).not.toContain("—");
+  });
+
+  it("adapts Stealth Split wallet count to available balance, fails fast when <2 legs fit, passes custom slippageBps, and reports partial slice failures", async () => {
+    const rootHex = "22".repeat(32);
+    const far = deriveFarAccount(hexToBytes(rootHex));
+    const session = {
+      sessionToken: "demo-tok",
+      inviteId: "inv-split",
+      disposableRootHex: rootHex,
+      farAccountId: far.account.accountId,
+      budgetCapUsd: 10,
+      maxSwapUsd: 5,
+      remainingUsd: 4.86,
+    };
+    const jupToken = {
+      chain: "solana" as const,
+      address: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      symbol: "JUP",
+      name: "Jupiter",
+      decimals: 6,
+      priceUsd: 0.2,
+      liquidityUsd: 10_000_000,
+      venue: "Jupiter",
+    };
+
+    // 1. Fails fast before slice 0 (zero network calls) when $4.50 balance cannot fit 2 Solana legs (+$0.28 overhead)
+    const fastFailFetch = vi.fn();
+    vi.stubGlobal("fetch", fastFailFetch);
+    try {
+      await expect(
+        executeStealthSplitBuy({
+          session,
+          token: jupToken,
+          totalUsd: 4.5,
+          startWalletIndex: 0,
+          availableUsdc: 4.5,
+          slippageBps: 500,
+          cb: { onTraceUpdate: () => {} },
+        }),
+      ).rejects.toThrow(/Not enough private USDC for 2-wallet Stealth Split/);
+      expect(fastFailFetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    // 2. Adapts maxSplits from 3 -> 2 when $4.86 fits 2 legs (+$0.28) but not 3 legs (+$0.42), and forwards custom slippageBps=750
+    const quoteSlippages: number[] = [];
+    let quoteSeq = 0;
+    const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.endsWith("/v1/quote")) {
+        quoteSeq += 1;
+        quoteSlippages.push(Number(body.slippageBps));
+        const amtIn = BigInt(String(body.amountIn));
+        const payAmount = (amtIn + 120_000n).toString();
+        const payAmountUsd = Number(payAmount) / 1_000_000;
+        const expectedOut = String(Math.round((Number(amtIn) / 1_000_000 / jupToken.priceUsd) * 1_000_000));
+        const depositAddress = `dep-${quoteSeq}.intents.far`;
+        const unsignedPaymentPayload = JSON.stringify({
+          signer_id: far.account.accountId,
+          verifying_contract: "intents.far",
+          deadline: new Date(Date.now() + 60_000).toISOString(),
+          nonce: `nonce-${quoteSeq}`,
+          intents: [
+            {
+              intent: "transfer",
+              receiver_id: depositAddress,
+              tokens: { [String(body.tokenIn)]: payAmount },
+            },
+          ],
+        });
+        return new Response(
+          JSON.stringify({
+            quoteId: `q-${quoteSeq}`,
+            chain: "solana",
+            side: "buy",
+            tokenIn: body.tokenIn,
+            tokenOut: body.tokenOut,
+            payAsset: body.tokenIn,
+            payAmount,
+            payAmountUsd,
+            expectedOut,
+            minAmountOut: expectedOut,
+            refundableOverhead: { nativeSymbol: "SOL", nativeAmount: "0.0008", usdEstimate: 0.12 },
+            solverFarId: "solver.far",
+            solverChainAddress: "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
+            depositAddress,
+            unsignedPaymentPayload,
+            expiresAtMs: Date.now() + 15_000,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/fill")) {
+        return new Response(
+          JSON.stringify({
+            fillId: `fill-${quoteSeq}`,
+            chain: "solana",
+            recipientW: body.recipientW,
+            txHash: `tx-${quoteSeq}`,
+            explorerUrl: `https://solscan.io/tx/tx-${quoteSeq}`,
+            deliveredAmount: "10000000",
+            solverChainAddress: "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
+            settlementMs: 1200,
+            traceSteps: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const timeoutSpy = vi
+      .spyOn(globalThis, "setTimeout")
+      .mockImplementation(((fn: (...args: unknown[]) => void) => {
+        if (typeof fn === "function") fn();
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout);
+    vi.stubGlobal("fetch", mockFetch);
+    try {
+      const res = await executeStealthSplitBuy({
+        session,
+        token: jupToken,
+        totalUsd: 4.5,
+        startWalletIndex: 0,
+        availableUsdc: 4.86,
+        slippageBps: 750,
+        cb: { onTraceUpdate: () => {} },
+      });
+      // Must adapt from 3 slices down to 2 slices (since 3 legs need ~$4.94 > $4.86)
+      expect(res.positions).toHaveLength(2);
+      expect(res.nextIndex).toBe(2);
+      expect(quoteSlippages).toEqual([750, 750]);
+
+      // 3. Partial slice failure names completed slices honestly
+      let fillCount = 0;
+      const partialFailFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith("/v1/fill")) {
+          fillCount += 1;
+          if (fillCount === 2) {
+            return new Response(JSON.stringify({ error: "intents.far settlement ended FAILED" }), {
+              status: 500,
+              headers: { "content-type": "application/json" },
+            });
+          }
+        }
+        return mockFetch(input, init);
+      });
+      vi.stubGlobal("fetch", partialFailFetch);
+      await expect(
+        executeStealthSplitBuy({
+          session,
+          token: jupToken,
+          totalUsd: 4.5,
+          startWalletIndex: 2,
+          availableUsdc: 4.86,
+          slippageBps: 300,
+          cb: { onTraceUpdate: () => {} },
+        }),
+      ).rejects.toThrow(/1 of 2 slices filled; slice 2 failed: intents\.far settlement ended FAILED/);
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("renders effective Max $4.68, disables over-balance presets, shows USD output with ≈ (no ~), and renders interactive slippage control in TradeTicketPanel", () => {
+    const jupToken = {
+      chain: "solana" as const,
+      address: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      symbol: "JUP",
+      name: "Jupiter",
+      decimals: 6,
+      priceUsd: 0.2021,
+      liquidityUsd: 10_000_000,
+      venue: "Jupiter",
+    };
+
+    const htmlOver = renderToStaticMarkup(
+      createElement(TradeTicketPanel, {
+        token: jupToken,
+        catalog: [jupToken],
+        insights: null,
+        farUsdc: 4.86,
+        maxSwapUsd: 5,
+        usdInput: "5.00",
+        onUsdInputChange: () => {},
+        execMode: "direct",
+        onExecModeChange: () => {},
+        slippageBps: 500,
+        onSlippageBpsChange: () => {},
+        running: false,
+        busySellId: null,
+        error: null,
+        lastExec: null,
+        positions: [],
+        onBuy: () => {},
+        onSellGroup: () => {},
+        onOpenShareGroup: () => {},
+        onInspectInPoc: () => {},
+      }),
+    );
+
+    // Effective max $4.68 (NOT Max $5) as clickable Max button ($0.16 Solana leg overhead)
+    expect(htmlOver).toContain('data-testid="buy-max-btn"');
+    expect(htmlOver).toContain("Max $4.68");
+    expect(htmlOver).not.toContain("Max $5<");
+
+    // $5.00 preset button is disabled while $1.00/$2.00/$3.00 remain enabled
+    expect(htmlOver).toMatch(/<button[^>]*disabled=""[^>]*>\$5\.00<\/button>/);
+    expect(htmlOver).not.toMatch(/<button[^>]*disabled=""[^>]*>\$3\.00<\/button>/);
+
+    // Inline warning shown and Buy CTA disabled when typed input exceeds $4.68
+    expect(htmlOver).toContain('data-testid="buy-inline-warn"');
+    expect(htmlOver).toContain("Not enough private USDC: $4.86 available (max $4.68 incl. refundable network overhead)");
+    expect(htmlOver).toMatch(/<button[^>]*data-testid="ticket-buy-cta"[^>]*disabled=""/);
+
+    // Output shows both token quantity AND USD value using ≈ (never ambiguous ~)
+    expect(htmlOver).toContain('data-testid="buy-est-receive"');
+    expect(htmlOver).toContain("≈ 24.74 JUP");
+    expect(htmlOver).toContain("($5.00)");
+    expect(htmlOver).not.toMatch(/~[0-9$]/);
+
+    // Interactive slippage control renders configured slippage %
+    expect(htmlOver).toContain('data-testid="mvp-slippage-trigger"');
+    expect(htmlOver).toContain("Slippage 5%");
+    expect(htmlOver).not.toContain("Slippage Auto 3%");
+
+    // Stealth Split mode with $4.86 available shows Max $4.52 (2 * $0.16 Solana leg overhead)
+    const htmlSplit = renderToStaticMarkup(
+      createElement(TradeTicketPanel, {
+        token: jupToken,
+        catalog: [jupToken],
+        insights: null,
+        farUsdc: 4.86,
+        maxSwapUsd: 5,
+        usdInput: "4.50",
+        onUsdInputChange: () => {},
+        execMode: "split",
+        onExecModeChange: () => {},
+        slippageBps: 300,
+        onSlippageBpsChange: () => {},
+        running: false,
+        busySellId: null,
+        error: null,
+        lastExec: null,
+        positions: [],
+        onBuy: () => {},
+        onSellGroup: () => {},
+        onOpenShareGroup: () => {},
+        onInspectInPoc: () => {},
+      }),
+    );
+    expect(htmlSplit).toContain("Max $4.52");
+    expect(htmlSplit).toContain("($4.50)");
+    expect(htmlSplit).not.toContain('data-testid="buy-inline-warn"');
+    expect(htmlSplit).not.toMatch(/<button[^>]*data-testid="ticket-buy-cta"[^>]*disabled=""/);
+
+    // App.tsx always refreshes balance in finally and between Stealth Split slices, guards buy requests, and protects sells at >= 5% slippage
+    const appSrc = readFileSync(join(import.meta.dirname, "App.tsx"), "utf8");
+    expect(appSrc).toContain("validateBuyRequest(");
+    expect(appSrc).toContain("availableUsdc: farUsdc");
+    expect(appSrc).toContain("slippageBps: Math.max(slippageBps, DEFAULT_SELL_SLIPPAGE_BPS)");
+    expect(appSrc).toMatch(/finally\s*\{\s*setRunning\(false\);\s*void readFarUsdcBalance\(session\)/);
+    expect(appSrc).toMatch(/finally\s*\{\s*setBusySellId\(null\);\s*void readFarUsdcBalance\(session\)/);
+  });
+
+  it("preserves custom slippage input mid-typing (1.5 and 5.5 never erase on 1 or 5) and commits cleanly on Enter/blur with Escape close", () => {
+    // Simulate typing "1" -> "1." -> "1.5" while focused (isEditing=true)
+    for (const seq of [
+      { steps: ["1", "1.", "1.5"], expectedBps: 150, expectedFinalInput: "1.5" },
+      { steps: ["5", "5.", "5.5"], expectedBps: 550, expectedFinalInput: "5.5" },
+    ]) {
+      let input = "";
+      let safeBps = 300;
+      const isEditing = true;
+      for (const raw of seq.steps) {
+        const cleaned = sanitizeSlippageInput(raw);
+        expect(cleaned).toBe(raw);
+        input = cleaned!;
+        const live = parseLivePreviewSlippageBps(input);
+        if (live !== null) safeBps = live;
+        // Even when safeBps hits preset 100 (1%) or 500 (5%), focused customInput MUST NOT be erased!
+        input = syncSlippageCustomInput(safeBps, input, isEditing);
+        expect(input).toBe(raw);
+      }
+      // On Enter or blur, commits cleanly
+      const committed = commitSlippageCustomInput(input);
+      expect(committed).toEqual({
+        kind: "commit",
+        bps: seq.expectedBps,
+        nextInput: seq.expectedFinalInput,
+      });
+    }
+
+    // Committing an exact preset (e.g. "3") on blur/Enter clears the custom box so the preset pill highlights
+    expect(commitSlippageCustomInput("3")).toEqual({ kind: "commit", bps: 300, nextInput: "" });
+    // Out-of-range inputs clamp cleanly on commit
+    expect(commitSlippageCustomInput("0.2")).toEqual({ kind: "commit", bps: 50, nextInput: "0.5" });
+    expect(commitSlippageCustomInput("40")).toEqual({ kind: "commit", bps: 2500, nextInput: "25" });
+
+    // SlippageControl wires focus tracking, Enter commit, and Escape panel close
+    const slipSrc = readFileSync(join(import.meta.dirname, "components", "SlippageControl.tsx"), "utf8");
+    expect(slipSrc).toContain("isEditingRef.current = true");
+    expect(slipSrc).toContain('e.key === "Enter"');
+    expect(slipSrc).toContain('e.key === "Escape"');
   });
 });

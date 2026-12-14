@@ -129,6 +129,8 @@ export interface MvpTerminalProps {
   readonly onUsdInputChange: (v: string) => void;
   readonly execMode: ExecMode;
   readonly onExecModeChange: (m: ExecMode) => void;
+  readonly slippageBps?: number;
+  readonly onSlippageBpsChange?: (bps: number) => void;
   readonly running: boolean;
   readonly busySellId: string | null;
   readonly error: string | null;
@@ -1577,6 +1579,8 @@ export function MvpTerminal(props: MvpTerminalProps) {
           onUsdInputChange={props.onUsdInputChange}
           execMode={props.execMode}
           onExecModeChange={props.onExecModeChange}
+          slippageBps={props.slippageBps}
+          onSlippageBpsChange={props.onSlippageBpsChange}
           running={props.running}
           busySellId={props.busySellId}
           error={props.error}
@@ -1690,6 +1694,8 @@ export function MvpTerminal(props: MvpTerminalProps) {
                   onUsdInputChange={props.onUsdInputChange}
                   execMode={props.execMode}
                   onExecModeChange={props.onExecModeChange}
+                  slippageBps={props.slippageBps}
+                  onSlippageBpsChange={props.onSlippageBpsChange}
                   running={props.running}
                   busySellId={props.busySellId}
                   error={props.error}

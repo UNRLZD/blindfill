@@ -1654,6 +1654,33 @@ input::placeholder {
   color: var(--text-3);
 }
 
+.ticket-max-btn {
+  padding: 2px 5px;
+  margin: -2px -5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  text-align: right;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.ticket-max-btn:hover:not(:disabled) {
+  color: var(--text-1);
+  border-color: var(--border-strong);
+  background: #1a1a1a;
+}
+
+.ticket-max-btn:focus-visible {
+  outline: 1.5px solid rgba(244, 244, 242, 0.7);
+  outline-offset: 1px;
+}
+
+.ticket-max-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 .ticket-presets {
   margin-top: 10px;
   display: grid;
@@ -1673,9 +1700,24 @@ input::placeholder {
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.preset-btn:hover {
+.preset-btn:hover:not(:disabled) {
   color: var(--text-1);
   border-color: var(--border-strong);
+}
+
+.preset-btn:disabled {
+  background: #101011;
+  border-color: #19191b;
+  color: #4f4f52;
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.ticket-inline-warn {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--warn);
+  line-height: 1.35;
 }
 
 .preset-btn.active {
@@ -1732,6 +1774,162 @@ input::placeholder {
 .ticket-cta:disabled {
   opacity: 0.42;
   cursor: not-allowed;
+}
+
+/* Editable monochrome slippage control shared by MVP & POC tickets */
+.bf-slip-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.poc-slip-foot {
+  margin-top: 10px;
+}
+
+.bf-slip-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.bf-slip-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.bf-slip-trigger:hover:not(:disabled),
+.bf-slip-trigger.is-open {
+  color: #f4f4f2;
+  background: #141416;
+  border-color: #1f1f22;
+}
+
+.bf-slip-trigger:focus-visible {
+  outline: 1.5px solid rgba(244, 244, 242, 0.7);
+  outline-offset: 1px;
+}
+
+.bf-slip-trigger:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.bf-slip-trigger svg:last-child {
+  transition: transform 140ms ease;
+}
+
+.bf-slip-trigger svg:last-child.is-open {
+  transform: rotate(180deg);
+}
+
+.bf-slip-meta {
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bf-slip-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px;
+  border: 1px solid #1f1f22;
+  border-radius: 8px;
+  background: #0c0c0d;
+}
+
+.bf-slip-presets {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  flex: 1;
+}
+
+.bf-slip-pill {
+  height: 26px;
+  padding: 0 4px;
+  border: 1px solid #1f1f22;
+  border-radius: 6px;
+  background: #141416;
+  color: #a3a3a3;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.bf-slip-pill:hover:not(:disabled) {
+  color: #f4f4f2;
+  border-color: #2f2f34;
+  background: #1a1a1d;
+}
+
+.bf-slip-pill.active {
+  background: #f4f4f2;
+  border-color: #f4f4f2;
+  color: #0a0a0a;
+  font-weight: 600;
+}
+
+.bf-slip-pill:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.bf-slip-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  width: 68px;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid #1f1f22;
+  border-radius: 6px;
+  background: #141416;
+  transition: border-color 120ms ease;
+}
+
+.bf-slip-custom:focus-within,
+.bf-slip-custom.is-active {
+  border-color: rgba(244, 244, 242, 0.45);
+}
+
+.bf-slip-input {
+  width: 100%;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: #f4f4f2;
+  font-size: 11px;
+  text-align: right;
+  outline: none;
+}
+
+.bf-slip-input::placeholder {
+  color: #5a5a5f;
+}
+
+.bf-slip-unit {
+  font-size: 10.5px;
+  color: #7c7c82;
+  flex-shrink: 0;
 }
 
 /* Sell Side inside Ticket */

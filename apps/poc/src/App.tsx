@@ -19,6 +19,15 @@ import {
   type TickerQuote,
 } from "./api.js";
 import {
+  DEFAULT_BUY_SLIPPAGE_BPS,
+  DEFAULT_SELL_SLIPPAGE_BPS,
+  MIN_STEALTH_SPLIT_USD,
+  clampSlippageBps,
+  computeEffectiveMaxBuyUsd,
+  formatMaxUsd,
+  validateBuyRequest,
+} from "./lib/buyLimits.js";
+import {
   applyExactSellFillToPosition,
   groupOpenPositionsByToken,
   planMultiWalletSell,
@@ -31,6 +40,7 @@ import { FooterLinks } from "./components/FooterLinks.js";
 import { ModeSwitcher, type AppMode } from "./components/ModeSwitcher.js";
 import { MvpTrenches, type ExecMode, type LastExecutionBanner } from "./components/MvpTrenches.js";
 import { SdkPreviewTab } from "./components/SdkPreviewTab.js";
+import { SlippageControl } from "./components/SlippageControl.js";
 import {
   CHAIN_META,
   TokenAvatar,
@@ -42,13 +52,25 @@ import {
 import { TrackerComparison } from "./components/TrackerComparison.js";
 import { ZeroCustodyInspector } from "./components/ZeroCustodyInspector.js";
 import { TokenPickerSheet } from "./mvp/TokenPickerSheet.js";
-import { getBuyPresets } from "./mvp/format.js";
+import { formatTokenQty, getBuyPresets } from "./mvp/format.js";
 import "./styles/tokens.css";
 
 type PocTabId = "trade" | "inspector" | "sdk";
 type PocMobileView = "swap" | "portfolio";
 
 const WATCHLIST_KEY = "unrlzd_mvp_watchlist_v1";
+const SLIPPAGE_KEY = "blindfill_slippage_bps";
+
+function loadSlippageBps(): number {
+  try {
+    const raw = localStorage.getItem(SLIPPAGE_KEY);
+    if (!raw) return DEFAULT_BUY_SLIPPAGE_BPS;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampSlippageBps(parsed, DEFAULT_BUY_SLIPPAGE_BPS) : DEFAULT_BUY_SLIPPAGE_BPS;
+  } catch {
+    return DEFAULT_BUY_SLIPPAGE_BPS;
+  }
+}
 
 function loadWatchlist(): Set<string> {
   try {
@@ -80,6 +102,7 @@ export function App() {
   const [searchFocused, setSearchFocused] = useState<boolean>(false);
 
   const [execMode, setExecMode] = useState<ExecMode>("direct");
+  const [slippageBps, setSlippageBpsState] = useState<number>(() => loadSlippageBps());
   const [usdInput, setUsdInput] = useState<string>("1.00");
   const [farUsdc, setFarUsdc] = useState<number | null>(null);
   const [positions, setPositions] = useState<PositionRecord[]>([]);
@@ -124,6 +147,13 @@ export function App() {
 
   const closeTokenPicker = useCallback(() => setTokenPickerOpen(false), []);
   const openTokenPicker = useCallback(() => setTokenPickerOpen(true), []);
+  const handleSlippageBpsChange = useCallback((nextBps: number) => {
+    const clamped = clampSlippageBps(nextBps, DEFAULT_BUY_SLIPPAGE_BPS);
+    setSlippageBpsState(clamped);
+    try {
+      localStorage.setItem(SLIPPAGE_KEY, String(clamped));
+    } catch {}
+  }, []);
 
   useEffect(() => {
     if (!mobileSearchOpen) return;
@@ -395,12 +425,15 @@ export function App() {
   async function handleBuy() {
     if (!session || !selectedToken || busy) return;
     const amt = Number(usdInput);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      setError("Enter a positive USDC amount.");
-      return;
-    }
-    if (execMode === "split" && amt < 0.8) {
-      setError("Stealth Split requires at least $0.80.");
+    const guard = validateBuyRequest({
+      usdAmount: amt,
+      maxSwapUsd: session.maxSwapUsd,
+      farUsdc,
+      chain: selectedToken.chain,
+      execMode,
+    });
+    if (!guard.ok) {
+      setError(guard.reason);
       return;
     }
     setRunning(true);
@@ -418,6 +451,8 @@ export function App() {
           token: selectedToken,
           totalUsd: amt,
           startWalletIndex: walletIndex,
+          availableUsdc: farUsdc,
+          slippageBps,
           cb: {
             onTraceUpdate: (steps, raw) => {
               setTraceSteps(steps);
@@ -427,6 +462,7 @@ export function App() {
             onPosition: (pos) => {
               latestPos = pos;
               setPositions((p) => [pos, ...p]);
+              void readFarUsdcBalance(session).then(setFarUsdc).catch(() => {});
             },
           },
         });
@@ -437,6 +473,7 @@ export function App() {
           token: selectedToken,
           usdAmount: amt,
           walletIndex,
+          slippageBps,
           cb: {
             onTraceUpdate: (steps, raw) => {
               setTraceSteps(steps);
@@ -446,6 +483,7 @@ export function App() {
             onPosition: (pos) => {
               latestPos = pos;
               setPositions((p) => [pos, ...p]);
+              void readFarUsdcBalance(session).then(setFarUsdc).catch(() => {});
             },
           },
         });
@@ -463,13 +501,13 @@ export function App() {
       toast.success(`Bought $${amt.toFixed(2)} ${selectedToken.symbol}`, {
         description: `Filled in ${(elapsed / 1000).toFixed(1)}s on ${CHAIN_META[selectedToken.chain].label}`,
       });
-      readFarUsdcBalance(session).then(setFarUsdc).catch((e) => setError((e as Error).message));
     } catch (err) {
       const msg = (err as Error).message;
       setError(msg);
       toast.error(msg);
     } finally {
       setRunning(false);
+      void readFarUsdcBalance(session).then(setFarUsdc).catch(() => {});
     }
   }
 
@@ -514,6 +552,7 @@ export function App() {
           session,
           position: leg.position,
           sellAmountRaw: leg.sellRaw.toString(),
+          slippageBps: Math.max(slippageBps, DEFAULT_SELL_SLIPPAGE_BPS),
           cb: {
             onTraceUpdate: (steps) => {
               const labeled = isMulti
@@ -545,6 +584,9 @@ export function App() {
           creditedUsd: fill.creditedUsd,
         });
         setPositions((prev) => prev.map((x) => (x.id === leg.position.id ? updated : x)));
+        if (isMulti && i < plan.length - 1) {
+          void readFarUsdcBalance(session).then(setFarUsdc).catch(() => {});
+        }
       }
 
       const elapsed = Math.round(performance.now() - t0);
@@ -566,8 +608,6 @@ export function App() {
       toast.success(title, {
         description: creditLabel,
       });
-
-      readFarUsdcBalance(session).then(setFarUsdc).catch((e) => setError((e as Error).message));
     } catch (err) {
       const rawMsg = (err as Error).message;
       if (completedLegs > 0) {
@@ -584,18 +624,68 @@ export function App() {
         const msg = `Sold ${completedLegs}/${plan.length} wallets${creditPart}; next wallet failed: ${rawMsg}`;
         setError(msg);
         toast.error(msg);
-        readFarUsdcBalance(session).then(setFarUsdc).catch(() => {});
       } else {
         setError(rawMsg);
         toast.error(rawMsg);
       }
     } finally {
       setBusySellId(null);
+      void readFarUsdcBalance(session).then(setFarUsdc).catch(() => {});
     }
   }
 
   const selChainMeta = selectedToken ? CHAIN_META[selectedToken.chain] : CHAIN_META.solana;
   const selTri = formatTriPct(selectedToken?.change24hPct);
+  const pocChain = selectedToken?.chain ?? "solana";
+  const pocParsedUsd = Number(usdInput);
+  const pocBuyLimits = computeEffectiveMaxBuyUsd({
+    maxSwapUsd: session.maxSwapUsd,
+    farUsdc,
+    chain: pocChain,
+    execMode,
+  });
+  const pocBuyValidation = validateBuyRequest({
+    usdAmount: pocParsedUsd,
+    maxSwapUsd: session.maxSwapUsd,
+    farUsdc,
+    chain: pocChain,
+    execMode,
+  });
+  const pocBuyInlineWarn = (() => {
+    if (usdInput.trim() !== "") {
+      return pocBuyValidation.ok ? null : pocBuyValidation.reason;
+    }
+    if (farUsdc !== null) {
+      if (execMode === "split" && pocBuyLimits.effectiveMaxUsd < MIN_STEALTH_SPLIT_USD) {
+        const probe = validateBuyRequest({
+          usdAmount: MIN_STEALTH_SPLIT_USD,
+          maxSwapUsd: session.maxSwapUsd,
+          farUsdc,
+          chain: pocChain,
+          execMode,
+        });
+        return probe.ok ? null : probe.reason;
+      }
+      if (pocBuyLimits.effectiveMaxUsd <= 0) {
+        const probe = validateBuyRequest({
+          usdAmount: 0.01,
+          maxSwapUsd: session.maxSwapUsd,
+          farUsdc,
+          chain: pocChain,
+          execMode,
+        });
+        return probe.ok ? null : probe.reason;
+      }
+    }
+    return null;
+  })();
+  const pocHasEstReceive = Boolean(
+    selectedToken && Number.isFinite(pocParsedUsd) && pocParsedUsd > 0 && selectedToken.priceUsd > 0,
+  );
+  const pocEstReceiveNum = pocHasEstReceive && selectedToken ? pocParsedUsd / selectedToken.priceUsd : 0;
+  const pocEstReceive = pocHasEstReceive ? formatTokenQty(pocEstReceiveNum) : "--";
+  const pocEstReceiveUsd = pocHasEstReceive && selectedToken ? pocEstReceiveNum * selectedToken.priceUsd : null;
+  const pocMaxLabel = formatMaxUsd(pocBuyLimits.effectiveMaxUsd, pocBuyLimits.cappedByBalance);
 
   return (
     <div className="app-shell" data-mode={appMode}>
@@ -879,6 +969,8 @@ export function App() {
             onUsdInputChange={setUsdInput}
             execMode={execMode}
             onExecModeChange={setExecMode}
+            slippageBps={slippageBps}
+            onSlippageBpsChange={handleSlippageBpsChange}
             running={running}
             busySellId={busySellId}
             error={error}
@@ -943,7 +1035,7 @@ export function App() {
                   <section className="poc-col poc-col-mid" aria-label="Swap and execution trace">
                     <div className="poc-col-head">
                       <span className="poc-col-title">Private Execution</span>
-                      <span className="muted-xs num">Max ${session.maxSwapUsd.toFixed(0)}</span>
+                      <span className="muted-xs num">Max {pocMaxLabel}</span>
                     </div>
 
                     <div className="poc-col-scroll">
@@ -1048,17 +1140,31 @@ export function App() {
                         />
                         <div className="ticket-amount-unit">
                           <span className="ticket-currency">USDC</span>
-                          <span className="ticket-max num">Max ${session.maxSwapUsd.toFixed(0)}</span>
+                          <button
+                            type="button"
+                            className="ticket-max ticket-max-btn num"
+                            data-testid="poc-buy-max-btn"
+                            disabled={busy || pocBuyLimits.effectiveMaxUsd <= 0}
+                            onClick={() => setUsdInput(pocBuyLimits.effectiveMaxUsd.toFixed(2))}
+                          >
+                            Max {pocMaxLabel}
+                          </button>
                         </div>
                       </div>
 
                       <div className="ticket-presets">
                         {getBuyPresets(session.maxSwapUsd).map((p) => {
-                          const active = Number(usdInput) === Number(p.value) && usdInput !== "";
+                          const presetVal = Number(p.value);
+                          const presetDisabled =
+                            busy ||
+                            (farUsdc !== null && presetVal > pocBuyLimits.effectiveMaxUsd + 1e-9) ||
+                            (execMode === "split" && presetVal < MIN_STEALTH_SPLIT_USD);
+                          const active = Number(usdInput) === presetVal && usdInput !== "" && !presetDisabled;
                           return (
                             <button
                               key={p.value}
                               type="button"
+                              disabled={presetDisabled}
                               className={`preset-btn num ${active ? "active" : ""}`}
                               onClick={() => setUsdInput(p.value)}
                             >
@@ -1068,10 +1174,33 @@ export function App() {
                         })}
                       </div>
 
+                      {pocBuyInlineWarn && (
+                        <div className="ticket-inline-warn" role="alert" data-testid="poc-buy-inline-warn">
+                          {pocBuyInlineWarn}
+                        </div>
+                      )}
+
+                      <div className="ticket-preview">
+                        <div className="ticket-preview-row">
+                          <span>You receive</span>
+                          <span className="num ticket-preview-val" data-testid="poc-buy-est-receive">
+                            {selectedToken && pocHasEstReceive && pocEstReceiveUsd !== null ? (
+                              <>
+                                {`≈ ${pocEstReceive} ${selectedToken.symbol} `}
+                                <span className="mvp-summary-usd">{`($${pocEstReceiveUsd.toFixed(2)})`}</span>
+                              </>
+                            ) : (
+                              "--"
+                            )}
+                          </span>
+                        </div>
+                      </div>
+
                       <button
                         type="button"
                         className="ticket-cta ticket-cta-buy"
-                        disabled={busy || !selectedToken}
+                        data-testid="poc-buy-cta"
+                        disabled={busy || !selectedToken || !pocBuyValidation.ok}
                         onClick={handleBuy}
                       >
                         {running
@@ -1082,6 +1211,15 @@ export function App() {
                             ? `Stealth Split ${selectedToken?.symbol ?? ""}`
                             : `Buy ${selectedToken?.symbol ?? ""}`}
                       </button>
+
+                      <SlippageControl
+                        slippageBps={slippageBps}
+                        onChange={handleSlippageBpsChange}
+                        metaText="Zero wallet link · Non-custodial"
+                        disabled={busy}
+                        className="poc-slip-foot"
+                        testIdPrefix="poc-slippage"
+                      />
 
                       {error && <div className="err-banner">{error}</div>}
                     </div>

@@ -68,7 +68,7 @@ const LIVE_SPECS = [
   { label: "Enclave", value: "Attested Intel TDX Enclave (Phala dstack) live on mainnet" },
   { label: "Execution", value: "4 chains live on mainnet (SOL, BASE, HOOD, NEAR)" },
   { label: "Settlement", value: "$0.000 private shard fee · 0 public deposit links" },
-  { label: "Measured Speed", value: "~3.5-4.8 s end-to-end fills (1Click HTTP transport)" },
+  { label: "Measured Speed", value: "≈ 3.5-4.8 s end-to-end fills (1Click HTTP transport)" },
   { label: "Custody", value: "$0 resting custody · client-derived fresh W wallets" },
   { label: "Developer SDK", value: "@unrlzd/blindfill (7.7 KB gzip, MIT/Apache-2.0)" },
 ] as const;
@@ -78,7 +78,7 @@ const SLOT_UNLOCK_SPECS = [
   { label: "Direct Clearing", value: "Direct Solver Bus WS removes the 1Click HTTP hop" },
   {
     label: "Target Speed",
-    value: "Targets 0.76-2.25 s across Base, Robinhood, and Solana (~0.2-0.4 s direct WS finality + measured chain fills)",
+    value: "Targets 0.76-2.25 s across Base, Robinhood, and Solana (≈ 0.2-0.4 s direct WS finality + measured chain fills)",
   },
   { label: "Liquidity Scale", value: "Multi-Solver Depth & shared NEAR Intents market-maker liquidity" },
   { label: "Ecosystem Flow", value: "Every NEAR Intents wallet, bot, and Builder Code partner" },
@@ -539,7 +539,7 @@ export function SdkPreviewTab(props: {
       <section className="ep-proof-strip" aria-label="Live mainnet metrics">
         <div className="ep-proof-metric">
           <div className="ep-proof-metric-top">
-            <span className="ep-proof-num num">~4.4s</span>
+            <span className="ep-proof-num num">≈ 4.4s</span>
             <span className="ep-logo-stack">
               <img src="/chains/sol.png" alt="" width={15} height={15} className="ep-sol-ring" />
               <img src="/chains/base.svg" alt="" width={15} height={15} />
@@ -592,7 +592,7 @@ export function SdkPreviewTab(props: {
             <div className="ep-spec-head">
               <div>
                 <div className="ep-spec-title">Live Today</div>
-                <div className="ep-spec-sub">Attested Intel TDX Enclave (Phala dstack) + 1Click HTTP (~3.5-4.8 s)</div>
+                <div className="ep-spec-sub">Attested Intel TDX Enclave (Phala dstack) + 1Click HTTP (≈ 3.5-4.8 s)</div>
               </div>
               <span className="ep-spec-tag num">SHIPPED</span>
             </div>
@@ -664,7 +664,7 @@ export function SdkPreviewTab(props: {
             </div>
             <div className="ep-pillar-title">Deep Solver Economics</div>
             <p className="ep-pillar-copy">
-              A Confidential Solver slot lets UNRLZD quote directly inside the NEAR Intents orderbook over Direct Solver Bus WS. Projected settlement targets 0.76-2.25 s across Base, Robinhood, and Solana (~0.2-0.4 s direct WS finality + measured chain fills) with Multi-Solver Depth.
+              A Confidential Solver slot lets UNRLZD quote directly inside the NEAR Intents orderbook over Direct Solver Bus WS. Projected settlement targets 0.76-2.25 s across Base, Robinhood, and Solana (≈ 0.2-0.4 s direct WS finality + measured chain fills) with Multi-Solver Depth.
             </p>
           </article>
 

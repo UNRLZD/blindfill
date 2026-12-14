@@ -15,6 +15,12 @@ import {
   type SolverQuoteResponse,
   type TraceStep,
 } from "@unrlzd/blindfill";
+import {
+  DEFAULT_BUY_SLIPPAGE_BPS,
+  DEFAULT_SELL_SLIPPAGE_BPS,
+  clampSlippageBps,
+  computeFittingStealthSplits,
+} from "./lib/buyLimits.js";
 
 export const DEFAULT_SOLVER_URL = "https://solver.unrealized.trade";
 export const PINNED_TDX_MRTD =
@@ -962,10 +968,15 @@ export async function executePrivateBuy(params: {
   readonly token: CatalogToken;
   readonly usdAmount: number;
   readonly walletIndex: number;
+  readonly slippageBps?: number;
   readonly stealthSliceLabel?: string;
   readonly cb: LiveExecutionCallbacks;
 }): Promise<{ fill: SolverFillResponse; quote: SolverQuoteResponse; position: PositionRecord; signedPayload: string }> {
   const { session, token, usdAmount, walletIndex, cb } = params;
+  const effectiveSlippageBps = clampSlippageBps(
+    params.slippageBps ?? DEFAULT_BUY_SLIPPAGE_BPS,
+    DEFAULT_BUY_SLIPPAGE_BPS,
+  );
   const root = hexToBytes(session.disposableRootHex);
   const far = deriveFarAccount(root);
   const w = deriveFreshWallet(root, token.chain, walletIndex);
@@ -1008,7 +1019,7 @@ export async function executePrivateBuy(params: {
     tokenIn: FAR_USDC,
     tokenOut: token.address,
     amountIn: String(Math.round(usdAmount * 1_000_000)),
-    slippageBps: 350,
+    slippageBps: effectiveSlippageBps,
     userFarId: far.account.accountId,
     builderCode: "unrlzd-poc",
     builderFeeBps: 10,
@@ -1104,37 +1115,53 @@ export async function executeStealthSplitBuy(params: {
   readonly token: CatalogToken;
   readonly totalUsd: number;
   readonly startWalletIndex: number;
+  readonly availableUsdc?: number | null;
+  readonly slippageBps?: number;
   readonly cb: LiveExecutionCallbacks;
 }): Promise<{ positions: PositionRecord[]; nextIndex: number }> {
-  const maxAllowedSplits = Math.min(3, Math.floor(params.totalUsd / 0.4));
-  if (maxAllowedSplits < 2) {
-    throw new Error("Stealth Split needs at least $0.80 ($0.40 minimum per slice)");
+  const fit = computeFittingStealthSplits({
+    totalUsd: params.totalUsd,
+    availableUsdc: params.availableUsdc,
+    chain: params.token.chain,
+  });
+  if (!fit.ok) {
+    throw new Error(fit.reason);
   }
   const plan = planStealthSplit({
     totalAmount: BigInt(Math.round(params.totalUsd * 1_000_000)),
     minSplits: 2,
-    maxSplits: maxAllowedSplits,
+    maxSplits: fit.maxSplits,
     minStepDelayMs: 1_500,
     maxStepDelayMs: 3_500,
     startWalletIndex: params.startWalletIndex,
   });
 
   const positions: PositionRecord[] = [];
-  for (const slice of plan.slices) {
+  for (let i = 0; i < plan.slices.length; i++) {
+    const slice = plan.slices[i]!;
     if (slice.delayMs > 0) {
       const waitMs = slice.delayMs - (plan.slices[slice.sliceIndex - 1]?.delayMs ?? 0);
       await new Promise((r) => setTimeout(r, waitMs));
     }
     const sliceUsd = Number(slice.amount) / 1_000_000;
     if (sliceUsd < 0.15) throw new Error(`Slice USD $${sliceUsd.toFixed(2)} too small`);
-    const res = await executePrivateBuy({
-      session: params.session,
-      token: params.token,
-      usdAmount: sliceUsd,
-      walletIndex: slice.walletIndex,
-      cb: params.cb,
-    });
-    positions.push(res.position);
+    try {
+      const res = await executePrivateBuy({
+        session: params.session,
+        token: params.token,
+        usdAmount: sliceUsd,
+        walletIndex: slice.walletIndex,
+        slippageBps: params.slippageBps,
+        cb: params.cb,
+      });
+      positions.push(res.position);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (positions.length > 0) {
+        throw new Error(`${positions.length} of ${plan.sliceCount} slices filled; slice ${i + 1} failed: ${msg}`);
+      }
+      throw err;
+    }
   }
   return { positions, nextIndex: params.startWalletIndex + plan.sliceCount };
 }
@@ -1143,9 +1170,14 @@ export async function executePrivateSell(params: {
   readonly session: DemoAuthSession;
   readonly position: PositionRecord;
   readonly sellAmountRaw?: string;
+  readonly slippageBps?: number;
   readonly cb: LiveExecutionCallbacks;
 }): Promise<SolverFillResponse> {
   const { session, position, cb } = params;
+  const effectiveSlippageBps = clampSlippageBps(
+    params.slippageBps ?? DEFAULT_SELL_SLIPPAGE_BPS,
+    DEFAULT_SELL_SLIPPAGE_BPS,
+  );
   const amountIn = params.sellAmountRaw ?? position.amountRaw;
   const rawSell = BigInt(amountIn || "0");
   const rawAvail = BigInt(position.amountRaw || "0");
@@ -1165,14 +1197,14 @@ export async function executePrivateSell(params: {
     amountIn,
     walletAddressW: w.address,
     walletPublicKeyW: w.publicKey,
-    slippageBps: 500,
+    slippageBps: effectiveSlippageBps,
     userFarId: far.account.accountId,
   });
   steps.push({
     step: "sell-prepare",
     label: `Solver prepared allowlisted ${position.chain.toUpperCase()} sell`,
     ms: Math.round(performance.now() - t0),
-    detail: `Expected ~$${prep.expectedOutUsd.toFixed(3)} -> intents.far`,
+    detail: `Expected ≈ $${prep.expectedOutUsd.toFixed(3)} -> intents.far`,
   });
   cb.onTraceUpdate([...steps]);
 
