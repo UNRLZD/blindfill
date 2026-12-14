@@ -6,13 +6,17 @@ import type {
   TokenInsightsResponse,
   TokenSecurityCheck,
 } from "../api.js";
+import { resolveExactDexName } from "../components/TokenFeedRail.js";
 import { clampOutlierWicks, isPlausibleLiveTick } from "./klineMath.js";
 
-export const CHAIN_META: Record<ChainId, { label: string; short: string; icon: string; color: string }> = {
-  solana: { label: "Solana", short: "SOL", icon: "/chains/sol.png", color: "#50e397" },
-  base: { label: "Base", short: "BASE", icon: "/chains/base.svg", color: "#5b8cff" },
-  robinhood: { label: "Robinhood", short: "HOOD", icon: "/chains/hood.svg", color: "#f2b543" },
-  near: { label: "NEAR", short: "NEAR", icon: "/chains/near.svg", color: "#f4f4f2" },
+export const CHAIN_META: Record<
+  ChainId,
+  { label: string; short: string; icon: string; color: string; dexName: string }
+> = {
+  solana: { label: "Solana", short: "SOL", icon: "/chains/sol.png", color: "#50e397", dexName: "Jupiter" },
+  base: { label: "Base", short: "BASE", icon: "/chains/base.svg", color: "#5b8cff", dexName: "Aerodrome" },
+  robinhood: { label: "Robinhood", short: "HOOD", icon: "/chains/hood.svg", color: "#f2b543", dexName: "Uniswap" },
+  near: { label: "NEAR", short: "NEAR", icon: "/chains/near.svg", color: "#f4f4f2", dexName: "Rhea" },
 };
 
 export const MINUS = "\u2212";
@@ -257,7 +261,7 @@ export function resolveSecuritySummary(
       id: "verified-pool",
       label: "Verified pool liquidity",
       status: token.liquidityUsd >= 25_000 ? "pass" : "watch",
-      detail: `${formatCompactUsd(token.liquidityUsd)} pooled on ${token.venue}`,
+      detail: `${formatCompactUsd(token.liquidityUsd)} pooled on ${resolveExactDexName(token.chain, token.venue)}`,
     },
     {
       id: "active-volume",

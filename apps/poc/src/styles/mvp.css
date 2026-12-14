@@ -2196,6 +2196,7 @@
 }
 
 .mvp-hop {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2244,9 +2245,11 @@
 }
 
 .mvp-hop-lbl {
+  max-width: 100%;
   font-size: 10px;
   line-height: 1.2;
   color: var(--text-3);
+  overflow-wrap: break-word;
 }
 
 .mvp-hop.done .mvp-hop-lbl,

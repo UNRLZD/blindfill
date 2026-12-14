@@ -17,6 +17,7 @@ import { motion } from "motion/react";
 import type { CatalogToken, PositionRecord, TokenInsightsResponse } from "../api.js";
 import type { ExecMode, LastExecutionBanner } from "../components/MvpTrenches.js";
 import { SlippageControl } from "../components/SlippageControl.js";
+import { resolveExactDexName, resolveStepperDexLabel } from "../components/TokenFeedRail.js";
 import {
   DEFAULT_BUY_SLIPPAGE_BPS,
   MIN_STEALTH_SPLIT_USD,
@@ -128,6 +129,7 @@ function VisualFillStepper(props: {
   readonly steps: readonly TraceStep[];
   readonly lastExec: LastExecutionBanner | null;
   readonly chainMeta: { label: string; short: string; icon: string };
+  readonly dexLabel: string;
   readonly onInspectInPoc: () => void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -148,7 +150,7 @@ function VisualFillStepper(props: {
   const hops = [
     { id: "vault", label: "Private Vault", kind: "vault" as const },
     { id: "solver", label: "Solver", kind: "solver" as const },
-    { id: "dex", label: `${props.chainMeta.short} DEX`, kind: "dex" as const },
+    { id: "dex", label: props.dexLabel, kind: "dex" as const },
     { id: "wallet", label: "Fresh Wallet W", kind: "wallet" as const },
   ];
 
@@ -330,8 +332,12 @@ export function TradeOrderForm(
 
   const token = props.token;
   const busy = props.running || props.busySellId !== null;
-  const chainMeta = token ? CHAIN_META[token.chain] : CHAIN_META.solana;
-  const stepperChainMeta = props.execChain ? CHAIN_META[props.execChain] : chainMeta;
+  const stepperChain: ChainId = props.execChain ?? token?.chain ?? "solana";
+  const stepperChainMeta = CHAIN_META[stepperChain];
+  const stepperDexLabel = resolveStepperDexLabel(
+    stepperChain,
+    token && token.chain === stepperChain ? token.venue : undefined,
+  );
 
   const selectedOpenGroup = useMemo(() => {
     if (!token) return null;
@@ -555,7 +561,7 @@ export function TradeOrderForm(
               <span className="num mvp-summary-val">
                 {props.execMode === "split"
                   ? "2-3 fresh wallets · Included"
-                  : `${token?.venue ?? "Best"} · Included`}
+                  : `${token ? resolveExactDexName(token.chain, token.venue) : "Best"} · Included`}
               </span>
             </div>
           </div>
@@ -641,7 +647,7 @@ export function TradeOrderForm(
                 {selectedOpenGroup && sellPlanLegCount > 1
                   ? `${sellPlanLegCount} fresh wallets · Included`
                   : token
-                    ? `${token.venue} · Included`
+                    ? `${resolveExactDexName(token.chain, token.venue)} · Included`
                     : EMPTY_DASH}
               </span>
             </div>
@@ -674,7 +680,6 @@ export function TradeOrderForm(
       <SlippageControl
         slippageBps={props.slippageBps ?? DEFAULT_BUY_SLIPPAGE_BPS}
         onChange={(bps) => props.onSlippageBpsChange?.(bps)}
-        metaText="Zero wallet link · Non-custodial"
         disabled={busy}
         className="mvp-exec-foot-wrap"
         testIdPrefix="mvp-slippage"
@@ -687,6 +692,7 @@ export function TradeOrderForm(
           steps={steps}
           lastExec={props.lastExec}
           chainMeta={stepperChainMeta}
+          dexLabel={stepperDexLabel}
           onInspectInPoc={props.onInspectInPoc}
         />
       )}
@@ -966,7 +972,7 @@ export function TokenInfoSections(props: {
             <img src={chainMeta.icon} alt="" width={12} height={12} />
             <span>{chainMeta.label}</span>
             <span className="mvp-sub-sep">·</span>
-            <span>{token.venue}</span>
+            <span>{resolveExactDexName(token.chain, token.venue)}</span>
             {props.insights?.createdAtMs && (
               <>
                 <span className="mvp-sub-sep">·</span>

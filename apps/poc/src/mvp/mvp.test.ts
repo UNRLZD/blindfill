@@ -14,6 +14,11 @@ import {
   type CatalogToken,
   type PositionRecord,
 } from "../api.js";
+import {
+  CHAIN_META as FEED_CHAIN_META,
+  resolveExactDexName,
+  resolveStepperDexLabel,
+} from "../components/TokenFeedRail.js";
 import { SELL_PCT_PRESETS } from "./TradeTicketPanel.js";
 import {
   DRAW_TOOLS,
@@ -689,5 +694,57 @@ describe("UNRLZD Confidential Trenches MVP", () => {
     expect(pocCss).toContain(".eg-footer-links");
     expect(pocCss).toContain("outline: 1.5px solid rgba(244, 244, 242, 0.7);");
     expect(pocCss).toContain("min-height: 32px;");
+  });
+
+  it("resolves generic chain DEX placeholders to exact DEX names and removes Zero wallet link · Non-custodial under CTA", () => {
+    expect(FEED_CHAIN_META.solana.dexName).toBe("Jupiter");
+    expect(FEED_CHAIN_META.base.dexName).toBe("Aerodrome");
+    expect(FEED_CHAIN_META.robinhood.dexName).toBe("Uniswap");
+    expect(FEED_CHAIN_META.near.dexName).toBe("Rhea");
+
+    expect(resolveExactDexName("robinhood", "Robinhood DEX")).toBe("Uniswap");
+    expect(resolveExactDexName("base", "Base DEX")).toBe("Aerodrome");
+    expect(resolveExactDexName("robinhood", "HOOD DEX")).toBe("Uniswap");
+    expect(resolveExactDexName("near", "NEAR DEX")).toBe("Rhea");
+    expect(resolveExactDexName("solana", "SOL DEX")).toBe("Jupiter");
+    expect(resolveExactDexName("solana", "Solana DEX")).toBe("Jupiter");
+    expect(resolveExactDexName("base", "BASE DEX")).toBe("Aerodrome");
+    expect(resolveExactDexName("near", "DEX")).toBe("Rhea");
+    expect(resolveExactDexName("robinhood", "")).toBe("Uniswap");
+    expect(resolveExactDexName("robinhood", undefined)).toBe("Uniswap");
+
+    expect(resolveExactDexName("robinhood", "Uniswap v3")).toBe("Uniswap v3");
+    expect(resolveExactDexName("base", "Aerodrome")).toBe("Aerodrome");
+    expect(resolveExactDexName("near", "Rhea 24-Venue")).toBe("Rhea 24-Venue");
+    expect(resolveExactDexName("solana", "Jupiter")).toBe("Jupiter");
+
+    expect(resolveStepperDexLabel("robinhood", "Robinhood DEX")).toBe("Uniswap");
+    expect(resolveStepperDexLabel("robinhood", "Uniswap v3")).toBe("Uniswap v3");
+    expect(resolveStepperDexLabel("base", "Base DEX")).toBe("Aerodrome");
+    expect(resolveStepperDexLabel("near", "Rhea 24-Venue")).toBe("Rhea");
+    expect(resolveStepperDexLabel("solana", "Pump.fun · Jupiter")).toBe("Jupiter");
+
+    const claudeHoodSec = resolveSecuritySummary(
+      {
+        chain: "robinhood",
+        address: "0x0000000000000000000000000000000000000001",
+        symbol: "CLAWDE",
+        name: "Clawde",
+        decimals: 18,
+        priceUsd: 0.01,
+        liquidityUsd: 40_000,
+        venue: "Robinhood DEX",
+      },
+      null,
+    );
+    expect(claudeHoodSec.checks[0]?.detail).toContain("pooled on Uniswap");
+
+    const mvpDir = dirname(fileURLToPath(import.meta.url));
+    const appSrc = readFileSync(join(mvpDir, "../App.tsx"), "utf8");
+    const ticketSrc = readFileSync(join(mvpDir, "TradeTicketPanel.tsx"), "utf8");
+    expect(appSrc).not.toContain("Zero wallet link · Non-custodial");
+    expect(ticketSrc).not.toContain("Zero wallet link · Non-custodial");
+    expect(appSrc).toContain("resolveExactDexName(selectedToken.chain, selectedToken.venue)");
+    expect(ticketSrc).not.toContain("chainMeta.short} DEX");
   });
 });

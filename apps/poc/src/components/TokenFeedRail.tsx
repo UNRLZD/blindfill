@@ -4,12 +4,34 @@ import type { ChainId } from "@unrlzd/blindfill";
 import type { CatalogToken } from "../api.js";
 import "../styles/poc.css";
 
-export const CHAIN_META: Record<ChainId, { label: string; short: string; icon: string }> = {
-  solana: { label: "Solana", short: "SOL", icon: "/chains/sol.png" },
-  base: { label: "Base", short: "BASE", icon: "/chains/base.svg" },
-  robinhood: { label: "Robinhood", short: "HOOD", icon: "/chains/hood.svg" },
-  near: { label: "NEAR", short: "NEAR", icon: "/chains/near.svg" },
+export const CHAIN_META: Record<ChainId, { label: string; short: string; icon: string; dexName: string }> = {
+  solana: { label: "Solana", short: "SOL", icon: "/chains/sol.png", dexName: "Jupiter" },
+  base: { label: "Base", short: "BASE", icon: "/chains/base.svg", dexName: "Aerodrome" },
+  robinhood: { label: "Robinhood", short: "HOOD", icon: "/chains/hood.svg", dexName: "Uniswap" },
+  near: { label: "NEAR", short: "NEAR", icon: "/chains/near.svg", dexName: "Rhea" },
 };
+
+const GENERIC_DEX_PLACEHOLDER_RE = /\b(?:SOL|BASE|HOOD|NEAR|Robinhood|Base|Solana)\s+DEX\b/i;
+
+export function resolveExactDexName(chain: ChainId, venue?: string): string {
+  const trimmed = venue?.trim() ?? "";
+  if (trimmed && !GENERIC_DEX_PLACEHOLDER_RE.test(trimmed) && trimmed.toUpperCase() !== "DEX") {
+    return trimmed;
+  }
+  return CHAIN_META[chain].dexName;
+}
+
+export function resolveStepperDexLabel(chain: ChainId, venue?: string): string {
+  const exact = resolveExactDexName(chain, venue);
+  if (/^rhea\b/i.test(exact) || (chain === "near" && exact.includes("·"))) {
+    return CHAIN_META.near.dexName;
+  }
+  if (exact.includes("·")) {
+    const tail = exact.split("·").pop()?.trim();
+    if (tail) return tail;
+  }
+  return exact;
+}
 
 const FILTER_OPTIONS: readonly { id: "all" | ChainId; label: string; icon?: string }[] = [
   { id: "all", label: "All" },
@@ -108,7 +130,7 @@ export function TokenFeedRail(props: {
         t.name.toLowerCase().includes(q) ||
         t.address.toLowerCase().includes(q) ||
         t.chain.toLowerCase().includes(q) ||
-        t.venue.toLowerCase().includes(q)
+        resolveExactDexName(t.chain, t.venue).toLowerCase().includes(q)
       );
     });
   }, [props.catalog, chainFilter, query]);

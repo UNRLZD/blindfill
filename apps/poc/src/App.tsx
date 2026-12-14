@@ -48,6 +48,7 @@ import {
   formatCompactUsd,
   formatTokenPrice,
   formatTriPct,
+  resolveExactDexName,
 } from "./components/TokenFeedRail.js";
 import { TrackerComparison } from "./components/TrackerComparison.js";
 import { ZeroCustodyInspector } from "./components/ZeroCustodyInspector.js";
@@ -1050,7 +1051,7 @@ export function App() {
                                   <span className="td-muted">{selChainMeta.label}</span>
                                 </div>
                                 <div className="muted-xs">
-                                  {selectedToken.venue} · Liq {formatCompactUsd(selectedToken.liquidityUsd)} · Vol {formatCompactUsd(selectedToken.vol24hUsd)}
+                                  {resolveExactDexName(selectedToken.chain, selectedToken.venue)} · Liq {formatCompactUsd(selectedToken.liquidityUsd)} · Vol {formatCompactUsd(selectedToken.vol24hUsd)}
                                 </div>
                               </div>
                             </div>
@@ -1215,7 +1216,6 @@ export function App() {
                       <SlippageControl
                         slippageBps={slippageBps}
                         onChange={handleSlippageBpsChange}
-                        metaText="Zero wallet link · Non-custodial"
                         disabled={busy}
                         className="poc-slip-foot"
                         testIdPrefix="poc-slippage"

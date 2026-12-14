@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import type { ChainId } from "@unrlzd/blindfill";
 import { ChevronsLeft, ChevronsRight, Search, Star } from "lucide-react";
 import type { CatalogToken } from "../api.js";
+import { resolveExactDexName } from "../components/TokenFeedRail.js";
 import { CHAIN_META, formatCompactUsd, formatTokenPrice, formatTriPct } from "./format.js";
 
 type SortTab = "trending" | "gainers" | "volume" | "watchlist";
@@ -77,7 +78,7 @@ export function TokenFeedBody(props: {
         t.name.toLowerCase().includes(q) ||
         t.address.toLowerCase().includes(q) ||
         t.chain.toLowerCase().includes(q) ||
-        t.venue.toLowerCase().includes(q)
+        resolveExactDexName(t.chain, t.venue).toLowerCase().includes(q)
       );
     });
 

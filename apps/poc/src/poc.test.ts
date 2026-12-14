@@ -31,6 +31,7 @@ import { MODE_DESCRIPTIONS, ModeSwitcher } from "./components/ModeSwitcher.js";
 import { NEAR_DOTS_GEOMETRY, parseNearDotsSvg } from "./components/nearDotsGeometry.js";
 import { SdkPreviewTab } from "./components/SdkPreviewTab.js";
 import {
+  SlippageControl,
   commitSlippageCustomInput,
   parseLivePreviewSlippageBps,
   sanitizeSlippageInput,
@@ -1403,5 +1404,76 @@ describe("BlindFill POC app", () => {
     expect(slipSrc).toContain("isEditingRef.current = true");
     expect(slipSrc).toContain('e.key === "Enter"');
     expect(slipSrc).toContain('e.key === "Escape"');
+  });
+
+  it("renders exact DEX names in TradeTicketPanel stepper, route, and about section and omits Zero wallet link · Non-custodial under CTA", () => {
+    const cases = [
+      { chain: "solana" as const, rawVenue: "SOL DEX", expectedRoute: "Jupiter", expectedHop: "Jupiter" },
+      { chain: "robinhood" as const, rawVenue: "Robinhood DEX", expectedRoute: "Uniswap", expectedHop: "Uniswap" },
+      { chain: "robinhood" as const, rawVenue: "Uniswap v3", expectedRoute: "Uniswap v3", expectedHop: "Uniswap v3" },
+      { chain: "base" as const, rawVenue: "Base DEX", expectedRoute: "Aerodrome", expectedHop: "Aerodrome" },
+      { chain: "near" as const, rawVenue: "NEAR DEX", expectedRoute: "Rhea", expectedHop: "Rhea" },
+      { chain: "near" as const, rawVenue: "Rhea 24-Venue", expectedRoute: "Rhea 24-Venue", expectedHop: "Rhea" },
+    ];
+
+    for (const c of cases) {
+      const tok = {
+        chain: c.chain,
+        address: "0x0000000000000000000000000000000000000001",
+        symbol: "TOK",
+        name: "Test Token",
+        decimals: 18,
+        priceUsd: 0.5,
+        liquidityUsd: 50_000,
+        vol24hUsd: 25_000,
+        venue: c.rawVenue,
+      };
+      const html = renderToStaticMarkup(
+        createElement(TradeTicketPanel, {
+          token: tok,
+          catalog: [tok],
+          insights: null,
+          farUsdc: 5,
+          maxSwapUsd: 5,
+          usdInput: "1.00",
+          onUsdInputChange: () => {},
+          execMode: "direct",
+          onExecModeChange: () => {},
+          slippageBps: 300,
+          onSlippageBpsChange: () => {},
+          running: true,
+          busySellId: null,
+          error: null,
+          lastExec: null,
+          execChain: c.chain,
+          traceSteps: [],
+          positions: [],
+          onBuy: () => {},
+          onSellGroup: () => {},
+          onOpenShareGroup: () => {},
+          onInspectInPoc: () => {},
+        }),
+      );
+
+      expect(html).toContain('data-testid="visual-fill-stepper"');
+      expect(html).toContain(`<span class="mvp-hop-lbl">${c.expectedHop}</span>`);
+      expect(html).toContain(`${c.expectedRoute} · Included`);
+      expect(html).toContain(`<span>${c.expectedRoute}</span>`);
+      expect(html).not.toMatch(/\b(?:SOL|BASE|HOOD|NEAR|Robinhood|Base|Solana)\s+DEX\b/);
+      expect(html).not.toContain("Zero wallet link · Non-custodial");
+    }
+
+    const pocSlipHtml = renderToStaticMarkup(
+      createElement(SlippageControl, {
+        slippageBps: 300,
+        onChange: () => {},
+        className: "poc-slip-foot",
+        testIdPrefix: "poc-slippage",
+      }),
+    );
+    expect(pocSlipHtml).toContain('data-testid="poc-slippage-trigger"');
+    expect(pocSlipHtml).toContain("Slippage 3%");
+    expect(pocSlipHtml).not.toContain("Zero wallet link");
+    expect(pocSlipHtml).not.toContain("bf-slip-meta");
   });
 });
