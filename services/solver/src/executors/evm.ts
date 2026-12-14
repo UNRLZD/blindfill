@@ -338,7 +338,6 @@ export class EvmExecutor implements ChainExecutor {
     const computedHash = keccak256(rawSigned as `0x${string}`);
     const candidates = this.rpcs[1] && this.rpcs[1] !== this.rpcs[0] ? [this.rpcs[0], this.rpcs[1]] : [this.rpcs[0]];
     let hadAmbiguousSend = false;
-    let checkOnChain = false;
     let lastErr: unknown;
 
     for (let idx = 0; idx < candidates.length; idx++) {
@@ -351,7 +350,9 @@ export class EvmExecutor implements ChainExecutor {
           signal: AbortSignal.timeout(12_000),
         });
         if (!r.ok) {
-          hadAmbiguousSend = true;
+          if (r.status >= 500) {
+            hadAmbiguousSend = true;
+          }
           throw new Error(`eth_sendRawTransaction (${redactRpcUrl(candidate)}): HTTP ${r.status}`);
         }
         const j = (await r.json()) as { result?: string; error?: { code?: number; message?: string } };
@@ -359,9 +360,7 @@ export class EvmExecutor implements ChainExecutor {
           const msg = j.error.message ?? JSON.stringify(j.error);
           const rpcErr = new Error(`eth_sendRawTransaction (${redactRpcUrl(candidate)}): ${msg}`);
           if (/already known|known transaction/i.test(msg)) {
-            checkOnChain = true;
-            lastErr = rpcErr;
-            break;
+            return computedHash;
           }
           if (
             idx === 0 &&
@@ -389,8 +388,14 @@ export class EvmExecutor implements ChainExecutor {
       }
     }
 
-    if ((checkOnChain || hadAmbiguousSend) && (await this.isTxSeenOnChain(computedHash, candidates))) {
-      return computedHash;
+    if (hadAmbiguousSend) {
+      for (const delayMs of [0, 350, 700]) {
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        if (await this.isTxSeenOnChain(computedHash, candidates)) {
+          return computedHash;
+        }
+      }
+      throw new BroadcastError(this.sanitizeRpcError(lastErr).message, computedHash);
     }
     throw this.sanitizeRpcError(lastErr);
   }

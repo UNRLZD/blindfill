@@ -166,6 +166,13 @@ interface NearSendTxOutcome {
     readonly SuccessReceiptId?: string;
     readonly Failure?: unknown;
   };
+  readonly transaction_outcome?: {
+    readonly outcome?: {
+      readonly status?: {
+        readonly Failure?: unknown;
+      };
+    };
+  };
   readonly receipts_outcome?: readonly NearReceiptOutcome[];
 }
 
@@ -359,13 +366,21 @@ export class NearExecutor implements ChainExecutor {
     }
   }
 
-  private invalidateNonceAndBlockCache(): void {
-    this.lastFloatNonce = 0n;
-    this.cachedFinalBlockHash = null;
-  }
-
-  private isStaleNonceOrBlockError(errMsg: string): boolean {
-    return /InvalidNonce|Expired|InvalidBlock/i.test(errMsg);
+  private handleStaleNonceOrBlockError(errMsg: string): void {
+    if (/InvalidNonce/i.test(errMsg)) {
+      const m = /"ak_nonce"\s*:\s*(\d+)/.exec(errMsg);
+      if (m) {
+        const akNonce = BigInt(m[1]!);
+        if (akNonce > this.lastFloatNonce) {
+          this.lastFloatNonce = akNonce;
+        }
+      }
+      this.cachedFinalBlockHash = null;
+      return;
+    }
+    if (/Expired|InvalidBlock/i.test(errMsg)) {
+      this.cachedFinalBlockHash = null;
+    }
   }
 
   private sanitizeRpcError(err: unknown): Error {
@@ -961,14 +976,14 @@ export class NearExecutor implements ChainExecutor {
     };
 
     const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
-    const primary = await pollUrl(this.rpcs[0], 20, 200, hasBackup);
+    const primary = await pollUrl(this.rpcs[0], 30, 250, hasBackup);
     if (primary.found) {
       return { checks: [{ rpc: redactRpcUrl(this.rpcs[0]), ok: primary.ok }], receiptsOutcome: primary.receiptsOutcome };
     }
 
     if (hasBackup) {
       const backupUrl = this.rpcs[1]!;
-      const backup = await pollUrl(backupUrl, 25, 200, false);
+      const backup = await pollUrl(backupUrl, 30, 250, false);
       return { checks: [{ rpc: redactRpcUrl(backupUrl), ok: backup.ok }], receiptsOutcome: backup.receiptsOutcome };
     }
 
@@ -1278,6 +1293,9 @@ export class NearExecutor implements ChainExecutor {
       );
       if (storageTxHash) {
         additionalTxHashes.push(storageTxHash);
+        if (registerFloat) {
+          this.knownFloatStorageTokens.add(quote.tokenOut);
+        }
         swapTxParams = this.nextSequentialTxParams(swapTxParams);
       }
     }
@@ -1495,7 +1513,7 @@ export class NearExecutor implements ChainExecutor {
             method: "send_tx",
             params: { signed_tx_base64: signedTxBase64, wait_until: waitUntil },
           }),
-          signal: AbortSignal.timeout(5_000),
+          signal: AbortSignal.timeout(8_000),
         });
         if (!r.ok) {
           if (r.status >= 500) hadAmbiguousSend = true;
@@ -1516,9 +1534,7 @@ export class NearExecutor implements ChainExecutor {
           const rpcErr = new Error(`send_tx (${redactRpcUrl(candidate)}): ${errStr}`);
           // Clean immediate validation rejection on attempt 0 (no prior 5xx/transport ambiguity): never mask with verifyFinality
           if (idx === 0 && !hadAmbiguousSend && /INVALID_TRANSACTION|InvalidTxError/i.test(errStr)) {
-            if (this.isStaleNonceOrBlockError(errStr)) {
-              this.invalidateNonceAndBlockCache();
-            }
+            this.handleStaleNonceOrBlockError(errStr);
             throw Object.assign(rpcErr, { isCleanValidationReject: true });
           }
           throw rpcErr;
@@ -1536,8 +1552,11 @@ export class NearExecutor implements ChainExecutor {
           j.result?.final_execution_status &&
           NEAR_INCLUDED_STATUSES.has(j.result.final_execution_status)
         ) {
+          const includedFailed =
+            Boolean(j.result.status?.Failure) ||
+            Boolean(j.result.transaction_outcome?.outcome?.status?.Failure);
           return {
-            checks: [{ rpc: redactRpcUrl(candidate), ok: true }],
+            checks: [{ rpc: redactRpcUrl(candidate), ok: !includedFailed }],
             receiptsOutcome: j.result?.receipts_outcome ?? [],
           };
         }
@@ -1572,9 +1591,7 @@ export class NearExecutor implements ChainExecutor {
       }
     }
     const sanitized = this.sanitizeRpcError(lastErr);
-    if (this.isStaleNonceOrBlockError(sanitized.message)) {
-      this.invalidateNonceAndBlockCache();
-    }
+    this.handleStaleNonceOrBlockError(sanitized.message);
     throw sanitized;
   }
 

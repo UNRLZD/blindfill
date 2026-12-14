@@ -7992,6 +7992,21 @@ describe("@unrlzd/blindfill-solver", () => {
       expect(sentTxPayloads[0]).toContain(`"account_id":"${floatId}"`);
 
       // Exact boundary (2500000000000000000000 = 0.0025 NEAR): still prepares storage pre-finality
+      // AND verify executeBuy fallback populated knownFloatStorageTokens for highStorageTok (0 extra floatId storage checks!)
+      const readsBeforeFallbackCheck = tokStorageReads;
+      const recheckPrep = await nearExec.prepareBuyStorage(
+        {
+          ...highStorageDclQuote,
+          rawContext: {
+            ...highStorageDclQuote.rawContext,
+            tokenStorageMin: "1250000000000000000000",
+          },
+        },
+        "c".repeat(64),
+      );
+      expect(tokStorageReads - readsBeforeFallbackCheck).toBe(1);
+      expect(recheckPrep.floatRegistered).toBe(true);
+
       const sentBeforeBoundary = sentTxPayloads.length;
       const boundaryQuote = {
         ...highStorageDclQuote,
@@ -8167,12 +8182,16 @@ describe("@unrlzd/blindfill-solver", () => {
     type EvmCase =
       | "failover_502_html"
       | "ambiguous_already_known_reverted"
+      | "ambiguous_seen_on_poll_2"
       | "ambiguous_absent_onchain"
+      | "http_429_failover_ok"
+      | "http_429_both_fail"
       | "deterministic_reject"
       | "sell_already_known_recover";
     let mode: EvmCase = "failover_502_html";
     let swapped = false;
     let backupSendHits = 0;
+    let txByHashCalls = 0;
     let lastBroadcastedRaw = "";
     const floatBalBeforeBlk = 1_000_000_000_000_000_000n;
     const sellOutWei = 500_000_000_000_000n;
@@ -8240,9 +8259,21 @@ describe("@unrlzd/blindfill-solver", () => {
           if (isPrimary) return new Response("<html>502 Bad Gateway</html>", { status: 502 });
           return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "already known" } }), { status: 200 });
         }
+        if (mode === "ambiguous_seen_on_poll_2") {
+          if (isPrimary) return new Response("<html>502 Bad Gateway</html>", { status: 502 });
+          return new Response("<html>503 Unavailable</html>", { status: 503 });
+        }
         if (mode === "ambiguous_absent_onchain") {
           if (isPrimary) throw new Error(`connect ECONNREFUSED ${u}`);
           return new Response("<html>503 Unavailable</html>", { status: 503 });
+        }
+        if (mode === "http_429_failover_ok") {
+          if (isPrimary) return new Response("Too Many Requests", { status: 429 });
+          swapped = true;
+          return ok(keccak256(lastBroadcastedRaw as `0x${string}`));
+        }
+        if (mode === "http_429_both_fail") {
+          return new Response("Too Many Requests", { status: 429 });
         }
         if (mode === "deterministic_reject") {
           return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "insufficient funds for transfer" } }), { status: 200 });
@@ -8253,15 +8284,21 @@ describe("@unrlzd/blindfill-solver", () => {
         }
       }
       if (body.method === "eth_getTransactionByHash") {
-        if (mode === "ambiguous_already_known_reverted" || mode === "sell_already_known_recover") {
+        txByHashCalls += 1;
+        if (mode === "ambiguous_seen_on_poll_2" && txByHashCalls >= 3) {
+          swapped = true;
           return ok({ hash: body.params[0] });
         }
         return ok(null);
       }
       if (body.method === "eth_getTransactionReceipt") {
-        if (mode === "failover_502_html") {
+        if (mode === "failover_502_html" || mode === "http_429_failover_ok") {
           if (isPrimary) return new Response("<html>502</html>", { status: 502 });
           return ok({ status: "0x1", blockNumber: "0x100" });
+        }
+        if (mode === "ambiguous_seen_on_poll_2") {
+          if (txByHashCalls >= 3) return ok({ status: "0x1", blockNumber: "0x102" });
+          return ok(null);
         }
         if (mode === "ambiguous_already_known_reverted") {
           // Receipt mined and reverted on-chain -> verifyFinality triggers BroadcastError (never pre-broadcast double refund)
@@ -8309,8 +8346,9 @@ describe("@unrlzd/blindfill-solver", () => {
       expect(parsedTx.maxFeePerGas).toBe(100_000_000n * 2n + 50_000_000n + 1_000_000n);
       expect(parsedTx.gas).toBe((200_000n * 130n) / 100n);
 
-      // 2) Ambiguous 502 + "already known" -> checks on-chain, sees tx, enters verifyFinality -> throws BroadcastError (NOT pre-broadcast error!)
+      // 2) "already known" ALWAYS returns computedHash directly (0 eth_getTransactionByHash pre-checks) -> enters verifyFinality -> throws BroadcastError on reverted receipt
       mode = "ambiguous_already_known_reverted";
+      const txByHashBeforeKnown = txByHashCalls;
       await expect(hood.executeBuy(buyQuote, wAccount.address)).rejects.toSatisfy((err: Error) => {
         expect(err).toBeInstanceOf(BroadcastError);
         expect((err as BroadcastError).broadcastTxHash).toBe(keccak256(lastBroadcastedRaw as `0x${string}`));
@@ -8318,11 +8356,23 @@ describe("@unrlzd/blindfill-solver", () => {
         expect(JSON.stringify(err.message)).not.toContain("HOOD_KEY_2");
         return true;
       });
+      expect(txByHashCalls).toBe(txByHashBeforeKnown);
 
-      // 3) Ambiguous network/503 with null receipt & txByHash -> throws redacted pre-broadcast error (NOT BroadcastError)
+      // 2b) Ambiguous 502 + 503 where poll #2 (after 350ms) sees tx on-chain -> recovers & succeeds!
+      swapped = false;
+      mode = "ambiguous_seen_on_poll_2";
+      txByHashCalls = 0;
+      const pollRecovered = await hood.executeBuy(buyQuote, wAccount.address);
+      expect(pollRecovered.txHash).toBe(keccak256(lastBroadcastedRaw as `0x${string}`));
+      expect(pollRecovered.deliveredAmount).toBe("5000000000000000000");
+
+      // 3) Ambiguous network/503 with null receipt & txByHash across all 3 polls [0, 350, 700] -> throws BroadcastError (reconcile, never blind-refund!)
+      swapped = false;
       mode = "ambiguous_absent_onchain";
+      txByHashCalls = 0;
       await expect(hood.executeBuy(buyQuote, wAccount.address)).rejects.toSatisfy((err: Error) => {
-        expect(err).not.toBeInstanceOf(BroadcastError);
+        expect(err).toBeInstanceOf(BroadcastError);
+        expect((err as BroadcastError).broadcastTxHash).toBe(keccak256(lastBroadcastedRaw as `0x${string}`));
         expect(err.message).toContain("https://hood-bak.invalid");
         expect(err.message).not.toContain("HOOD_KEY_1");
         expect(err.message).not.toContain("HOOD_KEY_2");
@@ -8331,6 +8381,23 @@ describe("@unrlzd/blindfill-solver", () => {
         expect(err.message).not.toContain("user:pass");
         return true;
       });
+      expect(txByHashCalls).toBe(6);
+
+      // 3b) HTTP 429 on primary fails over cleanly to backup without ambiguity; HTTP 429 on both fails WITHOUT false BroadcastError!
+      swapped = false;
+      mode = "http_429_failover_ok";
+      const okAfter429 = await hood.executeBuy(buyQuote, wAccount.address);
+      expect(okAfter429.rpcChecks).toEqual([{ rpc: "https://hood-bak.invalid", ok: true, blockNumber: 256 }]);
+
+      mode = "http_429_both_fail";
+      const txByHashBefore429 = txByHashCalls;
+      await expect(hood.executeBuy(buyQuote, wAccount.address)).rejects.toSatisfy((err: Error) => {
+        expect(err).not.toBeInstanceOf(BroadcastError);
+        expect(err.message).toContain("HTTP 429");
+        expect(err.message).not.toContain("HOOD_KEY_2");
+        return true;
+      });
+      expect(txByHashCalls).toBe(txByHashBefore429);
 
       // 4) Clean deterministic rejection on primary does NOT retry backup RPC
       mode = "deterministic_reject";
@@ -8401,7 +8468,8 @@ describe("@unrlzd/blindfill-solver", () => {
     let executeStorageDepositTxs = 0;
     let storagePollReadsDuringExec = 0;
     let trackingExecute = false;
-    let failNextSwapInvalidNonce = false;
+    let swapErrMode: "none" | "invalid_nonce" | "invalid_nonce_with_ak" | "expired" = "none";
+    let failIncludedStorage = false;
     const txOrder: Array<{ waitUntil?: string; nonce: bigint; kind: string }> = [];
 
     globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
@@ -8454,19 +8522,53 @@ describe("@unrlzd/blindfill-solver", () => {
         if (str.includes("storage_deposit")) {
           if (trackingExecute) executeStorageDepositTxs += 1;
           txOrder.push({ waitUntil, nonce, kind: "storage_deposit" });
+          if (failIncludedStorage) {
+            failIncludedStorage = false;
+            return ok({
+              final_execution_status: "INCLUDED",
+              transaction_outcome: { outcome: { status: { Failure: { ActionError: "DepositFailed" } } } },
+              receipts_outcome: [{ outcome: { executor_id: qtc, logs: [], status: { SuccessValue: "" } } }],
+            });
+          }
           return ok({
             final_execution_status: "INCLUDED",
             receipts_outcome: [{ outcome: { executor_id: qtc, logs: [], status: { SuccessValue: "" } } }],
           });
         }
         if (str.includes("ft_transfer_call")) {
-          if (failNextSwapInvalidNonce) {
-            failNextSwapInvalidNonce = false;
+          if (swapErrMode === "invalid_nonce") {
+            swapErrMode = "none";
             return new Response(
               JSON.stringify({
                 jsonrpc: "2.0",
                 id: 1,
                 error: { name: "HANDLER_ERROR", cause: { name: "INVALID_TRANSACTION" }, data: { TxExecutionError: { InvalidTxError: "InvalidNonce" } } },
+              }),
+              { status: 200 },
+            );
+          }
+          if (swapErrMode === "invalid_nonce_with_ak") {
+            swapErrMode = "none";
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                error: {
+                  name: "HANDLER_ERROR",
+                  cause: { name: "INVALID_TRANSACTION" },
+                  data: { TxExecutionError: { InvalidTxError: { InvalidNonce: { tx_nonce: 305, ak_nonce: 350 } } } },
+                },
+              }),
+              { status: 200 },
+            );
+          }
+          if (swapErrMode === "expired") {
+            swapErrMode = "none";
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                error: { name: "HANDLER_ERROR", cause: { name: "INVALID_TRANSACTION" }, data: { TxExecutionError: "Expired" } },
               }),
               { status: 200 },
             );
@@ -8574,13 +8676,33 @@ describe("@unrlzd/blindfill-solver", () => {
       expect(txOrder[1]).toEqual({ waitUntil: "EXECUTED_OPTIMISTIC", nonce: 302n, kind: "dcl_swap" });
       expect(txOrder[2]).toEqual({ waitUntil: "EXECUTED_OPTIMISTIC", nonce: 303n, kind: "dcl_delivery" });
 
-      // 3) Clean InvalidNonce invalidates both lastFloatNonce & cachedFinalBlockHash so next buy re-fetches block(final) and nonce 301n
-      failNextSwapInvalidNonce = true;
+      // 3) Clean InvalidNonce WITHOUT ak_nonce keeps monotonic lastFloatNonce (305n > 304n, NEVER resets to 0n!) while clearing cachedFinalBlockHash;
+      //    InvalidNonce WITH ak_nonce:350 advances lastFloatNonce to 350 -> next nonce is 351n even when RPC view_access_key lags at 300;
+      //    Expired clears cachedFinalBlockHash without rewinding lastFloatNonce (353n failed -> next is 354n)!
+      swapErrMode = "invalid_nonce";
       await expect(near.executeBuy(dclQuote, recipientW, prep)).rejects.toThrow(/InvalidNonce/);
       expect(finalBlockCalls).toBe(1);
       await near.executeBuy(dclQuote, recipientW, prep);
       expect(finalBlockCalls).toBe(2);
-      expect(txOrder[3]?.nonce).toBe(301n);
+      expect(txOrder[3]?.nonce).toBe(305n);
+      expect(txOrder[4]?.nonce).toBe(306n);
+
+      swapErrMode = "invalid_nonce_with_ak";
+      await expect(near.executeBuy(dclQuote, recipientW, prep)).rejects.toThrow(/InvalidNonce/);
+      await near.executeBuy(dclQuote, recipientW, prep);
+      expect(finalBlockCalls).toBe(3);
+      expect(txOrder[5]?.nonce).toBe(351n);
+
+      swapErrMode = "expired";
+      await expect(near.executeBuy(dclQuote, recipientW, prep)).rejects.toThrow(/Expired/);
+      await near.executeBuy(dclQuote, recipientW, prep);
+      expect(finalBlockCalls).toBe(4);
+      expect(txOrder[7]?.nonce).toBe(354n);
+
+      // 4) INCLUDED response with transaction_outcome Failure fails fast instead of returning ok:true
+      trackingExecute = false;
+      failIncludedStorage = true;
+      await expect(near.prepareBuyStorage(dclQuote, recipientW)).rejects.toThrow(/failed on-chain finality check/);
     } finally {
       await near.flushPendingInits();
       globalThis.fetch = origFetch;
