@@ -59,6 +59,7 @@ Set keys for the chains you want active. Any chain whose key is omitted stays di
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `JUPITER_API_KEY` | unset | Jupiter Swap v2 and Tokens v2 API key |
+| `RELAY_API_KEY` | unset | Relay `/quote/v3` API key sent via `x-api-key` for Base and Robinhood swaps/rebalance quotes |
 | `HELIUS_API_KEY` | unset | Builds default `SOL_RPC_1` when `SOL_RPC_1` is unset |
 | `CODEX_API_KEY` | unset | On-demand candle and insight fallback (skipped on boot pre-warm and 4 s SSE ticks) |
 | `DEMO_FAUCET_FAR_SEED_HEX` | unset | Optional 32-byte hex Ed25519 seed for one-time per-invite funding |

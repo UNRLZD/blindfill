@@ -146,6 +146,7 @@ export interface SolverDependencies {
   readonly oneClickApiKey: string;
   readonly jupiterApiKey?: string;
   readonly codexApiKey?: string;
+  readonly relayApiKey?: string;
   readonly founderAdminToken?: string;
   readonly demoModeOnly?: boolean;
   readonly demoInitialFundUsd?: number;
@@ -622,6 +623,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       if (req.method === "GET" && path === "/v1/rebalance-quotes") {
         const quotes = await fetchRebalanceQuotes({
           oneClickApiKey: deps.oneClickApiKey,
+          relayApiKey: deps.relayApiKey,
           hoodAddr: executors.robinhood?.getSolverAddress() ?? "0x9D5c87e2Ea18F5F2C7Cf509FDced53DE5536AD77",
           baseAddr: executors.base?.getSolverAddress() ?? "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
           solAddr: executors.solana?.getSolverAddress() ?? "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",

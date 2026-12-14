@@ -46,6 +46,7 @@ import {
   type CatalogToken,
 } from "./tokens.js";
 import { FloatLedger } from "./ledger/float-ledger.js";
+import { fetchRebalanceQuotes } from "./rebalancer/loop.js";
 import { createSolverServer, isPlausibleSpotPrice, validateChainTokenAddress } from "./server.js";
 import { loadConfigFromEnv } from "./config.js";
 import { atomicWriteJson } from "./fs-atomic.js";
@@ -1635,7 +1636,7 @@ describe("@unrlzd/blindfill-solver", () => {
       if (u === "https://api.unrealized.trade/healthz") {
         return new Response(JSON.stringify({ status: { nearUsd: 2.8, tickers: [{ symbol: "ETH", usd: 1500 }] } }), { status: 200 });
       }
-      if (u === "https://api.relay.link/quote/v2") {
+      if (u === "https://api.relay.link/quote/v3") {
         return new Response(
           JSON.stringify({
             steps: [
@@ -4658,7 +4659,7 @@ describe("@unrlzd/blindfill-solver", () => {
 
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       const u = String(input);
-      if (u === "https://api.relay.link/quote/v2") {
+      if (u === "https://api.relay.link/quote/v3") {
         inFlightQuoteAndBal += 1;
         if (inFlightQuoteAndBal > maxConcurrentQuoteAndBal) maxConcurrentQuoteAndBal = inFlightQuoteAndBal;
         await new Promise((r) => setTimeout(r, 15));
@@ -4941,7 +4942,7 @@ describe("@unrlzd/blindfill-solver", () => {
           { status: 200 },
         );
       }
-      if (u === "https://api.relay.link/quote/v2") {
+      if (u === "https://api.relay.link/quote/v3") {
         return new Response(
           JSON.stringify({
             steps: [
@@ -5061,6 +5062,641 @@ describe("@unrlzd/blindfill-solver", () => {
       simMode = "insufficient_funds";
       const degradedFunds = await exec.quoteBuy(ponsAddr, 1, 300, 0);
       expect(degradedFunds.expectedOut).toBe("9500000000000000000");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("NearExecutor routes via Rhea SmartRouter direct findPath (single-hop RHEA, 2-hop PEARL, split validation, slippage fallback) and falls back to Intear on empty routes", async () => {
+    const kp = KeyPair.fromRandom("ed25519");
+    const floatId = "b".repeat(64);
+    const wWallet = deriveFreshWallet(new Uint8Array(32).fill(0x66), "near", 0);
+    const usdcContract = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+    const origFetch = globalThis.fetch;
+
+    type SmartMode =
+      | "single_hop"
+      | "two_hop_pearl"
+      | "empty_routes"
+      | "bad_split_sum"
+      | "missing_min_out"
+      | "multi_route_missing_min_out"
+      | "sell_single_hop";
+    let mode: SmartMode = "single_hop";
+    let rheaHits = 0;
+    let intearHits = 0;
+    let lastRheaUrl = "";
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(JSON.stringify({ status: { nearUsd: 2.0 } }), { status: 200 });
+      }
+      if (u.startsWith("https://smartrouter.rhea.finance/findPath")) {
+        rheaHits += 1;
+        lastRheaUrl = u;
+        const parsed = new URL(u);
+        const amtIn = parsed.searchParams.get("amountIn") ?? "500000000000000000000000";
+        const tIn = parsed.searchParams.get("tokenIn") ?? "wrap.near";
+        const tOut = parsed.searchParams.get("tokenOut") ?? "token.rhealab.near";
+
+        if (mode === "single_hop") {
+          return new Response(
+            JSON.stringify({
+              result_code: 0,
+              result_data: {
+                routes: [
+                  {
+                    pools: [
+                      {
+                        pool_id: "6458",
+                        token_in: tIn,
+                        token_out: tOut,
+                        amount_in: amtIn,
+                        amount_out: "0",
+                        min_amount_out: "54229429038901832486",
+                      },
+                    ],
+                    amount_in: amtIn,
+                    min_amount_out: "54229429038901832486",
+                    amount_out: "0",
+                  },
+                ],
+                contract_in: tIn,
+                contract_out: tOut,
+                amount_in: amtIn,
+                amount_out: "55906627875156528337",
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (mode === "two_hop_pearl") {
+          return new Response(
+            JSON.stringify({
+              result_code: 0,
+              result_data: {
+                routes: [
+                  {
+                    pools: [
+                      {
+                        pool_id: "4512",
+                        token_in: tIn,
+                        token_out: usdcContract,
+                        amount_in: amtIn,
+                        amount_out: "0",
+                        min_amount_out: "0",
+                      },
+                      {
+                        pool_id: "9010",
+                        token_in: usdcContract,
+                        token_out: tOut,
+                        amount_in: "0",
+                        amount_out: "0",
+                        min_amount_out: "78152302",
+                      },
+                    ],
+                    amount_in: amtIn,
+                    min_amount_out: "78152302",
+                    amount_out: "0",
+                  },
+                ],
+                contract_in: tIn,
+                contract_out: tOut,
+                amount_in: amtIn,
+                amount_out: "80569384",
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (mode === "empty_routes") {
+          return new Response(
+            JSON.stringify({ result_code: 0, result_data: { routes: [], amount_out: "0" } }),
+            { status: 200 },
+          );
+        }
+        if (mode === "bad_split_sum") {
+          // Malformed partial split whose first-hop amount_in does NOT sum to requested amountIn
+          return new Response(
+            JSON.stringify({
+              result_code: 0,
+              result_data: {
+                routes: [
+                  {
+                    pools: [
+                      {
+                        pool_id: "6458",
+                        token_in: tIn,
+                        token_out: tOut,
+                        amount_in: "100",
+                        amount_out: "0",
+                        min_amount_out: "50",
+                      },
+                    ],
+                    amount_in: "100",
+                    min_amount_out: "50",
+                    amount_out: "0",
+                  },
+                ],
+                contract_in: tIn,
+                contract_out: tOut,
+                amount_in: amtIn,
+                amount_out: "1000",
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (mode === "missing_min_out") {
+          return new Response(
+            JSON.stringify({
+              result_code: 0,
+              result_data: {
+                routes: [
+                  {
+                    pools: [
+                      {
+                        pool_id: "6458",
+                        token_in: tIn,
+                        token_out: tOut,
+                        amount_in: amtIn,
+                        amount_out: "0",
+                        min_amount_out: "0",
+                      },
+                    ],
+                    amount_in: amtIn,
+                    min_amount_out: "0",
+                    amount_out: "0",
+                  },
+                ],
+                contract_in: tIn,
+                contract_out: tOut,
+                amount_in: amtIn,
+                amount_out: "10000",
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (mode === "multi_route_missing_min_out") {
+          const totalIn = BigInt(amtIn);
+          const halfIn = totalIn / 2n;
+          const restIn = totalIn - halfIn;
+          return new Response(
+            JSON.stringify({
+              result_code: 0,
+              result_data: {
+                routes: [
+                  {
+                    pools: [
+                      {
+                        pool_id: "6458",
+                        token_in: tIn,
+                        token_out: tOut,
+                        amount_in: halfIn.toString(),
+                        amount_out: "0",
+                        min_amount_out: "4850",
+                      },
+                    ],
+                    amount_in: halfIn.toString(),
+                    min_amount_out: "4850",
+                    amount_out: "0",
+                  },
+                  {
+                    pools: [
+                      {
+                        pool_id: "6459",
+                        token_in: tIn,
+                        token_out: tOut,
+                        amount_in: restIn.toString(),
+                        amount_out: "0",
+                        min_amount_out: "0",
+                      },
+                    ],
+                    amount_in: restIn.toString(),
+                    min_amount_out: "0",
+                    amount_out: "0",
+                  },
+                ],
+                contract_in: tIn,
+                contract_out: tOut,
+                amount_in: amtIn,
+                amount_out: "10000",
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            result_code: 0,
+            result_data: {
+              routes: [
+                {
+                  pools: [
+                    {
+                      pool_id: "6458",
+                      token_in: tIn,
+                      token_out: tOut,
+                      amount_in: amtIn,
+                      amount_out: "0",
+                      min_amount_out: "485000000000000000000000",
+                    },
+                  ],
+                  amount_in: amtIn,
+                  min_amount_out: "485000000000000000000000",
+                  amount_out: "0",
+                },
+              ],
+              contract_in: tIn,
+              contract_out: tOut,
+              amount_in: amtIn,
+              amount_out: "500000000000000000000000",
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.startsWith("https://router.intear.tech/route")) {
+        intearHits += 1;
+        const innerArgs = Buffer.from(
+          JSON.stringify({
+            receiver_id: "v2.ref-finance.near",
+            msg: JSON.stringify({
+              actions: [{ pool_id: 777, token_in: "wrap.near", token_out: "token.rhealab.near", min_amount_out: "100" }],
+            }),
+          }),
+        ).toString("base64");
+        return new Response(
+          JSON.stringify([
+            {
+              dex_id: "Rhea",
+              estimated_amount: { amount_out: "999000" },
+              worst_case_amount: { amount_out: "969000" },
+              execution_instructions: [
+                {
+                  NearTransaction: {
+                    receiver_id: "wrap.near",
+                    actions: [{ FunctionCall: { method_name: "ft_transfer_call", args: innerArgs } }],
+                  },
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      if (body.method === "block") return ok({ header: { hash: "11111111111111111111111111111111", height: 228_300_000 } });
+      if (body.method === "query") {
+        const p = body.params;
+        if (p.request_type === "view_access_key") return ok({ nonce: "10" });
+        if (p.request_type === "call_function" && p.method_name === "storage_balance_bounds") {
+          return ok({ result: [...Buffer.from(JSON.stringify({ min: "1250000000000000000000" }))] });
+        }
+        if (p.request_type === "call_function" && p.method_name === "ft_balance_of") {
+          return ok({ result: [...Buffer.from(JSON.stringify("500000000000000000000000"))] });
+        }
+      }
+      throw new Error(`Unexpected fetch in Rhea SmartRouter test: ${u}`);
+    }) as typeof fetch;
+
+    try {
+      const near = new NearExecutor({
+        accountId: floatId,
+        privateKey: kp.toString(),
+        rpcs: ["https://near-sr-a.invalid", "https://near-sr-b.invalid"],
+      });
+
+      // 1) Single-hop RHEA direct quote: Intear is NEVER called
+      mode = "single_hop";
+      const qRhea = await near.quoteBuy("token.rhealab.near", 1, 300, 0);
+      expect(rheaHits).toBe(1);
+      expect(intearHits).toBe(0);
+      expect(new URL(lastRheaUrl).searchParams.get("pathDeep")).toBe("3");
+      expect(new URL(lastRheaUrl).searchParams.get("slippage")).toBe("0.03");
+      expect(qRhea.expectedOut).toBe("55906627875156528337");
+      expect(qRhea.minAmountOut).toBe("54229429038901832486");
+      const rheaCtx = qRhea.rawContext as { actions: Array<Record<string, unknown>> };
+      expect(rheaCtx.actions).toEqual([
+        {
+          pool_id: 6458,
+          token_in: "wrap.near",
+          token_out: "token.rhealab.near",
+          amount_in: qRhea.amountInNative,
+          min_amount_out: "54229429038901832486",
+        },
+      ]);
+
+      // 2) 2-hop PEARL direct quote: hop 0 keeps amount_in, hop 1 OMITS "0" amount_in, pool_ids are integers
+      mode = "two_hop_pearl";
+      const qPearl = await near.quoteBuy("prl.omft.near", 1, 300, 0);
+      expect(rheaHits).toBe(2);
+      expect(intearHits).toBe(0);
+      expect(qPearl.expectedOut).toBe("80569384");
+      expect(qPearl.minAmountOut).toBe("78152302");
+      const pearlCtx = qPearl.rawContext as { actions: Array<Record<string, unknown>> };
+      expect(pearlCtx.actions).toEqual([
+        {
+          pool_id: 4512,
+          token_in: "wrap.near",
+          token_out: usdcContract,
+          amount_in: qPearl.amountInNative,
+          min_amount_out: "0",
+        },
+        {
+          pool_id: 9010,
+          token_in: usdcContract,
+          token_out: "prl.omft.near",
+          min_amount_out: "78152302",
+        },
+      ]);
+      expect("amount_in" in pearlCtx.actions[1]!).toBe(false);
+
+      // 3) Single-route missing/zero min_amount_out populates final hop's on-chain min_amount_out with fallbackMinOut (> 0)
+      mode = "missing_min_out";
+      const qSlip = await near.quoteBuy("token.rhealab.near", 1, 300, 0);
+      expect(qSlip.expectedOut).toBe("10000");
+      expect(qSlip.minAmountOut).toBe("9700");
+      const slipCtx = qSlip.rawContext as { actions: Array<Record<string, unknown>> };
+      expect(slipCtx.actions).toEqual([
+        {
+          pool_id: 6458,
+          token_in: "wrap.near",
+          token_out: "token.rhealab.near",
+          amount_in: qSlip.amountInNative,
+          min_amount_out: "9700",
+        },
+      ]);
+      expect(intearHits).toBe(0);
+
+      // 3b) Multi-route response missing per-route min_amount_out is rejected cleanly and falls back to Intear (never submits min_amount_out: "0")
+      mode = "multi_route_missing_min_out";
+      const qMultiMissingMin = await near.quoteBuy("token.rhealab.near", 1, 300, 0);
+      expect(intearHits).toBe(1);
+      expect(qMultiMissingMin.expectedOut).toBe("999000");
+      expect(qMultiMissingMin.minAmountOut).toBe("969000");
+
+      // 4) Empty routes from Rhea SmartRouter seamlessly fall back to Intear
+      mode = "empty_routes";
+      const qFallback = await near.quoteBuy("token.rhealab.near", 1, 300, 0);
+      expect(intearHits).toBe(2);
+      expect(qFallback.expectedOut).toBe("999000");
+      expect(qFallback.minAmountOut).toBe("969000");
+
+      // 5) Malformed split-route amount_in sum mismatch is rejected and falls back to Intear
+      mode = "bad_split_sum";
+      const qBadSplit = await near.quoteBuy("token.rhealab.near", 1, 300, 0);
+      expect(intearHits).toBe(3);
+      expect(qBadSplit.expectedOut).toBe("999000");
+
+      // 6) prepareSell ALSO uses Rhea SmartRouter first without hitting Intear
+      mode = "sell_single_hop";
+      const sellPrep = await near.prepareSell({
+        quoteId: "sell_rhea_direct_1",
+        tokenAddress: "token.rhealab.near",
+        amountIn: "500000000000000000000000",
+        walletAddressW: wWallet.address,
+        walletPublicKeyW: wWallet.publicKey,
+        slippageBps: 300,
+      });
+      expect(intearHits).toBe(3);
+      expect(sellPrep.expectedOut).toBe("500000000000000000000000");
+      expect(sellPrep.minAmountOut).toBe("485000000000000000000000");
+      expect(sellPrep.signingPayload.kind).toBe("near-delegate");
+      if (sellPrep.signingPayload.kind !== "near-delegate") throw new Error("unexpected");
+      const outerArgs = JSON.parse(sellPrep.signingPayload.actions[0]!.argsJson) as { receiver_id: string; msg: string };
+      expect(outerArgs.receiver_id).toBe("v2.ref-finance.near");
+      const innerMsg = JSON.parse(outerArgs.msg) as { actions: Array<Record<string, unknown>> };
+      expect(innerMsg.actions[0]).toEqual({
+        pool_id: 6458,
+        token_in: "token.rhealab.near",
+        token_out: "wrap.near",
+        amount_in: "500000000000000000000000",
+        min_amount_out: "485000000000000000000000",
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("EvmExecutor and fetchRebalanceQuotes call Relay /quote/v3 with x-api-key header, parse flattened v3 step.data for buys & 2-step sells, and keep v2 step.items compatibility", async () => {
+    const floatPriv = "0x" + "11".repeat(32);
+    const wAccount = privateKeyToAccount(("0x" + "44".repeat(32)) as `0x${string}`);
+    const assetAddr = "0x940181a94a35a4569e4529a3cdfb74e38fd98631";
+    const routerAddr = "0x3333333333333333333333333333333333333333";
+    const origFetch = globalThis.fetch;
+
+    const seenRelayHeaders: Array<Record<string, string>> = [];
+    let relayMode: "v3_buy" | "v3_sell_two_step" | "v3_data_with_meta_items" | "v2_buy_compat" = "v3_buy";
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(JSON.stringify({ status: { tickers: [{ symbol: "ETH", usd: 2000 }] } }), { status: 200 });
+      }
+      if (u === "https://api.relay.link/quote/v3") {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        seenRelayHeaders.push({ ...hdrs });
+
+        if (relayMode === "v3_buy") {
+          return new Response(
+            JSON.stringify({
+              steps: [
+                {
+                  id: "swap",
+                  data: {
+                    from: wAccount.address,
+                    to: routerAddr,
+                    value: "500000000000000",
+                    data: "0xdeadbeef",
+                    chainId: 8453,
+                    gas: "220000",
+                    maxFeePerGas: "10000000",
+                    maxPriorityFeePerGas: "1000000",
+                  },
+                },
+              ],
+              details: {
+                timeEstimate: 1,
+                currencyIn: { amountUsd: "2.00" },
+                currencyOut: { amount: "5000000000000000000", minimumAmount: "4850000000000000000", amountUsd: "1.98" },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (relayMode === "v3_sell_two_step") {
+          return new Response(
+            JSON.stringify({
+              steps: [
+                {
+                  id: "approve",
+                  data: {
+                    from: wAccount.address,
+                    to: assetAddr,
+                    value: "0",
+                    data: "0x095ea7b30000000000000000000000003333333333333333333333333333333333333333",
+                    chainId: 8453,
+                    gas: "55000",
+                  },
+                },
+                {
+                  id: "swap",
+                  data: {
+                    from: wAccount.address,
+                    to: routerAddr,
+                    value: "0",
+                    data: "0xabcd1234",
+                    chainId: 8453,
+                    gas: "250000",
+                  },
+                },
+              ],
+              details: {
+                currencyOut: { amount: "500000000000000", minimumAmount: "485000000000000", amountUsd: "1.00" },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (relayMode === "v3_data_with_meta_items") {
+          return new Response(
+            JSON.stringify({
+              steps: [
+                {
+                  id: "swap",
+                  items: [{ status: "incomplete" }],
+                  data: { to: routerAddr, value: "500000000000000", data: "0xcafebabe" },
+                },
+              ],
+              details: {
+                currencyOut: { amount: "5500000000000000000", minimumAmount: "5335000000000000000", amountUsd: "1.99" },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            steps: [
+              {
+                id: "swap",
+                items: [{ data: { to: routerAddr, value: "500000000000000", data: "0xbeefcafe" } }],
+              },
+            ],
+            details: {
+              timeEstimate: 2,
+              currencyIn: { amountUsd: "2.00" },
+              currencyOut: { amount: "6000000000000000000", minimumAmount: "5820000000000000000", amountUsd: "1.97" },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: unknown[] };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      if (body.method === "eth_estimateGas") return ok("0x30d40");
+      if (body.method === "eth_call") return ok("0x" + (1_000_000n).toString(16).padStart(64, "0"));
+      if (body.method === "eth_getTransactionCount") return ok("0x7");
+      if (body.method === "eth_getBlockByNumber") return ok({ baseFeePerGas: "0x989680" });
+      if (body.method === "eth_maxPriorityFeePerGas") return ok("0x3b9aca0");
+      throw new Error(`Unexpected EVM RPC in Relay v3 test: ${body.method} (${u})`);
+    }) as typeof fetch;
+
+    try {
+      const cfg = loadConfigFromEnv({ RELAY_API_KEY: "  relay-demo-key  " });
+      expect(cfg.secrets.relayApiKey).toBe("relay-demo-key");
+
+      const evm = new EvmExecutor({
+        chain: "base",
+        chainId: 8453,
+        privateKeyHex: floatPriv,
+        rpcs: ["https://base-v3-a.invalid", "https://base-v3-b.invalid"],
+        dustWei: 22_000_000_000_000n,
+        relayApiKey: cfg.secrets.relayApiKey,
+      });
+
+      // 1) Relay v3 flattened buy step + x-api-key header (never Authorization: Bearer)
+      relayMode = "v3_buy";
+      const buyQ = await evm.quoteBuy(assetAddr, 1, 300, 0);
+      expect(buyQ.expectedOut).toBe("5000000000000000000");
+      expect((buyQ.rawContext as { routerTo: string; routerData: string }).routerTo).toBe(routerAddr);
+      expect((buyQ.rawContext as { routerTo: string; routerData: string }).routerData).toBe("0xdeadbeef");
+      expect(seenRelayHeaders[0]?.["x-api-key"]).toBe("relay-demo-key");
+      expect(seenRelayHeaders[0]?.authorization).toBeUndefined();
+
+      // 2) Relay v3 flattened 2-step sell (approve + swap) with sequential nonces
+      relayMode = "v3_sell_two_step";
+      const sellPrep = await evm.prepareSell({
+        quoteId: "relay_v3_sell_1",
+        tokenAddress: assetAddr,
+        amountIn: "500000",
+        walletAddressW: wAccount.address,
+        slippageBps: 300,
+      });
+      expect(sellPrep.signingPayload.kind).toBe("evm-steps");
+      if (sellPrep.signingPayload.kind !== "evm-steps") throw new Error("unexpected");
+      expect(sellPrep.signingPayload.steps).toHaveLength(2);
+      expect(sellPrep.signingPayload.steps[0]).toMatchObject({
+        stepId: "approve",
+        to: assetAddr,
+        nonce: 7,
+      });
+      expect(sellPrep.signingPayload.steps[1]).toMatchObject({
+        stepId: "swap",
+        to: routerAddr,
+        data: "0xabcd1234",
+        nonce: 8,
+      });
+      expect(seenRelayHeaders[1]?.["x-api-key"]).toBe("relay-demo-key");
+
+      // 3) Flattened v3 step.data still extracts cleanly when step.items contains non-tx metadata
+      relayMode = "v3_data_with_meta_items";
+      const buyMetaItems = await evm.quoteBuy(assetAddr, 1, 300, 0);
+      expect(buyMetaItems.expectedOut).toBe("5500000000000000000");
+      expect((buyMetaItems.rawContext as { routerData: string }).routerData).toBe("0xcafebabe");
+
+      // 4) Legacy Relay v2 step.items[0].data compatibility when no API key is configured
+      const evmNoKey = new EvmExecutor({
+        chain: "base",
+        chainId: 8453,
+        privateKeyHex: floatPriv,
+        rpcs: ["https://base-v3-a.invalid", "https://base-v3-b.invalid"],
+        dustWei: 22_000_000_000_000n,
+      });
+      relayMode = "v2_buy_compat";
+      const buyCompat = await evmNoKey.quoteBuy(assetAddr, 1, 300, 0);
+      expect(buyCompat.expectedOut).toBe("6000000000000000000");
+      expect((buyCompat.rawContext as { routerData: string }).routerData).toBe("0xbeefcafe");
+      expect(seenRelayHeaders[3]?.["x-api-key"]).toBeUndefined();
+
+      // 5) fetchRebalanceQuotes calls /quote/v3 with x-api-key and parses both v3 & v2 step shapes
+      relayMode = "v3_buy";
+      const rebalQuotes = await fetchRebalanceQuotes({
+        relayApiKey: "relay-rebal-key",
+        hoodAddr: wAccount.address,
+        baseAddr: wAccount.address,
+        solAddr: "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
+        nearId: "a".repeat(64),
+      });
+      expect(rebalQuotes).toHaveLength(2);
+      expect(rebalQuotes[0]?.provider).toBe("relay");
+      expect(seenRelayHeaders[4]?.["x-api-key"]).toBe("relay-rebal-key");
+      expect(seenRelayHeaders[5]?.["x-api-key"]).toBe("relay-rebal-key");
+
+      // 6) Multi-tx buy quotes and buy re-quotes are rejected cleanly instead of silently dropping step 2
+      relayMode = "v3_sell_two_step";
+      await expect(evm.quoteBuy(assetAddr, 1, 300, 0)).rejects.toThrow(
+        "Relay base buy quote returned 2 tx steps (expected 1)",
+      );
+      await expect(evm.executeBuy(buyQ, wAccount.address)).rejects.toThrow(
+        "Relay base buy re-quote returned 2 tx steps (expected 1)",
+      );
     } finally {
       globalThis.fetch = origFetch;
     }

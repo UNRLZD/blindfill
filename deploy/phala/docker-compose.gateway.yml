@@ -28,6 +28,7 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-https://confidential.unrealized.trade}
       ONECLICK_API_KEY: ${ONECLICK_API_KEY}
       JUPITER_API_KEY: ${JUPITER_API_KEY:-}
+      RELAY_API_KEY: ${RELAY_API_KEY:-}
       HELIUS_API_KEY: ${HELIUS_API_KEY:-}
       CODEX_API_KEY: ${CODEX_API_KEY:-}
       CODEX_MAX_CALLS_PER_DAY: ${CODEX_MAX_CALLS_PER_DAY:-300}

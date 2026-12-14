@@ -16,6 +16,7 @@ export interface RebalanceRouteQuote {
  */
 export async function fetchRebalanceQuotes(opts: {
   readonly oneClickApiKey?: string;
+  readonly relayApiKey?: string;
   readonly hoodAddr: string;
   readonly baseAddr: string;
   readonly solAddr: string;
@@ -23,6 +24,10 @@ export async function fetchRebalanceQuotes(opts: {
 }): Promise<readonly RebalanceRouteQuote[]> {
   const out: RebalanceRouteQuote[] = [];
   const tasks: Array<Promise<void>> = [];
+  const relayHeaders: Record<string, string> = { "content-type": "application/json" };
+  if (opts.relayApiKey?.trim()) {
+    relayHeaders["x-api-key"] = opts.relayApiKey.trim();
+  }
 
   for (const [label, src, dst, u, r] of [
     ["Robinhood (4663) -> Base (8453)", 4663, 8453, opts.hoodAddr, opts.baseAddr],
@@ -31,9 +36,9 @@ export async function fetchRebalanceQuotes(opts: {
     tasks.push(
       (async () => {
         const t0 = performance.now();
-        const res = await fetch("https://api.relay.link/quote/v2", {
+        const res = await fetch("https://api.relay.link/quote/v3", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: relayHeaders,
           body: JSON.stringify({
             user: u,
             recipient: r,
@@ -48,9 +53,19 @@ export async function fetchRebalanceQuotes(opts: {
         });
         if (!res.ok) return;
         const j = (await res.json()) as {
+          steps?: ReadonlyArray<{
+            readonly data?: { readonly to?: string; readonly data?: string };
+            readonly items?: ReadonlyArray<{ readonly data?: { readonly to?: string; readonly data?: string } }>;
+          }>;
           details?: { timeEstimate?: number; currencyIn?: { amountUsd?: string }; currencyOut?: { amountUsd?: string } };
         };
-        if (j.details) {
+        const hasStepTx =
+          !j.steps?.length ||
+          j.steps.some((step) => {
+            const tx = step.data?.to && step.data?.data ? step.data : step.items?.[0]?.data;
+            return Boolean(tx?.to && tx?.data);
+          });
+        if (j.details && hasStepTx) {
           out.push({
             route: label,
             provider: "relay",

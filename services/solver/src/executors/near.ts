@@ -12,6 +12,7 @@ import { getLiveNativeUsdPrice } from "./price-cache.js";
 
 const WRAP = "wrap.near";
 const REF = "v2.ref-finance.near";
+const RHEA_SMARTROUTER_URL = "https://smartrouter.rhea.finance/findPath";
 const TGAS = 10n ** 12n;
 const ONE_NEAR = 10n ** 24n;
 const IMPLICIT_INIT = 2_000_000_000_000_000_000_000n; // 0.002 NEAR
@@ -57,6 +58,39 @@ interface NearSendTxOutcome {
       readonly status?: { readonly Failure?: unknown };
     };
   }>;
+}
+
+interface RheaSmartRouterPool {
+  readonly pool_id?: string | number;
+  readonly token_in?: string;
+  readonly token_out?: string;
+  readonly amount_in?: string;
+  readonly amount_out?: string;
+  readonly min_amount_out?: string;
+}
+
+interface RheaSmartRouterRoute {
+  readonly pools?: readonly RheaSmartRouterPool[];
+  readonly amount_in?: string;
+  readonly min_amount_out?: string;
+  readonly amount_out?: string;
+}
+
+interface RheaSmartRouterResponse {
+  readonly result_code?: number;
+  readonly result_data?: {
+    readonly routes?: readonly RheaSmartRouterRoute[];
+    readonly contract_in?: string;
+    readonly contract_out?: string;
+    readonly amount_in?: string;
+    readonly amount_out?: string;
+  };
+}
+
+interface RheaQuotedRoute {
+  readonly expectedOut: bigint;
+  readonly minOut: bigint;
+  readonly actions: readonly Record<string, unknown>[];
 }
 
 const NEAR_EXECUTED_STATUSES = new Set(["EXECUTED_OPTIMISTIC", "EXECUTED", "FINAL"]);
@@ -177,7 +211,127 @@ export class NearExecutor implements ChainExecutor {
     return getLiveNativeUsdPrice("NEAR");
   }
 
-  private async quoteRheaRoute(tokenIn: string, tokenOut: string, amountIn: bigint, slippageBps: number, trader: string) {
+  private async quoteRheaSmartRouter(
+    tokenIn: string,
+    tokenOut: string,
+    amountIn: bigint,
+    slippageBps: number,
+  ): Promise<RheaQuotedRoute | null> {
+    const q = new URLSearchParams({
+      amountIn: amountIn.toString(),
+      tokenIn,
+      tokenOut,
+      pathDeep: "3",
+      slippage: (slippageBps / 10_000).toString(),
+    });
+    const r = await fetch(`${RHEA_SMARTROUTER_URL}?${q}`, { signal: AbortSignal.timeout(5_000) });
+    if (!r.ok) return null;
+    const j = (await r.json()) as RheaSmartRouterResponse | null;
+    if (!j || j.result_code !== 0 || !j.result_data || typeof j.result_data !== "object") {
+      return null;
+    }
+    const data = j.result_data;
+    if (!Array.isArray(data.routes) || data.routes.length === 0) {
+      return null;
+    }
+    if (typeof data.amount_out !== "string" || !/^\d+$/.test(data.amount_out)) {
+      return null;
+    }
+    const expectedOut = BigInt(data.amount_out);
+    if (expectedOut <= 0n) {
+      return null;
+    }
+    if (data.contract_in && data.contract_in !== tokenIn) return null;
+    if (data.contract_out && data.contract_out !== tokenOut) return null;
+
+    const boundedSlippage = Number.isFinite(slippageBps) ? Math.round(Math.max(0, Math.min(10_000, slippageBps))) : 0;
+    const fallbackMinOut = (expectedOut * BigInt(10_000 - boundedSlippage)) / 10_000n;
+    const parsePositiveBigInt = (raw: string | undefined): bigint | null => {
+      if (typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
+      const v = BigInt(raw);
+      return v > 0n ? v : null;
+    };
+
+    const actions: Record<string, unknown>[] = [];
+    let firstHopAmountInSum = 0n;
+    let lastHopMinOutSum = 0n;
+
+    for (const route of data.routes) {
+      if (!route || !Array.isArray(route.pools) || route.pools.length === 0) {
+        return null;
+      }
+      if (route.pools[0]?.token_in !== tokenIn || route.pools[route.pools.length - 1]?.token_out !== tokenOut) {
+        return null;
+      }
+
+      const routeFirstHopIn = parsePositiveBigInt(route.pools[0]?.amount_in);
+      if (!routeFirstHopIn) {
+        return null;
+      }
+
+      const lastPool = route.pools[route.pools.length - 1]!;
+      let lastHopMinOut =
+        parsePositiveBigInt(lastPool.min_amount_out) ??
+        parsePositiveBigInt(route.min_amount_out) ??
+        (data.routes.length === 1 && fallbackMinOut > 0n ? fallbackMinOut : 0n);
+      if (lastHopMinOut <= 0n) {
+        return null;
+      }
+      if (lastHopMinOut > expectedOut) {
+        lastHopMinOut = expectedOut;
+      }
+      lastHopMinOutSum += lastHopMinOut;
+
+      for (let i = 0; i < route.pools.length; i++) {
+        const pool = route.pools[i]!;
+        const poolIdRaw = pool.pool_id;
+        const poolId =
+          typeof poolIdRaw === "number"
+            ? poolIdRaw
+            : typeof poolIdRaw === "string" && /^\d+$/.test(poolIdRaw)
+              ? Number(poolIdRaw)
+              : Number.NaN;
+        if (!Number.isSafeInteger(poolId) || poolId < 0) {
+          return null;
+        }
+        if (typeof pool.token_in !== "string" || !pool.token_in || typeof pool.token_out !== "string" || !pool.token_out) {
+          return null;
+        }
+        if (i > 0 && pool.token_in !== route.pools[i - 1]!.token_out) {
+          return null;
+        }
+
+        if (i === 0) {
+          firstHopAmountInSum += routeFirstHopIn;
+        }
+
+        const isLastHop = i === route.pools.length - 1;
+        actions.push({
+          pool_id: poolId,
+          token_in: pool.token_in,
+          token_out: pool.token_out,
+          ...(i === 0 ? { amount_in: routeFirstHopIn.toString() } : {}),
+          min_amount_out: isLastHop ? lastHopMinOut.toString() : "0",
+        });
+      }
+    }
+
+    if (actions.length === 0 || firstHopAmountInSum !== amountIn || lastHopMinOutSum <= 0n) {
+      return null;
+    }
+
+    const minOut = lastHopMinOutSum > expectedOut ? expectedOut : lastHopMinOutSum;
+
+    return { expectedOut, minOut, actions };
+  }
+
+  private async quoteIntearRheaRoute(
+    tokenIn: string,
+    tokenOut: string,
+    amountIn: bigint,
+    slippageBps: number,
+    trader: string,
+  ): Promise<RheaQuotedRoute> {
     const q = new URLSearchParams({
       token_in: tokenIn,
       token_out: tokenOut,
@@ -220,6 +374,22 @@ export class NearExecutor implements ChainExecutor {
       }
     }
     throw new Error(`No Rhea route found for ${tokenIn} -> ${tokenOut}`);
+  }
+
+  private async quoteRheaRoute(
+    tokenIn: string,
+    tokenOut: string,
+    amountIn: bigint,
+    slippageBps: number,
+    trader: string,
+  ): Promise<RheaQuotedRoute> {
+    try {
+      const direct = await this.quoteRheaSmartRouter(tokenIn, tokenOut, amountIn, slippageBps);
+      if (direct) return direct;
+    } catch {
+      // Fall back cleanly to Intear router when Rhea SmartRouter is unreachable or returns an error
+    }
+    return this.quoteIntearRheaRoute(tokenIn, tokenOut, amountIn, slippageBps, trader);
   }
 
   async quoteBuy(tokenAddress: string, usdAmount: number, slippageBps: number, tokenUsdPrice: number): Promise<BuyQuoteResult> {

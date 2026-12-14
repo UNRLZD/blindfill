@@ -83,6 +83,7 @@ async function main() {
             privateKeyHex: secrets.baseFloatHex,
             rpcs: config.baseRpcs,
             dustWei: CHAIN_DEFAULTS.base.gasDustWei!,
+            relayApiKey: secrets.relayApiKey,
           }),
         }
       : {}),
@@ -94,6 +95,7 @@ async function main() {
             privateKeyHex: secrets.hoodFloatHex,
             rpcs: config.hoodRpcs,
             dustWei: CHAIN_DEFAULTS.robinhood.gasDustWei!,
+            relayApiKey: secrets.relayApiKey,
           }),
         }
       : {}),
@@ -135,6 +137,7 @@ async function main() {
     oneClickApiKey: secrets.oneClickApiKey,
     jupiterApiKey: secrets.jupiterApiKey,
     codexApiKey: secrets.codexApiKey,
+    relayApiKey: secrets.relayApiKey,
     founderAdminToken: process.env.FOUNDER_ADMIN_TOKEN,
     demoModeOnly: process.env.DEMO_MODE_ONLY !== "false",
     demoInitialFundUsd: Number(process.env.DEMO_INITIAL_FUND_USD ?? "4"),

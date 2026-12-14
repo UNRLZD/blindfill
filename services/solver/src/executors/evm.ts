@@ -12,6 +12,7 @@ import { getLiveNativeUsdPrice } from "./price-cache.js";
 
 const MC3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
 const NATIVE = "0x0000000000000000000000000000000000000000";
+const RELAY_QUOTE_URL = "https://api.relay.link/quote/v3";
 /** Tight per-topup cap (0.00025 ETH) so partial-sell gas top-ups can never be abused. */
 const MAX_GAS_TOPUP_WEI = 250_000_000_000_000n;
 const L2_GAS_BUFFER_WEI = 2_000_000_000_000n;
@@ -25,6 +26,50 @@ function isEvmSimulationRevert(err: { code?: number; message?: string }): boolea
   const msg = err.message ?? "";
   if (/insufficient funds for (?:gas|transfer)/i.test(msg)) return false;
   return err.code === 3 || /(?:execution reverted|CALL_EXCEPTION)/i.test(msg);
+}
+
+interface RelayStepTxData {
+  readonly to: string;
+  readonly value?: string | number;
+  readonly data: string;
+  readonly gas?: string | number;
+  readonly from?: string;
+  readonly chainId?: number;
+  readonly maxFeePerGas?: string;
+  readonly maxPriorityFeePerGas?: string;
+}
+
+interface RelayQuoteStep {
+  readonly id?: string;
+  readonly items?: ReadonlyArray<{ readonly data?: RelayStepTxData }>;
+  readonly data?: RelayStepTxData;
+}
+
+function isValidRelayStepTx(tx: unknown): tx is RelayStepTxData {
+  if (!tx || typeof tx !== "object") return false;
+  const candidate = tx as { to?: unknown; data?: unknown };
+  return (
+    typeof candidate.to === "string" &&
+    candidate.to.length > 0 &&
+    typeof candidate.data === "string" &&
+    candidate.data.length > 0
+  );
+}
+
+function extractRelayStepTxs(step: RelayQuoteStep): RelayStepTxData[] {
+  if (isValidRelayStepTx(step.data)) {
+    return [step.data];
+  }
+  if (Array.isArray(step.items) && step.items.length > 0) {
+    const out: RelayStepTxData[] = [];
+    for (const item of step.items) {
+      if (isValidRelayStepTx(item?.data)) {
+        out.push(item.data);
+      }
+    }
+    return out;
+  }
+  return [];
 }
 
 interface EvmBuyContext {
@@ -67,6 +112,7 @@ export class EvmExecutor implements ChainExecutor {
   private readonly account;
   private readonly rpcs: readonly [string, string];
   private readonly dustWei: bigint;
+  private readonly relayApiKey?: string;
   private readonly pendingSells = new Map<string, PendingEvmSell>();
   private readonly floatMutex = new AsyncKeyedMutex();
 
@@ -76,6 +122,7 @@ export class EvmExecutor implements ChainExecutor {
     readonly privateKeyHex: string;
     readonly rpcs: readonly [string, string];
     readonly dustWei: bigint;
+    readonly relayApiKey?: string;
   }) {
     this.chain = opts.chain;
     this.chainId = opts.chainId;
@@ -83,6 +130,7 @@ export class EvmExecutor implements ChainExecutor {
     this.account = privateKeyToAccount(hex as `0x${string}`);
     this.rpcs = opts.rpcs;
     this.dustWei = opts.dustWei;
+    this.relayApiKey = opts.relayApiKey?.trim() || undefined;
   }
 
   getSolverAddress(): string {
@@ -118,9 +166,12 @@ export class EvmExecutor implements ChainExecutor {
   }
 
   private async relayQuote(user: string, recipient: string, originCurrency: string, destinationCurrency: string, amountWei: bigint, slippageBps: number) {
-    const r = await fetch("https://api.relay.link/quote/v2", {
+    const r = await fetch(RELAY_QUOTE_URL, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        ...(this.relayApiKey ? { "x-api-key": this.relayApiKey } : {}),
+      },
       body: JSON.stringify({
         user,
         recipient,
@@ -135,13 +186,14 @@ export class EvmExecutor implements ChainExecutor {
       signal: AbortSignal.timeout(15_000),
     });
     const j = (await r.json()) as {
-      steps?: Array<{ id: string; items: Array<{ data: { to: string; value?: string; data: string; gas?: string } }> }>;
+      steps?: readonly RelayQuoteStep[];
       details?: {
         currencyOut?: { amount: string; minimumAmount?: string; amountUsd?: string };
       };
       message?: string;
     };
-    if (!r.ok || !j.steps?.length || !j.details?.currencyOut) {
+    const hasExecutableTx = Boolean(j.steps?.some((s) => extractRelayStepTxs(s).length > 0));
+    if (!r.ok || !j.steps?.length || !hasExecutableTx || !j.details?.currencyOut) {
       throw new Error(`Relay ${this.chain} quote failed (${r.status}): ${j.message ?? JSON.stringify(j).slice(0, 200)}`);
     }
     return j;
@@ -153,8 +205,9 @@ export class EvmExecutor implements ChainExecutor {
     return BigInt(hex || "0x0");
   }
 
-  private async simulateBuyStep(step: { to: string; value?: string; data: string }, fallbackValueWei: bigint): Promise<void> {
-    const valueHex = `0x${BigInt(step.value || fallbackValueWei.toString()).toString(16)}`;
+  private async simulateBuyStep(step: RelayStepTxData, fallbackValueWei: bigint): Promise<void> {
+    const valStr = step.value !== undefined && step.value !== null && String(step.value).length > 0 ? String(step.value) : undefined;
+    const valueHex = `0x${BigInt(valStr ?? fallbackValueWei.toString()).toString(16)}`;
     const candidates = this.rpcs[1] && this.rpcs[1] !== this.rpcs[0] ? [this.rpcs[0], this.rpcs[1]] : [this.rpcs[0]];
     for (const url of candidates) {
       let j: { result?: string; error?: { code?: number; message?: string } } | null;
@@ -195,8 +248,13 @@ export class EvmExecutor implements ChainExecutor {
     const amountWei = parseEther(ethDecimal);
     // Quote with recipient = placeholder (re-quoted at executeBuy with recipient = W)
     const q = await this.relayQuote(this.account.address, this.account.address, NATIVE, tokenAddress, amountWei, slippageBps);
-    const step = q.steps![0]!.items[0]!.data;
+    const buyTxs = q.steps!.flatMap(extractRelayStepTxs);
+    if (buyTxs.length !== 1) {
+      throw new Error(`Relay ${this.chain} buy quote returned ${buyTxs.length} tx steps (expected 1)`);
+    }
+    const step = buyTxs[0]!;
     await this.simulateBuyStep(step, amountWei);
+    const stepValStr = step.value !== undefined && step.value !== null && String(step.value).length > 0 ? String(step.value) : undefined;
     const expectedOut = q.details!.currencyOut!.amount;
     const minOut = q.details!.currencyOut!.minimumAmount ?? ((BigInt(expectedOut) * BigInt(10_000 - slippageBps)) / 10_000n).toString();
     const parsedOutUsd = Number(q.details!.currencyOut!.amountUsd);
@@ -220,7 +278,7 @@ export class EvmExecutor implements ChainExecutor {
       solverChainAddress: this.account.address,
       rawContext: {
         routerTo: step.to,
-        routerValue: step.value ?? amountWei.toString(),
+        routerValue: stepValStr ?? amountWei.toString(),
         routerData: step.data,
         gasDustWei: this.dustWei.toString(),
         ethUsdPrice: ethUsd,
@@ -331,8 +389,13 @@ export class EvmExecutor implements ChainExecutor {
       this.relayQuote(this.account.address, recipientW, NATIVE, quote.tokenOut, BigInt(quote.amountInNative), quote.slippageBps || 350),
       this.tokenBalance(quote.tokenOut, recipientW),
     ]);
-    const step = freshQ.steps![0]!.items[0]!.data;
-    const routerVal = BigInt(step.value ?? quote.amountInNative);
+    const buyTxs = freshQ.steps!.flatMap(extractRelayStepTxs);
+    if (buyTxs.length !== 1) {
+      throw new Error(`Relay ${this.chain} buy re-quote returned ${buyTxs.length} tx steps (expected 1)`);
+    }
+    const step = buyTxs[0]!;
+    const stepValStr = step.value !== undefined && step.value !== null && String(step.value).length > 0 ? String(step.value) : undefined;
+    const routerVal = BigInt(stepValStr ?? quote.amountInNative);
     const dust = BigInt(ctx.gasDustWei);
     const mcData = encodeFunctionData({
       abi: MC_ABI,
@@ -435,9 +498,10 @@ export class EvmExecutor implements ChainExecutor {
     const expectedSteps: ExpectedEvmStep[] = [];
 
     for (const step of q.steps ?? []) {
-      for (const item of step.items) {
-        const d = item.data;
-        const val = BigInt(d.value ?? "0");
+      const stepId = step.id ?? "swap";
+      for (const d of extractRelayStepTxs(step)) {
+        const valStr = d.value !== undefined && d.value !== null && String(d.value).length > 0 ? String(d.value) : "0";
+        const val = BigInt(valStr);
         expectedSteps.push({
           to: d.to.toLowerCase(),
           value: val,
@@ -445,7 +509,8 @@ export class EvmExecutor implements ChainExecutor {
           nonce,
           chainId: this.chainId,
         });
-        const relayGas = d.gas && /^\d+$/.test(d.gas) ? (BigInt(d.gas) * 125n) / 100n : 0n;
+        const gasStr = d.gas !== undefined && d.gas !== null ? String(d.gas) : "";
+        const relayGas = /^\d+$/.test(gasStr) ? (BigInt(gasStr) * 125n) / 100n : 0n;
         let gasLimit = relayGas > 600_000n ? relayGas : 600_000n;
         try {
           const est = BigInt(
@@ -455,12 +520,12 @@ export class EvmExecutor implements ChainExecutor {
           );
           gasLimit = (est * 125n) / 100n;
         } catch {
-          if (step.id === "approve") gasLimit = 65_000n;
+          if (stepId === "approve") gasLimit = 65_000n;
         }
         stepsOut.push({
-          stepId: step.id,
+          stepId,
           to: d.to,
-          value: d.value ?? "0",
+          value: valStr,
           data: d.data,
           nonce,
           gasLimit: gasLimit.toString(),
@@ -469,6 +534,9 @@ export class EvmExecutor implements ChainExecutor {
         });
         nonce += 1;
       }
+    }
+    if (stepsOut.length === 0) {
+      throw new Error(`Relay ${this.chain} sell quote returned zero executable transaction steps`);
     }
 
     const expectedOutWei = BigInt(q.details!.currencyOut!.amount);

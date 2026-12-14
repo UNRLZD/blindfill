@@ -55,6 +55,7 @@ export const EXPLORER_TX_URL: Readonly<Record<ChainId, string>> = {
 export interface SolverSecrets {
   readonly oneClickApiKey: string;
   readonly jupiterApiKey?: string;
+  readonly relayApiKey?: string;
   readonly heliusApiKey?: string;
   readonly codexApiKey?: string;
   readonly solverFarSeedHex: string;
@@ -147,6 +148,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
   const secrets: SolverSecrets = {
     oneClickApiKey: env.ONECLICK_API_KEY ?? "",
     jupiterApiKey: env.JUPITER_API_KEY,
+    relayApiKey: env.RELAY_API_KEY?.trim() || undefined,
     heliusApiKey: heliusKey,
     codexApiKey: env.CODEX_API_KEY?.trim() || undefined,
     solverFarSeedHex: env.SOLVER_FAR_SEED_HEX ?? "",
