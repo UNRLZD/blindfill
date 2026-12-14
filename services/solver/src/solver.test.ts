@@ -51,7 +51,7 @@ import { createSolverServer, isPlausibleSpotPrice, validateChainTokenAddress } f
 import { loadConfigFromEnv } from "./config.js";
 import { atomicWriteJson } from "./fs-atomic.js";
 import { OneClickFarTransport } from "./settlement/oneclick-far.js";
-import { NearExecutor } from "./executors/near.js";
+import { extractReceiptBalanceDelta, NearExecutor, redactRpcUrl } from "./executors/near.js";
 import { computeNearDelegateActionHash, deriveFarAccount, deriveFreshWallet, signNearDelegateAction } from "@unrlzd/blindfill";
 
 describe("@unrlzd/blindfill-solver", () => {
@@ -314,7 +314,7 @@ describe("@unrlzd/blindfill-solver", () => {
     }
   });
 
-  it("NearExecutor runs implicit init and storage_deposit strictly sequentially before swap with monotonic nonces", async () => {
+  it("NearExecutor runs storage_deposit sequentially before swap with monotonic nonces and defers IMPLICIT_INIT to background", async () => {
     const kp = KeyPair.fromRandom("ed25519");
     const floatId = "a".repeat(64);
     const recipientW = "b".repeat(64);
@@ -368,19 +368,19 @@ describe("@unrlzd/blindfill-solver", () => {
       if (body.method === "EXPERIMENTAL_tx_status") {
         const step = events.filter((e) => e.startsWith("send_tx:")).length;
         events.push(`verify:${step}`);
-        if (step === 2) storageRegistered = true;
-        if (step === 3) tokBalance = "40000000000000000000";
+        if (step === 1) storageRegistered = true;
+        if (step === 2) tokBalance = "40000000000000000000";
         return jsonResp({ status: { SuccessValue: "" }, receipts_outcome: [{ outcome: { status: { SuccessValue: "" } } }] });
       }
       throw new Error(`Unexpected RPC call: ${body.method}`);
     }) as typeof fetch;
 
+    const exec = new NearExecutor({
+      accountId: floatId,
+      privateKey: kp.toString(),
+      rpcs: ["https://rpc-a.invalid", "https://rpc-b.invalid"],
+    });
     try {
-      const exec = new NearExecutor({
-        accountId: floatId,
-        privateKey: kp.toString(),
-        rpcs: ["https://rpc-a.invalid", "https://rpc-b.invalid"],
-      });
       const res = await exec.executeBuy(
         {
           chain: "near",
@@ -403,14 +403,22 @@ describe("@unrlzd/blindfill-solver", () => {
         recipientW,
       );
       expect(res.deliveredAmount).toBe("40000000000000000000");
-      expect(res.additionalTxHashes).toHaveLength(2);
-      // Every tx MUST be confirmed sequentially on primary RPC (1-RPC fast finality) before next tx is sent!
+      expect(res.additionalTxHashes).toHaveLength(1);
+      // Buy critical path runs ONLY storage_deposit (101) -> swap (102); IMPLICIT_INIT is deferred!
+      expect(events).toEqual([
+        "send_tx:1", "verify:1",
+        "send_tx:2", "verify:2",
+      ]);
+
+      // Background IMPLICIT_INIT completes cleanly on nonce 103 when flushed
+      await exec.flushPendingInits();
       expect(events).toEqual([
         "send_tx:1", "verify:1",
         "send_tx:2", "verify:2",
         "send_tx:3", "verify:3",
       ]);
     } finally {
+      await exec.flushPendingInits();
       globalThis.fetch = origFetch;
     }
   });
@@ -4495,7 +4503,7 @@ describe("@unrlzd/blindfill-solver", () => {
     }
   });
 
-  it("NearExecutor runs pre-buy reads in parallel, confirms via EXECUTED_OPTIMISTIC without EXPERIMENTAL_tx_status, and pre-wraps a 2 NEAR wNEAR buffer", async () => {
+  it("NearExecutor runs pre-buy reads in parallel, confirms via EXECUTED_OPTIMISTIC without EXPERIMENTAL_tx_status or post-storage polling, and pre-wraps a 2 NEAR wNEAR buffer", async () => {
     const kp = KeyPair.fromRandom("ed25519");
     const floatId = "a".repeat(64);
     const recipientW = "c".repeat(64);
@@ -4509,7 +4517,7 @@ describe("@unrlzd/blindfill-solver", () => {
     let storageRegistered = false;
     let sendTxCalls = 0;
     let txStatusCalls = 0;
-    let optimisticPostStorageSeen = false;
+    let postStoragePolls = 0;
     let optimisticPostSwapSeen = false;
     const wrapTxBufs: Buffer[] = [];
 
@@ -4522,11 +4530,10 @@ describe("@unrlzd/blindfill-solver", () => {
       }
       if (body.method === "query") {
         const p = body.params;
-        // Track concurrency across the 3 initial pre-buy reads
+        // Track concurrency across the 2 initial pre-buy reads (wrap.near ft_balance_of + tokenOut storage_balance_of)
         const isInitialPreRead =
           sendTxCalls === 0 &&
           ((p.request_type === "call_function" && p.account_id === "wrap.near" && p.method_name === "ft_balance_of") ||
-            (p.request_type === "view_account" && p.account_id === recipientW) ||
             (p.request_type === "call_function" && p.method_name === "storage_balance_of" && p.account_id === "token.rhealab.near"));
         if (isInitialPreRead) {
           inFlightPreReads += 1;
@@ -4551,7 +4558,7 @@ describe("@unrlzd/blindfill-solver", () => {
             return jsonResp({ result: [...Buffer.from(JSON.stringify({ total: "1250000000000000000000" }))] });
           }
           if (p.method_name === "storage_balance_of") {
-            if (storageRegistered && p.finality === "optimistic") optimisticPostStorageSeen = true;
+            if (storageRegistered && sendTxCalls === 2) postStoragePolls += 1;
             return jsonResp({ result: [...Buffer.from(JSON.stringify(storageRegistered ? { total: "1250000000000000000000" } : null))] });
           }
           if (p.method_name === "ft_balance_of") {
@@ -4591,12 +4598,12 @@ describe("@unrlzd/blindfill-solver", () => {
       throw new Error(`Unexpected NEAR RPC: ${body.method}`);
     }) as typeof fetch;
 
+    const exec = new NearExecutor({
+      accountId: floatId,
+      privateKey: kp.toString(),
+      rpcs: ["https://near-fast.invalid", "https://near-bak.invalid"],
+    });
     try {
-      const exec = new NearExecutor({
-        accountId: floatId,
-        privateKey: kp.toString(),
-        rpcs: ["https://near-fast.invalid", "https://near-bak.invalid"],
-      });
       const quote = {
         chain: "near" as const,
         tokenOut: "token.rhealab.near",
@@ -4616,13 +4623,13 @@ describe("@unrlzd/blindfill-solver", () => {
         },
       };
 
-      // Buy #1: parallel pre-reads + wraps 2 NEAR buffer + storage_deposit + swap (0 EXPERIMENTAL_tx_status calls!)
+      // Buy #1: 2 parallel pre-reads + wraps 2 NEAR buffer + storage_deposit (0 post-storage polls!) + swap (0 EXPERIMENTAL_tx_status calls!)
       const b1 = await exec.executeBuy(quote, recipientW);
       expect(b1.deliveredAmount).toBe("40000000000000000000");
-      expect(maxConcurrentPreReads).toBe(3);
+      expect(maxConcurrentPreReads).toBe(2);
       expect(sendTxCalls).toBe(3);
       expect(txStatusCalls).toBe(0);
-      expect(optimisticPostStorageSeen).toBe(true);
+      expect(postStoragePolls).toBe(0);
       expect(optimisticPostSwapSeen).toBe(true);
 
       // Verify Borsh-encoded u128 deposit inside near_deposit tx is exact 2 NEAR buffer
@@ -4638,6 +4645,7 @@ describe("@unrlzd/blindfill-solver", () => {
       expect(sendTxCalls).toBe(4);
       expect(txStatusCalls).toBe(0);
     } finally {
+      await exec.flushPendingInits();
       globalThis.fetch = origFetch;
     }
   });
@@ -4851,12 +4859,12 @@ describe("@unrlzd/blindfill-solver", () => {
       throw new Error(`Unexpected NEAR RPC: ${body.method} (${u})`);
     }) as typeof fetch;
 
+    const exec = new NearExecutor({
+      accountId: floatId,
+      privateKey: kp.toString(),
+      rpcs: [primaryUrl, backupUrl],
+    });
     try {
-      const exec = new NearExecutor({
-        accountId: floatId,
-        privateKey: kp.toString(),
-        rpcs: [primaryUrl, backupUrl],
-      });
 
       // 1a) P0: quoteBuy rejects malicious contract returning storage_balance_bounds.min > 0.025 NEAR
       await expect(exec.quoteBuy("malicious-drain.near", 1, 300, 0)).rejects.toThrow(/storage_balance_bounds\.min/);
@@ -4919,6 +4927,7 @@ describe("@unrlzd/blindfill-solver", () => {
       await expect(exec.executeBuy(validQuote, recipientW)).rejects.toThrow(/NotEnoughBalance/);
       expect(verifyFinalityHits).toBe(hitsBefore);
     } finally {
+      await exec.flushPendingInits();
       globalThis.fetch = origFetch;
     }
   });
@@ -5874,7 +5883,7 @@ describe("@unrlzd/blindfill-solver", () => {
     }
   });
 
-  it("NearExecutor quoteBuy + executeBuy on rhea-dcl registers floatId storage, calls dclv2.ref-labs.near with hop-based gas, and delivers via ft_transfer", async () => {
+  it("NearExecutor quoteBuy + executeBuy on rhea-dcl batches recipientW + floatId storage into ONE tx, calls dclv2.ref-labs.near with hop-based gas, and delivers via ft_transfer", async () => {
     const kp = KeyPair.fromRandom("ed25519");
     const floatId = "d".repeat(64);
     const recipientW = "e".repeat(64);
@@ -5968,15 +5977,13 @@ describe("@unrlzd/blindfill-solver", () => {
         sentTxBuffers.push(raw);
         const step = sentTxBuffers.length;
         if (step === 1) {
-          // storage_deposit for recipientW
+          // Single batched tx registering BOTH recipientW and floatId storage on qtc
           wRegistered = true;
-        } else if (step === 2) {
-          // storage_deposit for floatId
           floatRegistered = true;
-        } else if (step === 3) {
+        } else if (step === 2) {
           // DCL swap on wrap.near -> dclv2.ref-labs.near -> credits floatId
           floatTokBal += 42_500_000_000n;
-        } else if (step === 4) {
+        } else if (step === 3) {
           // ft_transfer exact floatDelta from floatId -> recipientW
           floatTokBal -= 42_500_000_000n;
           wTokBal += 42_500_000_000n;
@@ -5990,26 +5997,30 @@ describe("@unrlzd/blindfill-solver", () => {
       throw new Error(`Unexpected DCL buy call: ${u} ${JSON.stringify(init?.body ?? "")}`);
     }) as typeof fetch;
 
+    const near = new NearExecutor({
+      accountId: floatId,
+      privateKey: kp.toString(),
+      rpcs: ["https://near-dcl-buy-a.invalid", "https://near-dcl-buy-b.invalid"],
+    });
     try {
-      const near = new NearExecutor({
-        accountId: floatId,
-        privateKey: kp.toString(),
-        rpcs: ["https://near-dcl-buy-a.invalid", "https://near-dcl-buy-b.invalid"],
-      });
-
       const quote = await near.quoteBuy(qtc, 1, 300, 0);
       expect(quote.rawContext).toMatchObject({ routeKind: "rhea-dcl", poolIds: twoHopPools });
 
       const res = await near.executeBuy(quote, recipientW);
       expect(storageCheckedFor).toContain(recipientW);
       expect(storageCheckedFor).toContain(floatId);
-      expect(sentTxBuffers).toHaveLength(4);
+      expect(sentTxBuffers).toHaveLength(3);
       expect(res.deliveredAmount).toBe("42500000000");
-      // additionalTxHashes includes recipientW storage, floatId storage, and DCL swap tx
-      expect(res.additionalTxHashes).toHaveLength(3);
+      // additionalTxHashes includes 1 batched storage tx + DCL swap tx
+      expect(res.additionalTxHashes).toHaveLength(2);
 
-      // Verify tx #3 (DCL swap) targets dclv2.ref-labs.near with exact Swap msg and 125 TGas (2-hop)
-      const swapTxBuf = sentTxBuffers[2]!;
+      // Verify tx #1 batches BOTH recipientW and floatId storage_deposit actions into ONE tx on qtc
+      const storageTxStr = sentTxBuffers[0]!.toString("utf8");
+      expect(storageTxStr).toContain(`"account_id":"${recipientW}"`);
+      expect(storageTxStr).toContain(`"account_id":"${floatId}"`);
+
+      // Verify tx #2 (DCL swap) targets dclv2.ref-labs.near with exact Swap msg and 125 TGas (2-hop)
+      const swapTxBuf = sentTxBuffers[1]!;
       expect(swapTxBuf.toString("utf8")).toContain("ft_transfer_call");
       const swapArgsOffset = swapTxBuf.indexOf(Buffer.from('{"receiver_id":"dclv2.ref-labs.near"'));
       expect(swapArgsOffset).toBeGreaterThan(4);
@@ -6032,15 +6043,16 @@ describe("@unrlzd/blindfill-solver", () => {
       expected2HopGas.writeBigUInt64LE(125n * 10n ** 12n);
       expect(swapTxBuf.includes(expected2HopGas)).toBe(true);
 
-      // Verify tx #4 (delivery) calls ft_transfer on qtc -> recipientW for exact floatDelta (42500000000) with 30 TGas
-      const deliveryTxStr = sentTxBuffers[3]!.toString("utf8");
+      // Verify tx #3 (delivery) calls ft_transfer on qtc -> recipientW for exact floatDelta (42500000000) with 30 TGas
+      const deliveryTxStr = sentTxBuffers[2]!.toString("utf8");
       expect(deliveryTxStr).toContain("ft_transfer");
       expect(deliveryTxStr).toContain(`"receiver_id":"${recipientW}"`);
       expect(deliveryTxStr).toContain('"amount":"42500000000"');
       const expectedTransferGas = Buffer.alloc(8);
       expectedTransferGas.writeBigUInt64LE(30n * 10n ** 12n);
-      expect(sentTxBuffers[3]!.includes(expectedTransferGas)).toBe(true);
+      expect(sentTxBuffers[2]!.includes(expectedTransferGas)).toBe(true);
     } finally {
+      await near.flushPendingInits();
       globalThis.fetch = origFetch;
     }
   });
@@ -6499,6 +6511,1117 @@ describe("@unrlzd/blindfill-solver", () => {
       expected30Tgas.writeBigUInt64LE(30n * 10n ** 12n);
       expect(refundTxBuf.includes(expected30Tgas)).toBe(true);
     } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("NearExecutor.prepareBuyStorage batches DCL storage into 1 tx, executeBuy skips redundant checks, and /v1/fill overlaps prepareBuyStorage with waitForFinality and handles failures/refunds", async () => {
+    const kp = KeyPair.fromRandom("ed25519");
+    const floatId = "a".repeat(64);
+    const recipientW = "b".repeat(64);
+    const qtc = "qtc.omft.near";
+    const usdc = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+    const dclPools = [`${usdc}|wrap.near|100`, `${usdc}|${qtc}|2000`];
+    const origFetch = globalThis.fetch;
+
+    let wrapBal = 0n;
+    let wRegistered = false;
+    let floatRegistered = false;
+    let postPrepStorageReads = 0;
+    let postPrepWrapReads = 0;
+    let trackingExecutePhase = false;
+    const sentTxPayloads: string[] = [];
+
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      if (body.method === "query") {
+        const p = body.params;
+        if (p.request_type === "view_account" && p.account_id === floatId) {
+          return ok({ amount: "10000000000000000000000000" });
+        }
+        if (p.request_type === "view_account" && p.account_id === recipientW) {
+          return ok({ amount: "2000000000000000000000" });
+        }
+        if (p.request_type === "view_access_key") {
+          return ok({ nonce: "100", block_hash: "11111111111111111111111111111111" });
+        }
+        if (p.request_type === "call_function") {
+          const decoded = JSON.parse(Buffer.from(String(p.args_base64), "base64").toString()) as { account_id?: string };
+          if (p.account_id === "wrap.near" && p.method_name === "ft_balance_of") {
+            if (trackingExecutePhase) postPrepWrapReads += 1;
+            return ok({ result: [...Buffer.from(JSON.stringify(wrapBal.toString()))] });
+          }
+          if (p.account_id === "wrap.near" && p.method_name === "storage_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify({ total: "1250000000000000000000" }))] });
+          }
+          if (p.account_id === qtc && p.method_name === "storage_balance_of") {
+            if (trackingExecutePhase) postPrepStorageReads += 1;
+            const reg = decoded.account_id === recipientW ? wRegistered : floatRegistered;
+            return ok({ result: [...Buffer.from(JSON.stringify(reg ? { total: "1250000000000000000000" } : null))] });
+          }
+          if (p.account_id === qtc && p.method_name === "ft_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify("0"))] });
+          }
+        }
+      }
+      if (body.method === "send_tx") {
+        const str = Buffer.from(String(body.params.signed_tx_base64), "base64").toString("utf8");
+        sentTxPayloads.push(str);
+        const step = sentTxPayloads.length;
+        if (step === 1) {
+          wrapBal = 2_000_000_000_000_000_000_000_000n;
+          return ok({
+            final_execution_status: "EXECUTED_OPTIMISTIC",
+            status: { SuccessValue: "" },
+            receipts_outcome: [{ outcome: { executor_id: "wrap.near", logs: [], status: { SuccessValue: "" } } }],
+          });
+        }
+        if (step === 2) {
+          wRegistered = true;
+          floatRegistered = true;
+          return ok({
+            final_execution_status: "EXECUTED_OPTIMISTIC",
+            status: { SuccessValue: "" },
+            receipts_outcome: [{ outcome: { executor_id: qtc, logs: [], status: { SuccessValue: "" } } }],
+          });
+        }
+        if (step === 3) {
+          return ok({
+            final_execution_status: "EXECUTED_OPTIMISTIC",
+            status: { SuccessValue: "" },
+            receipts_outcome: [
+              {
+                outcome: {
+                  executor_id: qtc,
+                  logs: [
+                    `EVENT_JSON:${JSON.stringify({
+                      standard: "nep141",
+                      version: "1.0.0",
+                      event: "ft_transfer",
+                      data: [{ old_owner_id: "dclv2.ref-labs.near", new_owner_id: floatId, amount: "42500000000" }],
+                    })}`,
+                  ],
+                  status: { SuccessValue: "" },
+                },
+              },
+            ],
+          });
+        }
+        if (step === 4) {
+          return ok({
+            final_execution_status: "EXECUTED_OPTIMISTIC",
+            status: { SuccessValue: "" },
+            receipts_outcome: [
+              {
+                outcome: {
+                  executor_id: qtc,
+                  logs: [
+                    `EVENT_JSON:${JSON.stringify({
+                      standard: "nep141",
+                      version: "1.0.0",
+                      event: "ft_transfer",
+                      data: [{ old_owner_id: floatId, new_owner_id: recipientW, amount: "42500000000" }],
+                    })}`,
+                  ],
+                  status: { SuccessValue: "" },
+                },
+              },
+            ],
+          });
+        }
+      }
+      throw new Error(`Unexpected prepareBuyStorage RPC: ${body.method}`);
+    }) as typeof fetch;
+
+    const nearExec = new NearExecutor({
+      accountId: floatId,
+      privateKey: kp.toString(),
+      rpcs: ["https://near-prep-a.invalid", "https://near-prep-b.invalid"],
+    });
+
+    try {
+      const dclQuote = {
+        chain: "near" as const,
+        tokenOut: qtc,
+        amountInNative: "500000000000000000000000",
+        amountInUsd: 1,
+        expectedOut: "42804024372",
+        minAmountOut: "41519903641",
+        expectedOutUsd: 0.99,
+        slippageBps: 300,
+        refundableOverhead: { nativeAmount: "15000000000000000000000", nativeSymbol: "NEAR", usdEstimate: 0.04, description: "" },
+        solverChainAddress: floatId,
+        rawContext: {
+          routeKind: "rhea-dcl" as const,
+          poolIds: dclPools,
+          tokenStorageMin: "1250000000000000000000",
+          amountInYocto: "500000000000000000000000",
+          nearUsdPrice: 2.0,
+        },
+      };
+
+      // Invalid recipientW is rejected in prepareBuyStorage
+      await expect(nearExec.prepareBuyStorage(dclQuote, "invalid/recipient")).rejects.toThrow(/Invalid NEAR recipient/);
+
+      // 1) prepareBuyStorage wraps wNEAR buffer (tx 1) and batches BOTH W + floatId storage_deposit into ONE tx (tx 2)
+      const prep = await nearExec.prepareBuyStorage(dclQuote, recipientW);
+      expect(prep).toEqual({
+        txHashes: [expect.any(String)],
+        recipientRegistered: true,
+        floatRegistered: true,
+        preWrapped: true,
+      });
+      expect(sentTxPayloads).toHaveLength(2);
+      expect(sentTxPayloads[1]).toContain(`"account_id":"${recipientW}"`);
+      expect(sentTxPayloads[1]).toContain(`"account_id":"${floatId}"`);
+
+      // 2) executeBuy with preparedStorage skips storage_balance_of and wrap.near reads/txs and seeds additionalTxHashes
+      trackingExecutePhase = true;
+      const bought = await nearExec.executeBuy(dclQuote, recipientW, prep);
+      expect(postPrepStorageReads).toBe(0);
+      expect(postPrepWrapReads).toBe(0);
+      expect(bought.deliveredAmount).toBe("42500000000");
+      expect(bought.additionalTxHashes).toHaveLength(2);
+      expect(bought.additionalTxHashes![0]).toBe(prep.txHashes[0]);
+    } finally {
+      await nearExec.flushPendingInits();
+      globalThis.fetch = origFetch;
+    }
+
+    // 3) Server /v1/fill overlaps prepareBuyStorage with settlement.waitForFinality(), handles finality failure cleanly, and refunds on fallback storage error
+    resetTokenCatalogCaches();
+    await getLiveTokenCatalog(undefined, async () => new Response("{}", { status: 503 }));
+
+    const userFar = deriveFarAccount(new Uint8Array(32).fill(0x21));
+    const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: "prep-test" });
+
+    let finalityMode: "success" | "failed" = "success";
+    let prepMode: "ok" | "slow_ok" | "throw_transient" = "ok";
+    let execStorageFail = false;
+    let inFlightParallel = 0;
+    let maxParallelOverlap = 0;
+    let prepCompletedBeforeResp = false;
+    let executeCalled = 0;
+    let refundCredited = 0;
+    let receivedPreparedArg: unknown = "unset";
+
+    const fakeQuote = {
+      chain: "near" as const,
+      tokenOut: "token.rhealab.near",
+      amountInNative: "355000000000000000000000",
+      amountInUsd: 1,
+      expectedOut: "40000000000",
+      minAmountOut: "38000000000",
+      expectedOutUsd: 0.99,
+      slippageBps: 300,
+      refundableOverhead: { nativeAmount: "15000000000000000000000", nativeSymbol: "NEAR", usdEstimate: 0.04, description: "" },
+      solverChainAddress: floatId,
+      rawContext: { routeKind: "rhea-v1", actions: [{ pool_id: 1 }], tokenStorageMin: "1250000000000000000000", amountInYocto: "355000000000000000000000", nearUsdPrice: 2.8 },
+    };
+
+    const ledger = new FloatLedger();
+    ledger.setChainFloat("near", 10_000_000_000_000_000_000_000_000n, 200_000_000_000_000_000_000_000n);
+    const demoGuard = new DemoGuard({ masterSecret: "s", inviteCodes: config.inviteCodes });
+    const sess = demoGuard.authenticateInvite("prep-test", userFar.account.accountId);
+
+    const { server } = createSolverServer({
+      config,
+      oneClickApiKey: "fake",
+      demoModeOnly: true,
+      settlement: {
+        mode: "oneclick-far-http",
+        getSolverFarId: () => "f".repeat(64),
+        preparePaymentForQuote: async (req) => {
+          const dep = `dep_${randomUuidLike()}`;
+          const payload = JSON.stringify({
+            signer_id: req.userFarId,
+            verifying_contract: "intents.far",
+            deadline: new Date(Date.now() + 600_000).toISOString(),
+            nonce: "nonce_1",
+            intents: [{ intent: "transfer", receiver_id: dep, tokens: { [req.assetId]: req.amount } }],
+          });
+          return { quoteId: dep, depositAddress: dep, unsignedPayload: payload, amountIn: req.amount };
+        },
+        submitUserPayment: async () => ({ intentId: "intent_1", ackMs: 5 }),
+        waitForFinality: async () => {
+          inFlightParallel += 1;
+          maxParallelOverlap = Math.max(maxParallelOverlap, inFlightParallel);
+          await new Promise((r) => setTimeout(r, 20));
+          inFlightParallel -= 1;
+          return {
+            intentId: "intent_1",
+            status: finalityMode === "success" ? "SUCCESS" : "FAILED",
+            settlementMs: 20,
+            amountIn: "1070000",
+            amountOut: "1070000",
+          };
+        },
+        creditUserPrivateBalance: async () => {
+          refundCredited += 1;
+          return { intentId: "ref_1", status: "SUCCESS", settlementMs: 5, amountIn: "1", amountOut: "1" };
+        },
+      },
+      ledger,
+      demoGuard,
+      executors: {
+        near: {
+          chain: "near",
+          getSolverAddress: () => floatId,
+          getFloatBalance: async () => 10_000_000_000_000_000_000_000_000n,
+          quoteBuy: async () => fakeQuote,
+          prepareBuyStorage: async () => {
+            inFlightParallel += 1;
+            maxParallelOverlap = Math.max(maxParallelOverlap, inFlightParallel);
+            prepCompletedBeforeResp = false;
+            try {
+              if (prepMode === "slow_ok") {
+                await new Promise((r) => setTimeout(r, 40));
+              } else {
+                await new Promise((r) => setTimeout(r, 20));
+              }
+              if (prepMode === "throw_transient") {
+                throw new Error("transient storage prep RPC error");
+              }
+              return { txHashes: ["storage_tx_prep_1"], recipientRegistered: true, floatRegistered: true, preWrapped: true };
+            } finally {
+              inFlightParallel -= 1;
+              prepCompletedBeforeResp = true;
+            }
+          },
+          executeBuy: async (_q, _recW, prepStorage) => {
+            executeCalled += 1;
+            receivedPreparedArg = prepStorage;
+            if (execStorageFail) {
+              throw new Error("NEAR token storage_deposit failed pre-broadcast");
+            }
+            return {
+              txHash: "swap_tx_1",
+              additionalTxHashes: [...(prepStorage?.txHashes ?? [])],
+              deliveredAmount: "40000000000",
+              explorerUrl: "https://nearblocks.io/txns/swap_tx_1",
+              chainMs: 10,
+              rpcChecks: [{ rpc: "https://near-a.invalid", ok: true }],
+            };
+          },
+          prepareSell: async () => {
+            throw new Error("unused");
+          },
+          submitSell: async () => {
+            throw new Error("unused");
+          },
+        },
+      },
+    });
+
+    let depCounter = 0;
+    function randomUuidLike() {
+      depCounter += 1;
+      return String(depCounter);
+    }
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      const hdrs = { "content-type": "application/json", "x-demo-token": sess.sessionToken };
+
+      const doFill = async () => {
+        const qRes = await fetch(`${base}/v1/quote`, {
+          method: "POST",
+          headers: hdrs,
+          body: JSON.stringify({ chain: "near", tokenIn: config.farUsdcAssetId, tokenOut: "token.rhealab.near", amountIn: "1000000", slippageBps: 300, userFarId: userFar.account.accountId }),
+        });
+        expect(qRes.status).toBe(200);
+        const q = (await qRes.json()) as { quoteId: string; depositAddress: string; unsignedPaymentPayload: string };
+        const signed = userFar.signRawPayload(q.unsignedPaymentPayload);
+        return fetch(`${base}/v1/fill`, {
+          method: "POST",
+          headers: hdrs,
+          body: JSON.stringify({ quoteId: q.quoteId, depositAddress: q.depositAddress, signedPaymentIntent: signed, recipientW }),
+        });
+      };
+
+      // (a) Parallel overlap + preparedStorage passed to executeBuy + additionalTxHashes preserved
+      const rOk = await doFill();
+      expect(rOk.status).toBe(200);
+      const okBody = (await rOk.json()) as { additionalTxHashes?: string[] };
+      expect(maxParallelOverlap).toBe(2);
+      expect(okBody.additionalTxHashes).toEqual(["storage_tx_prep_1"]);
+      expect(receivedPreparedArg).toEqual({
+        txHashes: ["storage_tx_prep_1"],
+        recipientRegistered: true,
+        floatRegistered: true,
+        preWrapped: true,
+      });
+
+      // (b) When waitForFinality returns FAILED while slow prepareBuyStorage is in flight -> awaits storagePrepPromise before returning 400 and NEVER calls executeBuy
+      finalityMode = "failed";
+      prepMode = "slow_ok";
+      const execBeforeFail = executeCalled;
+      const rFinFail = await doFill();
+      expect(rFinFail.status).toBe(400);
+      expect(prepCompletedBeforeResp).toBe(true);
+      expect(executeCalled).toBe(execBeforeFail);
+
+      // (c) When prepareBuyStorage throws transient error -> caught safely (returns undefined), executeBuy retries, and pre-broadcast storage failure refunds via creditUserPrivateBalance
+      finalityMode = "success";
+      prepMode = "throw_transient";
+      execStorageFail = true;
+      const rRefund = await doFill();
+      expect(rRefund.status).toBe(400);
+      expect(receivedPreparedArg).toBeUndefined();
+      expect(refundCredited).toBe(1);
+    } finally {
+      server.close();
+      resetTokenCatalogCaches();
+    }
+  });
+
+  it("NearExecutor defers IMPLICIT_INIT off buy path, deduplicates pendingInits, and lazily initializes W in prepareSell on UNKNOWN_ACCOUNT/UNKNOWN_ACCESS_KEY", async () => {
+    const floatKp = KeyPair.fromRandom("ed25519");
+    const floatId = "a".repeat(64);
+    const wNew = deriveFreshWallet(new Uint8Array(32).fill(0xaa), "near", 0);
+    const wExisting = deriveFreshWallet(new Uint8Array(32).fill(0xbb), "near", 1);
+    const wSellLazy = deriveFreshWallet(new Uint8Array(32).fill(0xcc), "near", 2);
+    const origFetch = globalThis.fetch;
+
+    let initTxCountNew = 0;
+    let initTxCountExisting = 0;
+    let initTxCountSellLazy = 0;
+    let wNewExists = false;
+    let wSellLazyExists = false;
+    let sellLazyKeyErrorMode: "UNKNOWN_ACCOUNT" | "UNKNOWN_ACCESS_KEY" = "UNKNOWN_ACCOUNT";
+    let routeFailMode = false;
+    let wTokenBal = "1000000";
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(JSON.stringify({ status: { nearUsd: 2.5 } }), { status: 200 });
+      }
+      if (u.startsWith("https://smartrouter.rhea.finance/findPath")) {
+        return new Response(JSON.stringify({ result_code: 0, result_data: { routes: [] } }), { status: 200 });
+      }
+      if (u.startsWith("https://router.intear.tech/route")) {
+        if (routeFailMode) return new Response(JSON.stringify([]), { status: 200 });
+        const innerArgs = Buffer.from(JSON.stringify({ receiver_id: "v2.ref-finance.near", msg: JSON.stringify({ actions: [{ pool_id: 1 }] }) })).toString("base64");
+        return new Response(
+          JSON.stringify([
+            {
+              dex_id: "Rhea",
+              estimated_amount: { amount_out: "200000000000000000000000" },
+              worst_case_amount: { amount_out: "190000000000000000000000" },
+              execution_instructions: [
+                {
+                  NearTransaction: {
+                    receiver_id: "token.rhealab.near",
+                    actions: [{ FunctionCall: { method_name: "ft_transfer_call", args: innerArgs } }],
+                  },
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+
+      if (body.method === "block") return ok({ header: { hash: "11111111111111111111111111111111", height: 228_300_000 } });
+      if (body.method === "query") {
+        const p = body.params;
+        if (p.request_type === "view_account") {
+          if (p.account_id === wNew.address && !wNewExists) {
+            return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { cause: { name: "UNKNOWN_ACCOUNT" } } }), { status: 200 });
+          }
+          return ok({ amount: "2000000000000000000000" });
+        }
+        if (p.request_type === "view_access_key") {
+          if (p.account_id === floatId) return ok({ nonce: "700", block_hash: "11111111111111111111111111111111" });
+          if (p.account_id === wNew.address) {
+            if (!wNewExists) {
+              return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { cause: { name: "UNKNOWN_ACCOUNT" } } }), { status: 200 });
+            }
+            return ok({ nonce: "1" });
+          }
+          if (p.account_id === wSellLazy.address && !wSellLazyExists) {
+            return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { cause: { name: sellLazyKeyErrorMode } } }), { status: 200 });
+          }
+          return ok({ nonce: "10" });
+        }
+        if (p.request_type === "call_function") {
+          if (p.account_id === "wrap.near" && p.method_name === "ft_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify("5000000000000000000000000"))] });
+          }
+          if (p.method_name === "storage_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify({ total: "1250000000000000000000" }))] });
+          }
+          if (p.method_name === "ft_balance_of") {
+            return ok({ result: [...Buffer.from(JSON.stringify(wTokenBal))] });
+          }
+        }
+      }
+      if (body.method === "send_tx") {
+        const raw = Buffer.from(String(body.params.signed_tx_base64), "base64").toString("utf8");
+        if (raw.includes(wNew.address) && !raw.includes("ft_transfer_call")) {
+          initTxCountNew += 1;
+          wNewExists = true;
+          return ok({ final_execution_status: "EXECUTED_OPTIMISTIC", status: { SuccessValue: "" }, receipts_outcome: [] });
+        }
+        if (raw.includes(wExisting.address) && !raw.includes("ft_transfer_call")) {
+          initTxCountExisting += 1;
+          return ok({ final_execution_status: "EXECUTED_OPTIMISTIC", status: { SuccessValue: "" }, receipts_outcome: [] });
+        }
+        if (raw.includes(wSellLazy.address) && !raw.includes("ft_transfer_call")) {
+          initTxCountSellLazy += 1;
+          wSellLazyExists = true;
+          return ok({ final_execution_status: "EXECUTED_OPTIMISTIC", status: { SuccessValue: "" }, receipts_outcome: [] });
+        }
+        const targetRec = raw.includes(wNew.address) ? wNew.address : wExisting.address;
+        return ok({
+          final_execution_status: "EXECUTED_OPTIMISTIC",
+          status: { SuccessValue: "" },
+          receipts_outcome: [
+            {
+              outcome: {
+                executor_id: "token.rhealab.near",
+                logs: [
+                  `EVENT_JSON:${JSON.stringify({
+                    standard: "nep141",
+                    version: "1.0.0",
+                    event: "ft_transfer",
+                    data: [{ old_owner_id: "v2.ref-finance.near", new_owner_id: targetRec, amount: "40000000000000000000" }],
+                  })}`,
+                ],
+                status: { SuccessValue: "" },
+              },
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected implicit init test call: ${u} ${JSON.stringify(init?.body ?? "")}`);
+    }) as typeof fetch;
+
+    const near = new NearExecutor({
+      accountId: floatId,
+      privateKey: floatKp.toString(),
+      rpcs: ["https://near-init-a.invalid", "https://near-init-b.invalid"],
+    });
+
+    try {
+      const buyQuote = {
+        chain: "near" as const,
+        tokenOut: "token.rhealab.near",
+        amountInNative: "355000000000000000000000",
+        amountInUsd: 1,
+        expectedOut: "40000000000000000000",
+        minAmountOut: "38000000000000000000",
+        expectedOutUsd: 0.99,
+        slippageBps: 150,
+        refundableOverhead: { nativeAmount: "15000000000000000000000", nativeSymbol: "NEAR", usdEstimate: 0.04, description: "" },
+        solverChainAddress: floatId,
+        rawContext: { actions: [{ pool_id: 1 }], tokenStorageMin: "1250000000000000000000", amountInYocto: "355000000000000000000000", nearUsdPrice: 2.8 },
+      };
+      const prepped = { txHashes: [] as string[], recipientRegistered: true, floatRegistered: true, preWrapped: true };
+
+      // 1) Two back-to-back executeBuy calls on same uninitialized W -> deduplicates pendingInits and awaits cleanly in prepareSell!
+      await near.executeBuy(buyQuote, wNew.address, prepped);
+      await near.executeBuy(buyQuote, wNew.address, prepped);
+      // prepareSell immediately after buy awaits pendingInits.get(wNew) so view_access_key sees initialized account without duplicate init
+      const prepAfterBuy = await near.prepareSell({
+        quoteId: "sq_after_buy",
+        tokenAddress: "token.rhealab.near",
+        amountIn: "500000",
+        walletAddressW: wNew.address,
+        walletPublicKeyW: wNew.publicKey,
+        slippageBps: 300,
+      });
+      expect(initTxCountNew).toBe(1);
+      expect(wNewExists).toBe(true);
+      expect(prepAfterBuy.signingPayload.kind === "near-delegate" && prepAfterBuy.signingPayload.nonce).toBe("2");
+
+      // 2) Already-existing W -> background ensureImplicitInit sends 0 IMPLICIT_INIT tx
+      await near.executeBuy(buyQuote, wExisting.address, prepped);
+      await near.flushPendingInits();
+      expect(initTxCountExisting).toBe(0);
+
+      // 3) Unfunded or unroutable prepareSell sends ZERO IMPLICIT_INIT tx
+      wTokenBal = "100";
+      await expect(
+        near.prepareSell({ quoteId: "sq_unfunded", tokenAddress: "token.rhealab.near", amountIn: "500000", walletAddressW: wSellLazy.address, walletPublicKeyW: wSellLazy.publicKey, slippageBps: 300 }),
+      ).rejects.toThrow(/Insufficient/);
+      expect(initTxCountSellLazy).toBe(0);
+
+      wTokenBal = "1000000";
+      routeFailMode = true;
+      await expect(
+        near.prepareSell({ quoteId: "sq_noroute", tokenAddress: "token.rhealab.near", amountIn: "500000", walletAddressW: wSellLazy.address, walletPublicKeyW: wSellLazy.publicKey, slippageBps: 300 }),
+      ).rejects.toThrow(/No Rhea route/);
+      expect(initTxCountSellLazy).toBe(0);
+
+      // 4) Funded + routable prepareSell with UNKNOWN_ACCESS_KEY lazily sends IMPLICIT_INIT and reads nonce
+      routeFailMode = false;
+      sellLazyKeyErrorMode = "UNKNOWN_ACCESS_KEY";
+      const lazyPrep = await near.prepareSell({
+        quoteId: "sq_lazy_ok",
+        tokenAddress: "token.rhealab.near",
+        amountIn: "500000",
+        walletAddressW: wSellLazy.address,
+        walletPublicKeyW: wSellLazy.publicKey,
+        slippageBps: 300,
+      });
+      expect(initTxCountSellLazy).toBe(1);
+      expect(wSellLazyExists).toBe(true);
+      expect(lazyPrep.signingPayload.kind === "near-delegate" && lazyPrep.signingPayload.nonce).toBe("11");
+    } finally {
+      await near.flushPendingInits();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("extractReceiptBalanceDelta parses EVENT_JSON & wrap.near Transfer logs strictly, skips post-tx ft_balance_of polling, and reuses ak.block_hash", async () => {
+    const tok = "token.rhealab.near";
+    const acct = "a".repeat(64);
+    const other = "b".repeat(64);
+
+    // 1) Unit tests for extractReceiptBalanceDelta
+    // ft_transfer (+incoming, -outgoing, self-transfer net 0n)
+    expect(
+      extractReceiptBalanceDelta(
+        [
+          {
+            outcome: {
+              executor_id: tok,
+              logs: [
+                `EVENT_JSON:${JSON.stringify({
+                  standard: "nep141",
+                  version: "1.0.0",
+                  event: "ft_transfer",
+                  data: [
+                    { old_owner_id: other, new_owner_id: acct, amount: "1000" },
+                    { old_owner_id: acct, new_owner_id: other, amount: "250" },
+                    { old_owner_id: acct, new_owner_id: acct, amount: "500" },
+                  ],
+                })}`,
+              ],
+              status: { SuccessValue: "" },
+            },
+          },
+        ],
+        tok,
+        acct,
+      ),
+    ).toBe(750n);
+
+    // ft_mint and ft_burn
+    expect(
+      extractReceiptBalanceDelta(
+        [
+          {
+            outcome: {
+              executor_id: tok,
+              logs: [
+                `EVENT_JSON:${JSON.stringify({ standard: "nep141", version: "1.0.0", event: "ft_mint", data: [{ owner_id: acct, amount: "900" }] })}`,
+                `EVENT_JSON:${JSON.stringify({ standard: "nep141", version: "1.0.0", event: "ft_burn", data: [{ owner_id: acct, amount: "100" }] })}`,
+              ],
+              status: { SuccessValue: "" },
+            },
+          },
+        ],
+        tok,
+        acct,
+      ),
+    ).toBe(800n);
+
+    // Rejects spoofed EVENT_JSON from unrelated executor_id and ignores failed receipts
+    expect(
+      extractReceiptBalanceDelta(
+        [
+          {
+            outcome: {
+              executor_id: "spoofed-evil.near",
+              logs: [`EVENT_JSON:${JSON.stringify({ standard: "nep141", event: "ft_transfer", data: [{ old_owner_id: other, new_owner_id: acct, amount: "999999" }] })}`],
+              status: { SuccessValue: "" },
+            },
+          },
+          {
+            outcome: {
+              executor_id: tok,
+              logs: [`EVENT_JSON:${JSON.stringify({ standard: "nep141", event: "ft_transfer", data: [{ old_owner_id: other, new_owner_id: acct, amount: "888888" }] })}`],
+              status: { Failure: { ActionError: "panic" } },
+            },
+          },
+        ],
+        tok,
+        acct,
+      ),
+    ).toBeNull();
+
+    // wrap.near plain-text Transfer log (strictly on executor_id === "wrap.near")
+    expect(
+      extractReceiptBalanceDelta(
+        [
+          { outcome: { executor_id: "other.near", logs: [`Transfer 9999 from ${other} to ${acct}`], status: { SuccessValue: "" } } },
+          { outcome: { executor_id: "wrap.near", logs: [`Transfer 500000000000000000000000 from v2.ref-finance.near to ${acct}`], status: { SuccessValue: "" } } },
+        ],
+        "wrap.near",
+        acct,
+      ),
+    ).toBe(500000000000000000000000n);
+
+    // 2) End-to-end V1 buy + V1 sell with EVENT_JSON + wrap.near Transfer + ak.block_hash -> ZERO block RPC calls and ZERO post-tx ft_balance_of calls!
+    const floatKp = KeyPair.fromRandom("ed25519");
+    const wWallet = deriveFreshWallet(new Uint8Array(32).fill(0x56), "near", 0);
+    const floatId = "f".repeat(64);
+    const origFetch = globalThis.fetch;
+
+    let buyBlockCalls = 0;
+    let postTxBalCalls = 0;
+    let phase: "buy_pre" | "buy_post" | "sell_pre" | "sell_post" = "buy_pre";
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") return new Response(JSON.stringify({ status: { nearUsd: 2.0 } }), { status: 200 });
+      if (u.startsWith("https://smartrouter.rhea.finance/findPath")) return new Response(JSON.stringify({ result_code: 0, result_data: { routes: [] } }), { status: 200 });
+      if (u.startsWith("https://router.intear.tech/route")) {
+        const innerArgs = Buffer.from(JSON.stringify({ receiver_id: "v2.ref-finance.near", msg: JSON.stringify({ actions: [{ pool_id: 1 }] }) })).toString("base64");
+        return new Response(
+          JSON.stringify([
+            {
+              dex_id: "Rhea",
+              estimated_amount: { amount_out: "500000000000000000000000" },
+              worst_case_amount: { amount_out: "485000000000000000000000" },
+              execution_instructions: [{ NearTransaction: { receiver_id: tok, actions: [{ FunctionCall: { method_name: "ft_transfer_call", args: innerArgs } }] } }],
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      if (body.method === "block") {
+        if (phase === "buy_pre" || phase === "buy_post") buyBlockCalls += 1;
+        return ok({ header: { hash: "11111111111111111111111111111111", height: 228_300_000 } });
+      }
+      if (body.method === "query") {
+        const p = body.params;
+        if (p.request_type === "view_account") return ok({ amount: "5000000000000000000000000" });
+        if (p.request_type === "view_access_key") {
+          return ok({ nonce: "80", block_hash: "11111111111111111111111111111111" });
+        }
+        if (p.request_type === "call_function" && p.method_name === "ft_balance_of") {
+          if (phase === "buy_post" || phase === "sell_post") postTxBalCalls += 1;
+          return ok({ result: [...Buffer.from(JSON.stringify("100000000000000000000"))] });
+        }
+      }
+      if (body.method === "send_tx") {
+        if (phase === "buy_pre") {
+          phase = "buy_post";
+          return ok({
+            final_execution_status: "EXECUTED_OPTIMISTIC",
+            status: { SuccessValue: "" },
+            receipts_outcome: [
+              {
+                outcome: {
+                  executor_id: tok,
+                  logs: [`EVENT_JSON:${JSON.stringify({ standard: "nep141", version: "1.0.0", event: "ft_transfer", data: [{ old_owner_id: "v2.ref-finance.near", new_owner_id: wWallet.address, amount: "41234567890" }] })}`],
+                  status: { SuccessValue: "" },
+                },
+              },
+            ],
+          });
+        }
+        phase = "sell_post";
+        return ok({
+          final_execution_status: "EXECUTED_OPTIMISTIC",
+          status: { SuccessValue: "" },
+          receipts_outcome: [
+            {
+              outcome: {
+                executor_id: "wrap.near",
+                logs: [`Transfer 498000000000000000000000 from v2.ref-finance.near to ${floatId}`],
+                status: { SuccessValue: "" },
+              },
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected receipt delta test RPC: ${body.method}`);
+    }) as typeof fetch;
+
+    const near = new NearExecutor({
+      accountId: floatId,
+      privateKey: floatKp.toString(),
+      rpcs: ["https://near-log-a.invalid", "https://near-log-b.invalid"],
+    });
+    try {
+      const bought = await near.executeBuy(
+        {
+          chain: "near",
+          tokenOut: tok,
+          amountInNative: "355000000000000000000000",
+          amountInUsd: 1,
+          expectedOut: "41234567890",
+          minAmountOut: "38000000000",
+          expectedOutUsd: 0.99,
+          slippageBps: 150,
+          refundableOverhead: { nativeAmount: "15000000000000000000000", nativeSymbol: "NEAR", usdEstimate: 0.04, description: "" },
+          solverChainAddress: floatId,
+          rawContext: { actions: [{ pool_id: 1 }], tokenStorageMin: "1250000000000000000000", amountInYocto: "355000000000000000000000", nearUsdPrice: 2.0 },
+        },
+        wWallet.address,
+        { txHashes: [], recipientRegistered: true, floatRegistered: true, preWrapped: true },
+      );
+      expect(bought.deliveredAmount).toBe("41234567890");
+      expect(buyBlockCalls).toBe(0);
+
+      phase = "sell_pre";
+      const prep = await near.prepareSell({
+        quoteId: "sq_log_1",
+        tokenAddress: tok,
+        amountIn: "41234567890",
+        walletAddressW: wWallet.address,
+        walletPublicKeyW: wWallet.publicKey,
+        slippageBps: 300,
+      });
+      if (prep.signingPayload.kind !== "near-delegate") throw new Error("unexpected");
+      const sig = signNearDelegateAction(
+        {
+          senderId: wWallet.address,
+          publicKey: wWallet.publicKey,
+          nonce: BigInt(prep.signingPayload.nonce),
+          maxBlockHeight: BigInt(prep.signingPayload.maxBlockHeight),
+          receiverId: prep.signingPayload.receiverId,
+          actions: prep.signingPayload.actions.map((a) => ({ methodName: a.methodName, argsJson: a.argsJson, gas: BigInt(a.gas), deposit: BigInt(a.deposit) })),
+        },
+        wWallet.privateKey,
+      );
+      const sold = await near.submitSell({
+        quoteId: "sq_log_1",
+        chain: "near",
+        walletAddressW: wWallet.address,
+        userFarId: "a".repeat(64),
+        signedPayload: { kind: "near-delegate", delegateActionBase64: sig.delegateActionBase64, signature: sig.signature },
+      });
+      expect(sold.proceedsNative).toBe("498000000000000000000000");
+      expect(postTxBalCalls).toBe(0);
+    } finally {
+      await near.flushPendingInits();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("NearExecutor quoteRheaRoute applies 1200ms soft cutoff when 1 source succeeds, waits up to 2500ms for DCL-only tokens, and runs storage_balance_bounds in parallel", async () => {
+    vi.useFakeTimers();
+    const kp = KeyPair.fromRandom("ed25519");
+    const floatId = "c".repeat(64);
+    const qtc = "qtc.omft.near";
+    const usdc = "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+    const dclPools = [`${usdc}|wrap.near|100`, `${usdc}|${qtc}|2000`];
+    const origFetch = globalThis.fetch;
+
+    type CutoffMode = "sr_fast_intear_slow" | "intear_fast_sr_slow" | "dcl_only_sr_null_intear_1800ms";
+    let mode: CutoffMode = "sr_fast_intear_slow";
+    let lastSrSignal: AbortSignal | undefined;
+    let lastIntearSignal: AbortSignal | undefined;
+    let inFlightQuoteAndBounds = 0;
+    let maxConcurrentQuoteAndBounds = 0;
+
+    const delayedAbortable = (ms: number, signal: AbortSignal | undefined, build: () => Response) =>
+      new Promise<Response>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException("Aborted", "AbortError"));
+          return;
+        }
+        const t = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(build());
+        }, ms);
+        const onAbort = () => {
+          clearTimeout(t);
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u === "https://api.unrealized.trade/healthz") {
+        return new Response(JSON.stringify({ status: { nearUsd: 2.0 } }), { status: 200 });
+      }
+      if (u.startsWith("https://smartrouter.rhea.finance/findPath")) {
+        lastSrSignal = init?.signal ?? undefined;
+        inFlightQuoteAndBounds += 1;
+        maxConcurrentQuoteAndBounds = Math.max(maxConcurrentQuoteAndBounds, inFlightQuoteAndBounds);
+        const amtIn = new URL(u).searchParams.get("amountIn") ?? "500000000000000000000000";
+        const delayMs = mode === "intear_fast_sr_slow" ? 4_000 : 10;
+        try {
+          return await delayedAbortable(delayMs, lastSrSignal, () => {
+            if (mode === "dcl_only_sr_null_intear_1800ms") {
+              return new Response(JSON.stringify({ result_code: 0, result_data: { routes: [], amount_out: "0" } }), { status: 200 });
+            }
+            return new Response(
+              JSON.stringify({
+                result_code: 0,
+                result_data: {
+                  routes: [{ pools: [{ pool_id: "6458", token_in: "wrap.near", token_out: qtc, amount_in: amtIn, min_amount_out: "97000" }], amount_in: amtIn, min_amount_out: "97000" }],
+                  contract_in: "wrap.near",
+                  contract_out: qtc,
+                  amount_in: amtIn,
+                  amount_out: "100000",
+                },
+              }),
+              { status: 200 },
+            );
+          });
+        } finally {
+          inFlightQuoteAndBounds -= 1;
+        }
+      }
+      if (u.startsWith("https://router.intear.tech/route")) {
+        lastIntearSignal = init?.signal ?? undefined;
+        const delayMs = mode === "sr_fast_intear_slow" ? 4_000 : mode === "dcl_only_sr_null_intear_1800ms" ? 1_800 : 10;
+        return delayedAbortable(delayMs, lastIntearSignal, () => {
+          const dclArgs = Buffer.from(
+            JSON.stringify({ receiver_id: "dclv2.ref-labs.near", amount: "500000000000000000000000", msg: JSON.stringify({ Swap: { pool_ids: dclPools, output_token: qtc, min_output_amount: "41500000000", skip_unwrap_near: true } }) }),
+          ).toString("base64");
+          return new Response(
+            JSON.stringify([
+              {
+                dex_id: "RheaDcl",
+                estimated_amount: { amount_out: "42800000000" },
+                worst_case_amount: { amount_out: "41500000000" },
+                execution_instructions: [{ NearTransaction: { receiver_id: "wrap.near", actions: [{ FunctionCall: { method_name: "ft_transfer_call", args: dclArgs } }] } }],
+              },
+            ]),
+            { status: 200 },
+          );
+        });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      if (body.method === "query" && body.params.method_name === "storage_balance_bounds") {
+        inFlightQuoteAndBounds += 1;
+        maxConcurrentQuoteAndBounds = Math.max(maxConcurrentQuoteAndBounds, inFlightQuoteAndBounds);
+        await new Promise((r) => setTimeout(r, 15));
+        inFlightQuoteAndBounds -= 1;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { result: [...Buffer.from(JSON.stringify({ min: "1250000000000000000000" }))] } }), { status: 200 });
+      }
+      throw new Error(`Unexpected cutoff test fetch: ${u}`);
+    }) as typeof fetch;
+
+    const near = new NearExecutor({
+      accountId: floatId,
+      privateKey: kp.toString(),
+      rpcs: ["https://near-cut-a.invalid", "https://near-cut-b.invalid"],
+    });
+
+    try {
+      // 1) SmartRouter fast (10ms), Intear slow (4000ms) -> soft cutoff at 1200ms aborts Intear & returns V1 + runs storage_balance_bounds in parallel!
+      mode = "sr_fast_intear_slow";
+      const p1 = near.quoteBuy(qtc, 1, 300, 0);
+      await vi.advanceTimersByTimeAsync(1250);
+      const q1 = await p1;
+      expect(q1.expectedOut).toBe("100000");
+      expect(q1.rawContext).toMatchObject({ routeKind: "rhea-v1" });
+      expect(lastIntearSignal?.aborted).toBe(true);
+      expect(maxConcurrentQuoteAndBounds).toBe(2);
+
+      // 2) Intear fast (10ms), SmartRouter slow (4000ms) -> soft cutoff at 1200ms aborts SmartRouter & returns DCL!
+      mode = "intear_fast_sr_slow";
+      const p2 = near.quoteBuy(qtc, 1, 300, 0);
+      await vi.advanceTimersByTimeAsync(1250);
+      const q2 = await p2;
+      expect(q2.expectedOut).toBe("42800000000");
+      expect(q2.rawContext).toMatchObject({ routeKind: "rhea-dcl" });
+      expect(lastSrSignal?.aborted).toBe(true);
+
+      // 3) DCL-only token: SmartRouter returns null at 10ms, Intear resolves at 1800ms -> does NOT cut off at 1200ms, waits until 1800ms & returns RheaDcl!
+      mode = "dcl_only_sr_null_intear_1800ms";
+      let resolvedEarly = false;
+      const p3 = near.quoteBuy(qtc, 1, 300, 0).then((res) => {
+        resolvedEarly = true;
+        return res;
+      });
+      await vi.advanceTimersByTimeAsync(1250);
+      expect(resolvedEarly).toBe(false);
+      expect(lastIntearSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(600);
+      const q3 = await p3;
+      expect(q3.expectedOut).toBe("42800000000");
+      expect(q3.rawContext).toMatchObject({ routeKind: "rhea-dcl", poolIds: dclPools });
+    } finally {
+      vi.useRealTimers();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("redactRpcUrl strips ?apiKey and credentials from errors & rpcChecks, config trims empty NEAR_RPC envs, and /v1/rpc-proxy never leaks target query params", async () => {
+    // 1) Unit checks for redactRpcUrl & config trimming
+    expect(redactRpcUrl("https://rpc.mainnet.fastnear.com/?apiKey=SECRET_KEY_123")).toBe("https://rpc.mainnet.fastnear.com/");
+    expect(redactRpcUrl("https://rpc.mainnet.fastnear.com?apiKey=SECRET_KEY_123")).toBe("https://rpc.mainnet.fastnear.com");
+    expect(redactRpcUrl("https://user:pass@near.drpc.org:8443/v1?apiKey=ABC#frag")).toBe("https://near.drpc.org:8443/v1");
+    expect(redactRpcUrl("https://near-primary.invalid")).toBe("https://near-primary.invalid");
+
+    const { config: trimmedCfg } = loadConfigFromEnv({ NEAR_RPC_1: "   ", NEAR_RPC_2: "" });
+    expect(trimmedCfg.nearRpcs).toEqual(["https://free.rpc.fastnear.com", "https://near.drpc.org"]);
+
+    const { config: secretCfg } = loadConfigFromEnv({
+      BLINDFILL_INVITE_CODES: "sec-test",
+      NEAR_RPC_1: "  https://rpc.mainnet.fastnear.com/?apiKey=FN_SECRET_KEY_999  ",
+      NEAR_RPC_2: "https://user:pass@near.drpc.org/v1?apiKey=DRPC_SECRET_888",
+    });
+    expect(secretCfg.nearRpcs).toEqual([
+      "https://rpc.mainnet.fastnear.com/?apiKey=FN_SECRET_KEY_999",
+      "https://user:pass@near.drpc.org/v1?apiKey=DRPC_SECRET_888",
+    ]);
+
+    // 2) NearExecutor redacts rpcChecks and thrown Errors / BroadcastError
+    const kp = KeyPair.fromRandom("ed25519");
+    const floatId = "a".repeat(64);
+    const recipientW = "b".repeat(64);
+    const origFetch = globalThis.fetch;
+    let sendMode: "ok" | "reject" | "network_throw" | "backup_failover" = "ok";
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u.startsWith("http://127.0.0.1:")) return origFetch(input as string, init);
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: Record<string, unknown> };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      if (body.method === "query") {
+        const p = body.params;
+        if (p.request_type === "view_account") return ok({ amount: "5000000000000000000000000" });
+        if (p.request_type === "view_access_key") return ok({ nonce: "10", block_hash: "11111111111111111111111111111111" });
+        if (p.request_type === "call_function" && p.method_name === "ft_balance_of") return ok({ result: [...Buffer.from(JSON.stringify("5000000000000000000000000"))] });
+      }
+      if (body.method === "send_tx") {
+        if (sendMode === "reject") {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: 1, error: { name: "HANDLER_ERROR", cause: { name: "INVALID_TRANSACTION" }, data: { TxExecutionError: { InvalidTxError: "InvalidNonce" } } } }),
+            { status: 200 },
+          );
+        }
+        if (sendMode === "network_throw") {
+          throw new Error(`connect ECONNREFUSED ${u}`);
+        }
+        if (sendMode === "backup_failover" && u.includes("fastnear.com")) {
+          return new Response("Bad Gateway", { status: 502 });
+        }
+        return ok({
+          final_execution_status: "EXECUTED_OPTIMISTIC",
+          status: { SuccessValue: "" },
+          receipts_outcome: [
+            {
+              outcome: {
+                executor_id: "token.rhealab.near",
+                logs: [`EVENT_JSON:${JSON.stringify({ standard: "nep141", version: "1.0.0", event: "ft_transfer", data: [{ old_owner_id: "v2.ref-finance.near", new_owner_id: recipientW, amount: "40000000000" }] })}`],
+                status: { SuccessValue: "" },
+              },
+            },
+          ],
+        });
+      }
+      if (body.method === "EXPERIMENTAL_tx_status") {
+        return ok({ status: { Failure: { ActionError: "rejected" } }, receipts_outcome: [] });
+      }
+      throw new Error(`Unexpected secret test fetch: ${u}`);
+    }) as typeof fetch;
+
+    const near = new NearExecutor({
+      accountId: floatId,
+      privateKey: kp.toString(),
+      rpcs: secretCfg.nearRpcs,
+    });
+    const quote = {
+      chain: "near" as const,
+      tokenOut: "token.rhealab.near",
+      amountInNative: "355000000000000000000000",
+      amountInUsd: 1,
+      expectedOut: "40000000000",
+      minAmountOut: "38000000000",
+      expectedOutUsd: 0.99,
+      slippageBps: 150,
+      refundableOverhead: { nativeAmount: "15000000000000000000000", nativeSymbol: "NEAR", usdEstimate: 0.04, description: "" },
+      solverChainAddress: floatId,
+      rawContext: { actions: [{ pool_id: 1 }], tokenStorageMin: "1250000000000000000000", amountInYocto: "355000000000000000000000", nearUsdPrice: 2.0 },
+    };
+    const prepped = { txHashes: [] as string[], recipientRegistered: true, floatRegistered: true, preWrapped: true };
+
+    try {
+      const res = await near.executeBuy(quote, recipientW, prepped);
+      expect(res.rpcChecks).toEqual([{ rpc: "https://rpc.mainnet.fastnear.com/", ok: true }]);
+      expect(JSON.stringify(res)).not.toContain("FN_SECRET_KEY_999");
+
+      sendMode = "backup_failover";
+      const resBackup = await near.executeBuy(quote, recipientW, prepped);
+      expect(resBackup.rpcChecks).toEqual([{ rpc: "https://near.drpc.org/v1", ok: true }]);
+      expect(JSON.stringify(resBackup)).not.toContain("DRPC_SECRET_888");
+      expect(JSON.stringify(resBackup)).not.toContain("user:pass");
+
+      sendMode = "reject";
+      await expect(near.executeBuy(quote, recipientW, prepped)).rejects.toSatisfy((err: Error) => {
+        expect(err.message).toContain("https://rpc.mainnet.fastnear.com/");
+        expect(err.message).not.toContain("FN_SECRET_KEY_999");
+        return true;
+      });
+
+      sendMode = "network_throw";
+      await expect(near.executeBuy(quote, recipientW, prepped)).rejects.toSatisfy((err: Error) => {
+        expect(err.message).not.toContain("FN_SECRET_KEY_999");
+        expect(err.message).not.toContain("DRPC_SECRET_888");
+        expect(err.message).not.toContain("user:pass");
+        return true;
+      });
+    } finally {
+      await near.flushPendingInits();
+      globalThis.fetch = origFetch;
+    }
+
+    // 3) Server /v1/rpc-proxy/near never leaks target URL query params on upstream HTTP error or fetch throw
+    let proxyUpstreamMode: "http_500" | "fetch_throw" = "http_500";
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u.startsWith("http://127.0.0.1:")) return origFetch(input as string, init);
+      if (proxyUpstreamMode === "http_500") {
+        return new Response(`Internal error calling ${u}`, { status: 500 });
+      }
+      throw new Error(`ECONNREFUSED ${u}`);
+    }) as typeof fetch;
+
+    const { server } = createSolverServer({
+      config: secretCfg,
+      oneClickApiKey: "fake",
+      demoModeOnly: true,
+      settlement: {
+        mode: "oneclick-far-http",
+        getSolverFarId: () => "a".repeat(64),
+        submitUserPayment: async () => ({ intentId: "i1", ackMs: 10 }),
+        waitForFinality: async () => ({ intentId: "i1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+        creditUserPrivateBalance: async () => ({ intentId: "c1", status: "SUCCESS", settlementMs: 10, amountIn: "1", amountOut: "1" }),
+      },
+      ledger: new FloatLedger(),
+      demoGuard: new DemoGuard({ masterSecret: "s", inviteCodes: secretCfg.inviteCodes }),
+      executors: {},
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      for (const modeChoice of ["http_500", "fetch_throw"] as const) {
+        proxyUpstreamMode = modeChoice;
+        const r = await origFetch(`${base}/v1/rpc-proxy/near`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "query", params: {} }),
+        });
+        expect(r.status).toBe(502);
+        const txt = await r.text();
+        expect(txt).not.toContain("FN_SECRET_KEY_999");
+        expect(txt).not.toContain("apiKey");
+      }
+    } finally {
+      server.close();
       globalThis.fetch = origFetch;
     }
   });

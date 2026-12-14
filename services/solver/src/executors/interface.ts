@@ -46,12 +46,20 @@ export interface ExecutedSellResult {
   readonly rpcChecks: readonly { readonly rpc: string; readonly ok: boolean }[];
 }
 
+export interface PreparedBuyStorage {
+  readonly txHashes: readonly string[];
+  readonly recipientRegistered: boolean;
+  readonly floatRegistered: boolean;
+  readonly preWrapped: boolean;
+}
+
 export interface ChainExecutor {
   readonly chain: ChainId;
   getSolverAddress(): string;
   getFloatBalance(): Promise<bigint>;
   quoteBuy(tokenAddress: string, usdAmount: number, slippageBps: number, tokenUsdPrice: number): Promise<BuyQuoteResult>;
-  executeBuy(quote: BuyQuoteResult, recipientW: string): Promise<ExecutedBuyResult>;
+  prepareBuyStorage?(quote: BuyQuoteResult, recipientW: string): Promise<PreparedBuyStorage>;
+  executeBuy(quote: BuyQuoteResult, recipientW: string, preparedStorage?: PreparedBuyStorage): Promise<ExecutedBuyResult>;
   prepareSell(req: {
     readonly quoteId: string;
     readonly tokenAddress: string;

@@ -47,6 +47,8 @@ services:
       DEMO_MAX_SWAPS_PER_HOUR: ${DEMO_MAX_SWAPS_PER_HOUR:-30}
       NEAR_FLOAT_ACCOUNT_ID: ${NEAR_FLOAT_ACCOUNT_ID:-}
       NEAR_FLOAT_PRIVATE_KEY: ${NEAR_FLOAT_PRIVATE_KEY:-}
+      NEAR_RPC_1: ${NEAR_RPC_1:-https://free.rpc.fastnear.com}
+      NEAR_RPC_2: ${NEAR_RPC_2:-https://near.drpc.org}
       SOL_FLOAT_JSON: ${SOL_FLOAT_JSON:-}
       BASE_FLOAT_HEX: ${BASE_FLOAT_HEX:-}
       HOOD_FLOAT_HEX: ${HOOD_FLOAT_HEX:-}

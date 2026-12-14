@@ -29,7 +29,8 @@ import {
 } from "./candles.js";
 import { CHAIN_DEFAULTS, type SolverConfig } from "./config.js";
 import { DemoGuard } from "./demo-guard.js";
-import { BroadcastError, type BuyQuoteResult, type ChainExecutor } from "./executors/interface.js";
+import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type PreparedBuyStorage } from "./executors/interface.js";
+import { redactRpcUrl } from "./executors/near.js";
 import { AsyncKeyedMutex } from "./fs-atomic.js";
 import { FloatLedger } from "./ledger/float-ledger.js";
 import { fetchFreeLivePriceUsd, fetchTokenInsights } from "./insights.js";
@@ -37,7 +38,7 @@ import { fetchProxiedLogo, validateLogoUrlSyntax } from "./logo-proxy.js";
 import { fetchRebalanceQuotes } from "./rebalancer/loop.js";
 import type { AutoRebalancerStatus } from "./rebalancer/auto-rebalancer.js";
 import { OneClickFarTransport, type JournalObligation } from "./settlement/oneclick-far.js";
-import type { SettlementTransport } from "./settlement/interface.js";
+import type { FinalizedPayment, SettlementTransport } from "./settlement/interface.js";
 import { DstackAttestationProvider, type AttestationRequestParams } from "./tee/dstack.js";
 import { getLiveTokenCatalog, resolveVerifiedCatalogToken, type CatalogToken } from "./tokens.js";
 
@@ -249,6 +250,16 @@ function isValidAdminToken(req: IncomingMessage, founderAdminToken: string | und
   const givenBuf = Buffer.from(tokenHeader, "utf8");
   const expectedBuf = Buffer.from(founderAdminToken, "utf8");
   return givenBuf.length === expectedBuf.length && timingSafeEqual(givenBuf, expectedBuf);
+}
+
+function redactErrorText(err: unknown, targetUrl?: string): string {
+  let msg = err instanceof Error ? err.message : String(err);
+  if (targetUrl && msg.includes(targetUrl)) {
+    msg = msg.split(targetUrl).join(redactRpcUrl(targetUrl));
+  }
+  return msg
+    .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1")
+    .replace(/([?&](?:api[-_]?key|apikey|key|token|secret)=)[^&\s)'"]+/gi, "$1[REDACTED]");
 }
 
 function logEvent(level: number, msg: string, fields: Record<string, unknown> = {}): void {
@@ -825,12 +836,32 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           sendJson(res, 403, { error: `RPC proxy only permits read methods (${method} blocked)` }, cors);
           return;
         }
-        const r = await fetch(target, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(10_000),
-        });
+        let r: Response;
+        try {
+          r = await fetch(target, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(10_000),
+          });
+        } catch (err) {
+          logEvent(40, "rpc-proxy upstream error", {
+            chain,
+            target: redactRpcUrl(target),
+            err: redactErrorText(err, target),
+          });
+          sendJson(res, 502, { error: `Upstream ${chain} RPC error` }, cors);
+          return;
+        }
+        if (!r.ok) {
+          logEvent(40, "rpc-proxy upstream status", {
+            chain,
+            target: redactRpcUrl(target),
+            status: r.status,
+          });
+          sendJson(res, 502, { error: `Upstream ${chain} RPC error (HTTP ${r.status})` }, cors);
+          return;
+        }
         const txt = await r.text();
         res.writeHead(r.status, {
           "content-type": "application/json",
@@ -994,19 +1025,43 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             detail: `0 public NEAR txs · $0.000 fee · intent ${sub.intentId.slice(0, 12)}…`,
           });
 
+          const ex = executors[stored.response.chain]!;
+          let storagePrepErr: Error | undefined;
+          const storagePrepPromise: Promise<PreparedBuyStorage | undefined> = ex?.prepareBuyStorage
+            ? chainMutex
+                .runExclusive(stored.response.chain, () => ex.prepareBuyStorage!(stored.buyQuote, body.recipientW))
+                .catch((err) => {
+                  storagePrepErr = err instanceof Error ? err : new Error(String(err));
+                  logEvent(40, "prepareBuyStorage skipped", {
+                    chain: stored.response.chain,
+                    err: redactErrorText(storagePrepErr),
+                  });
+                  return undefined;
+                })
+            : Promise.resolve(undefined);
+
           // Strict intents.far finality before executing destination-chain buy
-          const fin = await settlement.waitForFinality(sub.intentId, depositAddress, {
-            timeoutMs: 45_000,
-            allowOptimisticDemoAck: false,
-          });
+          let fin: FinalizedPayment;
+          try {
+            fin = await settlement.waitForFinality(sub.intentId, depositAddress, {
+              timeoutMs: 45_000,
+              allowOptimisticDemoAck: false,
+            });
+          } catch (finErr) {
+            await storagePrepPromise;
+            throw finErr;
+          }
           if (fin.status === "REFUNDED" || fin.status === "FAILED") {
+            await storagePrepPromise;
             settlement.clearObligation?.(depositAddress);
             throw new Error(`intents.far settlement ended ${fin.status}`);
           }
           if (fin.status !== "SUCCESS") {
+            await storagePrepPromise;
             throw new Error(`intents.far settlement ended ${fin.status}`);
           }
           if (fin.amountIn && /^\d+$/.test(fin.amountIn) && BigInt(fin.amountIn) > 0n && BigInt(fin.amountIn) < BigInt(stored.response.payAmount)) {
+            await storagePrepPromise;
             throw new Error(`Settled payment ${fin.amountIn} < quoted ${stored.response.payAmount}`);
           }
           settlement.transitionObligation?.(depositAddress, { state: "PAID" });
@@ -1017,11 +1072,13 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             detail: `Mode: ${settlement.mode} (strict finality)`,
           });
 
-          const ex = executors[stored.response.chain]!;
           let bought;
           try {
+            const preparedStorage = await storagePrepPromise;
             settlement.transitionObligation?.(depositAddress, { state: "BUY_STARTED" });
-            bought = await chainMutex.runExclusive(stored.response.chain, () => ex.executeBuy(stored.buyQuote, body.recipientW));
+            bought = await chainMutex.runExclusive(stored.response.chain, () =>
+              ex.executeBuy(stored.buyQuote, body.recipientW, preparedStorage),
+            );
           } catch (err) {
             if (err instanceof BroadcastError) {
               // On-chain tx was ALREADY broadcast: record uncertain state and never blind-refund
@@ -1221,7 +1278,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
 
       sendJson(res, 404, { error: "Not found" }, cors);
     } catch (err) {
-      const msg = (err as Error).message ?? "Internal error";
+      const msg = redactErrorText(err);
       logEvent(40, "request error", { path, err: msg });
       sendJson(res, 400, { error: msg }, cors);
     }

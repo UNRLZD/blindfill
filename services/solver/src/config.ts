@@ -127,7 +127,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     demoMaxSwapsPerHour: Number(env.DEMO_MAX_SWAPS_PER_HOUR ?? "30"),
     codexMaxCallsPerDay: Number(env.CODEX_MAX_CALLS_PER_DAY ?? "300"),
     inviteCodes: inviteRaw.split(",").map((s) => s.trim()).filter(Boolean),
-    nearRpcs: [env.NEAR_RPC_1 ?? "https://free.rpc.fastnear.com", env.NEAR_RPC_2 ?? "https://near.drpc.org"],
+    nearRpcs: [env.NEAR_RPC_1?.trim() || "https://free.rpc.fastnear.com", env.NEAR_RPC_2?.trim() || "https://near.drpc.org"],
     solRpcs: [env.SOL_RPC_1 ?? solRpc1, env.SOL_RPC_2 ?? "https://solana-rpc.publicnode.com"],
     baseRpcs: [env.BASE_RPC_1 ?? "https://base-rpc.publicnode.com", env.BASE_RPC_2 ?? "https://mainnet.base.org"],
     hoodRpcs: [env.HOOD_RPC_1 ?? "https://rpc.mainnet.chain.robinhood.com", env.HOOD_RPC_2 ?? "https://robinhood-rpc.publicnode.com"],
