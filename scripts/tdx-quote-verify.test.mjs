@@ -13,7 +13,7 @@ const DEFAULT_TEST_RTMRS = {
   rtmr0: "11".repeat(48),
   rtmr1: "22".repeat(48),
   rtmr2: "33".repeat(48),
-  rtmr3: "9feaa6e552629d29e4e142ffd019492a72b567eada1eaa8b2bb94643df98b100e1a62bc0f7abdc59b9747d08ec8c27df",
+  rtmr3: "11aea19720afaebbaed2d43464795750a44bd805be56203938d3f2bbaed7d7db563343f9a6e72d724afaaa03eca27e17",
 };
 
 function extractRawP256XY(publicKey) {
