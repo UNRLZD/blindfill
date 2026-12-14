@@ -14,14 +14,14 @@ describe("buyLimits", () => {
   it("exposes exact per-chain leg overhead estimates", () => {
     expect(CHAIN_LEG_OVERHEAD_USD).toEqual({
       solana: 0.16,
-      near: 0.05,
-      base: 0.04,
-      robinhood: 0.04,
+      near: 0.06,
+      base: 0.05,
+      robinhood: 0.08,
     });
     expect(getChainLegOverheadUsd("solana")).toBe(0.16);
-    expect(getChainLegOverheadUsd("near")).toBe(0.05);
-    expect(getChainLegOverheadUsd("base")).toBe(0.04);
-    expect(getChainLegOverheadUsd("robinhood")).toBe(0.04);
+    expect(getChainLegOverheadUsd("near")).toBe(0.06);
+    expect(getChainLegOverheadUsd("base")).toBe(0.05);
+    expect(getChainLegOverheadUsd("robinhood")).toBe(0.08);
   });
 
   it("computes effective max buy USD for Direct and Stealth Split across balances", () => {
@@ -75,15 +75,45 @@ describe("buyLimits", () => {
     expect(loading.effectiveMaxUsd).toBe(5);
     expect(loading.cappedByBalance).toBe(false);
 
-    // Base chain has lower fixed overhead ($0.04) than Solana ($0.14)
+    // Base chain ($0.05), NEAR ($0.06), and Robinhood ($0.08) have lower fixed overhead than Solana ($0.16)
     const baseDirect = computeEffectiveMaxBuyUsd({
       maxSwapUsd: 5,
       farUsdc: 4.86,
       chain: "base",
       execMode: "direct",
     });
-    expect(baseDirect.effectiveMaxUsd).toBe(4.8);
+    expect(baseDirect.effectiveMaxUsd).toBe(4.79);
     expect(baseDirect.cappedByBalance).toBe(true);
+
+    const nearDirect = computeEffectiveMaxBuyUsd({
+      maxSwapUsd: 5,
+      farUsdc: 4.86,
+      chain: "near",
+      execMode: "direct",
+    });
+    expect(nearDirect.effectiveMaxUsd).toBe(4.78);
+    expect(nearDirect.cappedByBalance).toBe(true);
+
+    // Robinhood $4.86 -> Max leaves >= $0.08 cushion per leg in both Direct and Stealth Split
+    const rhDirect = computeEffectiveMaxBuyUsd({
+      maxSwapUsd: 5,
+      farUsdc: 4.86,
+      chain: "robinhood",
+      execMode: "direct",
+    });
+    expect(rhDirect.effectiveMaxUsd).toBe(4.76);
+    expect(rhDirect.cappedByBalance).toBe(true);
+    expect(4.86 - rhDirect.effectiveMaxUsd).toBeGreaterThanOrEqual(0.08);
+
+    const rhSplit = computeEffectiveMaxBuyUsd({
+      maxSwapUsd: 5,
+      farUsdc: 4.86,
+      chain: "robinhood",
+      execMode: "split",
+    });
+    expect(rhSplit.effectiveMaxUsd).toBe(4.68);
+    expect(rhSplit.cappedByBalance).toBe(true);
+    expect((4.86 - rhSplit.effectiveMaxUsd) / 2).toBeGreaterThanOrEqual(0.08);
   });
 
   it("formats Max label cleanly as whole integer when uncapped and 2 decimals when capped or fractional", () => {
@@ -216,6 +246,15 @@ describe("buyLimits", () => {
         totalUsd: 4.52,
         availableUsdc: 4.86,
         chain: "solana",
+      }),
+    ).toEqual({ ok: true, maxSplits: 2 });
+
+    // Robinhood $4.86 Max ($4.68) in Stealth Split fits 2 legs cleanly with >= $0.08 cushion per leg
+    expect(
+      computeFittingStealthSplits({
+        totalUsd: 4.68,
+        availableUsdc: 4.86,
+        chain: "robinhood",
       }),
     ).toEqual({ ok: true, maxSplits: 2 });
   });

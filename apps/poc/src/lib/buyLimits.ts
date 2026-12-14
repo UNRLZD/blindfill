@@ -9,9 +9,9 @@ import type { ExecMode } from "../components/MvpTrenches.js";
  */
 export const CHAIN_LEG_OVERHEAD_USD: Readonly<Record<ChainId, number>> = {
   solana: 0.16,
-  near: 0.05,
-  base: 0.04,
-  robinhood: 0.04,
+  near: 0.06,
+  base: 0.05,
+  robinhood: 0.08,
 };
 
 /** 0.35% spread buffer on top of fixed per-leg overhead. */
