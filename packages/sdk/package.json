@@ -5,7 +5,7 @@
   "homepage": "https://github.com/UNRLZD/blindfill/tree/main/packages/sdk#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/UNRLZD/blindfill.git",
+    "url": "git+https://github.com/UNRLZD/blindfill.git",
     "directory": "packages/sdk"
   },
   "license": "MIT OR Apache-2.0",
@@ -33,7 +33,7 @@
     "cli"
   ],
   "bin": {
-    "blindfill": "./bin/blindfill.mjs"
+    "blindfill": "bin/blindfill.mjs"
   },
   "files": [
     "dist",
