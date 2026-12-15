@@ -103,6 +103,9 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
               {!loading && <ArrowRight size={14} strokeWidth={2.2} aria-hidden="true" />}
             </button>
           </div>
+          <p className="eg-cmd-note">
+            Pre-funded accounts for whitelisted users. No sign-up or login required.
+          </p>
         </form>
 
         {error && <div className="eg-error">{error}</div>}
@@ -125,10 +128,6 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
               ))}
             </div>
           </div>
-
-          <p className="eg-footer-note">
-            Pre-funded accounts for whitelisted users. No sign-up or login required.
-          </p>
 
           <FooterLinks className="eg-footer-links" testId="gate-footer-links" />
         </footer>
