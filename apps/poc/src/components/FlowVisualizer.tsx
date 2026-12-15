@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ArrowUpRight, Check, ChevronDown, KeyRound, ShieldCheck, Wallet } from "lucide-react";
 import { motion } from "motion/react";
 import type { TraceStep } from "@unrlzd/blindfill";
+import { formatUserError, type ErrorStage } from "../lib/formatError.js";
 import { HalftoneDotField } from "./UnrlzdDotArt.js";
 import "../styles/poc.css";
 
@@ -139,33 +140,42 @@ function findExplorer(steps: readonly TraceStep[]): { url: string; label: string
   return null;
 }
 
+function sanitizeStepDetail(detail: string | undefined): string | undefined {
+  if (!detail) return undefined;
+  if (/<!doctype|<html|\bcorrelationId\b|\{\s*"message"\s*:|\b1click\s+is\s+down\b/i.test(detail)) {
+    return formatUserError(detail).message;
+  }
+  return detail;
+}
+
 function humanizeStep(step: TraceStep): { title: string; subtitle?: string; tone: "mint" | "blue" } {
+  const detail = sanitizeStepDetail(step.detail);
   switch (step.step) {
     case "far-balance":
-      return { title: "Private balance verified", subtitle: step.detail, tone: "mint" };
+      return { title: "Private balance verified", subtitle: detail, tone: "mint" };
     case "derive-w":
-      return { title: "Fresh wallet derived on device", subtitle: step.detail, tone: "mint" };
+      return { title: "Fresh wallet derived on device", subtitle: detail, tone: "mint" };
     case "far-quote":
     case "quote":
     case "solver-quote":
-      return { title: "Solver quote and float reserved", subtitle: step.detail, tone: "blue" };
+      return { title: "Solver quote and float reserved", subtitle: detail, tone: "blue" };
     case "far-sign":
     case "local-sign":
-      return { title: "Private payment signed locally", subtitle: step.detail, tone: "mint" };
+      return { title: "Private payment signed locally", subtitle: detail, tone: "mint" };
     case "far-submit":
-      return { title: "NEAR private settlement submitted ($0 fee)", subtitle: step.detail, tone: "mint" };
+      return { title: "NEAR private settlement submitted ($0 fee)", subtitle: detail, tone: "mint" };
     case "far-finality":
-      return { title: "NEAR private shard finalized", subtitle: step.detail, tone: "mint" };
+      return { title: "NEAR private shard finalized", subtitle: detail, tone: "mint" };
     case "dex-fill":
-      return { title: "On-chain fill delivered to fresh wallet", subtitle: step.detail, tone: "blue" };
+      return { title: "On-chain fill delivered to fresh wallet", subtitle: detail, tone: "blue" };
     case "sell-prepare":
-      return { title: "Exit route prepared", subtitle: step.detail, tone: "blue" };
+      return { title: "Exit route prepared", subtitle: detail, tone: "blue" };
     case "sell-sign":
-      return { title: "Exit transaction signed locally", subtitle: step.detail, tone: "mint" };
+      return { title: "Exit transaction signed locally", subtitle: detail, tone: "mint" };
     case "sell-submit":
-      return { title: "Sold and credited to private USDC", subtitle: step.detail, tone: "mint" };
+      return { title: "Sold and credited to private USDC", subtitle: detail, tone: "mint" };
     default:
-      return { title: step.label, subtitle: step.detail, tone: "blue" };
+      return { title: step.label, subtitle: detail, tone: "blue" };
   }
 }
 
@@ -174,6 +184,8 @@ export function FlowVisualizer(props: {
   readonly running: boolean;
   readonly totalMs: number | null;
   readonly activeChainLabel: string;
+  readonly error?: string | null;
+  readonly errorStage?: ErrorStage | null;
 }) {
   const [view, setView] = useState<"flow" | "log">("flow");
   const [collapsed, setCollapsed] = useState(false);
@@ -193,7 +205,27 @@ export function FlowVisualizer(props: {
   const sellH2Ms = sumStepMs(props.steps, ["sell-submit"]);
   const sellDone = props.steps.some((s) => baseStepName(s.step) === "sell-submit");
 
-  const hopStates = isSell
+  const isFailed = !props.running && props.totalMs === null && Boolean(props.error);
+  const resolvedStage = isFailed ? (props.errorStage ?? formatUserError(props.error).stage) : undefined;
+  const failedHopIdx = !isFailed
+    ? -1
+    : isSell
+      ? resolvedStage === "wallet"
+        ? 0
+        : resolvedStage === "dex" || resolvedStage === "solver"
+          ? 1
+          : resolvedStage === "vault"
+            ? 2
+            : -1
+      : resolvedStage === "vault"
+        ? 1
+        : resolvedStage === "dex" || resolvedStage === "solver"
+          ? 2
+          : resolvedStage === "wallet"
+            ? 3
+            : -1;
+
+  const baseHopStates = isSell
     ? [
         sellH1Ms !== null ? "done" : props.running ? "active" : "idle",
         sellH2Ms !== null ? "done" : sellH1Ms !== null && props.running ? "active" : "idle",
@@ -205,6 +237,8 @@ export function FlowVisualizer(props: {
         buyH4Done ? "done" : buyH2Ms !== null && props.running ? "active" : "idle",
         buyH4Done ? "done" : "idle",
       ];
+
+  const hopStates = baseHopStates.map((st, idx) => (idx === failedHopIdx ? "failed" : st));
 
   const maxStepMs = props.steps.reduce((m, s) => Math.max(m, s.ms), 1);
 

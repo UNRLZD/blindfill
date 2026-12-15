@@ -277,16 +277,110 @@ function parseArgs(argv, env) {
   return opts;
 }
 
+const CLI_SETTLEMENT_UNAVAILABLE_MSG =
+  "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.";
+const CLI_DEX_PROVIDER_UNAVAILABLE_MSG =
+  "DEX routing or network provider is temporarily unavailable. Check your positions before retrying.";
+
+function sanitizeCliErrorMessage(raw) {
+  const msg = String(raw ?? "").trim();
+  if (!msg) return "";
+  // Preserve explicit proxy CONNECT tunnel errors untouched
+  if (/\bProxy CONNECT\b/i.test(msg)) return msg.slice(0, 500);
+
+  if (
+    /insufficient\s+(?:private\s+)?(?:usdc\s+)?balance|not enough\s+(?:private\s+)?(?:usdc|funds|balance)/i.test(msg) &&
+    !/on-chain\s+token\s+balance|INSUFFICIENT_SOLVER_FLOAT/i.test(msg)
+  ) {
+    return "Insufficient private USDC balance for this trade. Try a smaller amount or sell an existing position.";
+  }
+  if (/(?:amount is too low|below minimum|minimum amount)/i.test(msg) && !/below minimum sell size/i.test(msg)) {
+    return "Trade amount is too low or invalid. Enter a larger amount and try again.";
+  }
+
+  // Detect upstream NEAR Intents / 1Click / Cloudflare HTML unavailability (never say "1Click is down")
+  const hasHtml = /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<\/title>/i.test(msg);
+  const hasQuotingUnavailable = /quoting for this pair is not available/i.test(msg);
+  const hasCloudflareDown = /\b(?:web server is down|origin is unreachable|cloudflare|bad gateway|service unavailable)\b/i.test(msg);
+  const hasUpstream5xx = /\b(?:HTTP\s+|\()(?:502|503|504|520|521|522|524)\b/i.test(msg);
+  const isDexOrRpcContext = /\b(?:jupiter|relay|solana|base|robinhood|near|rhea|aerodrome|uniswap|rpc|dex)\b/i.test(msg);
+  const isOneClickOrPrePayQuoteContext =
+    /1click|intents\.far|private payment|private credit|generate-intent|submit-intent|\/v1\/quote|\/v1\/rail/i.test(msg);
+
+  if (hasQuotingUnavailable || ((hasHtml || hasCloudflareDown || hasUpstream5xx) && isOneClickOrPrePayQuoteContext && !isDexOrRpcContext)) {
+    return CLI_SETTLEMENT_UNAVAILABLE_MSG;
+  }
+  if (hasHtml || hasCloudflareDown || hasUpstream5xx) {
+    return CLI_DEX_PROVIDER_UNAVAILABLE_MSG;
+  }
+  if (/INSUFFICIENT_SOLVER_FLOAT|auto-paused below float floor/i.test(msg)) {
+    return "Solver float on this chain is temporarily rebalancing. Try another chain or retry in 1 minute.";
+  }
+  if (/NO_ROUTES_FOUND|could not find any route|insufficient liquidity/i.test(msg)) {
+    return "No liquid DEX route available at this size or slippage. Try a smaller amount or higher slippage.";
+  }
+
+  // Strip stack trace lines, HTML tags, and embedded JSON blobs with correlationId
+  let cleaned = msg
+    .replace(/\r?\n\s+at\s+[\s\S]*$/g, "")
+    .replace(/<[^>]+>/g, " ");
+  // If raw JSON blob is embedded (e.g. `... {"message":"...","correlationId":"..."}`), extract message cleanly
+  const jsonStart = cleaned.indexOf("{");
+  if (jsonStart !== -1 && /"correlationId"|"statusCode"|"message"/.test(cleaned.slice(jsonStart))) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(jsonStart));
+      if (parsed && typeof parsed === "object") {
+        const inner =
+          typeof parsed.message === "string"
+            ? parsed.message.trim()
+            : typeof parsed.error === "string"
+              ? parsed.error.trim()
+              : "";
+        if (inner) {
+          if (/quoting for this pair is not available/i.test(inner)) {
+            return CLI_SETTLEMENT_UNAVAILABLE_MSG;
+          }
+          cleaned = inner;
+        } else {
+          cleaned = cleaned.slice(0, jsonStart).trim();
+        }
+      }
+    } catch {
+      cleaned = cleaned.replace(/\{[^}]*"correlationId"[^}]*\}/g, "").trim();
+    }
+  }
+  cleaned = cleaned
+    .replace(/\bcorrelationId\s*[:=]\s*["']?[a-zA-Z0-9_-]+["']?/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.slice(0, 500);
+}
+
 function formatErrorValue(errVal, fallback) {
   if (typeof errVal === "string" && errVal.trim()) {
-    return errVal.trim().slice(0, 500);
+    return sanitizeCliErrorMessage(errVal) || fallback;
   }
   if (errVal !== undefined && errVal !== null) {
+    if (typeof errVal === "object") {
+      const rec = errVal;
+      const code = typeof rec.code === "string" ? rec.code.trim() : "";
+      const detail =
+        typeof rec.detail === "string"
+          ? rec.detail.trim()
+          : typeof rec.message === "string"
+            ? rec.message.trim()
+            : typeof rec.error === "string"
+              ? rec.error.trim()
+              : "";
+      if (code && detail) return sanitizeCliErrorMessage(`${code}: ${detail}`) || fallback;
+      if (detail) return sanitizeCliErrorMessage(detail) || fallback;
+      if (code) return code.slice(0, 500);
+    }
     try {
       const serialized = JSON.stringify(errVal);
-      if (serialized) return serialized.slice(0, 500);
+      if (serialized) return sanitizeCliErrorMessage(serialized) || fallback;
     } catch {
-      return String(errVal).slice(0, 500);
+      return sanitizeCliErrorMessage(String(errVal)) || fallback;
     }
   }
   return fallback;
@@ -341,7 +435,8 @@ async function fetchJson(url, init = {}, timeoutMs = 15_000) {
     data = text ? JSON.parse(text) : {};
   } catch {
     if (!res.ok) {
-      throw new Error(`HTTP ${res.status} from ${new URL(url).pathname}: ${text.slice(0, 200)}`);
+      const raw = `HTTP ${res.status} from ${new URL(url).pathname}: ${text.slice(0, 200)}`;
+      throw new Error(sanitizeCliErrorMessage(raw) || `HTTP ${res.status} from ${new URL(url).pathname}`);
     }
     throw new Error(`Invalid JSON from ${new URL(url).pathname}`);
   }

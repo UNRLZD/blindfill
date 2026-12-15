@@ -22,6 +22,7 @@ import {
   type CandleBar,
   type CatalogToken,
   type PositionRecord,
+  type SettlementHealth,
   type TickerQuote,
   type TokenInsightsResponse,
   type TokenRecentTrade,
@@ -30,6 +31,8 @@ import {
 } from "../api.js";
 import { FooterLinks } from "../components/FooterLinks.js";
 import type { ExecMode, LastExecutionBanner } from "../components/MvpTrenches.js";
+import { SettlementNotice } from "../components/SettlementNotice.js";
+import type { ErrorStage } from "../lib/formatError.js";
 import "../styles/tokens.css";
 import "../styles/mvp.css";
 import { extractUserFills } from "./chartMarkers/markers.js";
@@ -134,6 +137,9 @@ export interface MvpTerminalProps {
   readonly running: boolean;
   readonly busySellId: string | null;
   readonly error: string | null;
+  readonly errorStage?: ErrorStage | null;
+  readonly settlementHealth?: SettlementHealth | null;
+  readonly onSettlementHealth?: (health: SettlementHealth) => void;
   readonly lastExec: LastExecutionBanner | null;
   readonly execChain?: ChainId | null;
   readonly traceSteps?: readonly TraceStep[];
@@ -502,6 +508,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
 
   return (
     <div className="mvp-terminal-shell" data-testid="mvp-terminal">
+      <SettlementNotice health={props.settlementHealth} variant="terminal" />
       {/* Main 3-Zone UNRLZD Grid */}
       <div className={`mvp-terminal-grid ${railCollapsed ? "rail-slim" : "rail-full"}`}>
         {/* Zone 1: Retractable Left Rail (desktop / wide tablet) */}
@@ -705,6 +712,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
             onCandlesLoaded={setLoadedCandles}
             onStreamTrades={ingestTrades}
             onLivePrice={props.onLiveTokenPrice}
+            onSettlementHealth={props.onSettlementHealth}
           />
 
           <div
@@ -1584,6 +1592,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
           running={props.running}
           busySellId={props.busySellId}
           error={props.error}
+          errorStage={props.errorStage}
           lastExec={props.lastExec}
           execChain={props.execChain}
           traceSteps={props.traceSteps}
@@ -1699,6 +1708,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                   running={props.running}
                   busySellId={props.busySellId}
                   error={props.error}
+                  errorStage={props.errorStage}
                   lastExec={props.lastExec}
                   execChain={props.execChain}
                   traceSteps={props.traceSteps}

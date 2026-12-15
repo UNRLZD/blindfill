@@ -65,6 +65,20 @@ export function verifyTdxAttestation(
   return { ok: true };
 }
 
+export class SolverApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly stage?: string;
+
+  constructor(message: string, opts: { readonly status: number; readonly code?: string; readonly stage?: string }) {
+    super(message);
+    this.name = "SolverApiError";
+    this.status = opts.status;
+    this.code = opts.code;
+    this.stage = opts.stage;
+  }
+}
+
 /**
  * Open BlindFill Solver HTTP client with built-in client-side 1-op price verification,
  * Builder Code fee attribution, and Phase 2 Intel TDX attestation checks.
@@ -119,13 +133,19 @@ export class BlindFillClient implements BlindFillSolverTransport {
       signal: AbortSignal.timeout(45_000),
     });
     const text = await r.text();
-    let j: T & { error?: string };
+    let j: T & { error?: string; code?: string; stage?: string };
     try {
-      j = JSON.parse(text) as T & { error?: string };
+      j = JSON.parse(text) as T & { error?: string; code?: string; stage?: string };
     } catch {
-      throw new Error(`Solver ${path} HTTP ${r.status}: ${text.slice(0, 200)}`);
+      throw new SolverApiError(`Solver ${path} HTTP ${r.status}: ${text.slice(0, 200)}`, { status: r.status });
     }
-    if (!r.ok) throw new Error(j.error ?? `Solver ${path} failed (${r.status})`);
+    if (!r.ok) {
+      throw new SolverApiError(j.error ?? `Solver ${path} failed (${r.status})`, {
+        status: r.status,
+        code: typeof j.code === "string" ? j.code : undefined,
+        stage: typeof j.stage === "string" ? j.stage : undefined,
+      });
+    }
     return j;
   }
 

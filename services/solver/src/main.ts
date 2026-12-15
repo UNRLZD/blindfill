@@ -16,6 +16,7 @@ import { DstackAttestationProvider } from "./tee/dstack.js";
 import { fetchTokenCandles } from "./candles.js";
 import { getLiveTokenCatalog } from "./tokens.js";
 import { OneClickFarTransport } from "./settlement/oneclick-far.js";
+import { SettlementHealthMonitor } from "./settlement/health-monitor.js";
 
 function loadOptionalKeysFromCtDir() {
   const ctDir = join(homedir(), ".confidential-trenches");
@@ -131,6 +132,12 @@ async function main() {
     chainMutex,
   });
 
+  const settlementHealthMonitor = new SettlementHealthMonitor({
+    apiKey: secrets.oneClickApiKey,
+    farUsdcAssetId: config.farUsdcAssetId,
+    solverFarId: settlement.getSolverFarId(),
+  });
+
   const attestationProvider = new DstackAttestationProvider();
   const { server, refreshFloats } = createSolverServer({
     config,
@@ -149,13 +156,16 @@ async function main() {
     chainMutex,
     autoRebalancer,
     attestationProvider,
+    settlementHealthMonitor,
   });
 
   await refreshFloats();
+  settlementHealthMonitor.start();
   if (config.rebalance.enabled) {
     autoRebalancer.start();
   }
   server.on("close", () => {
+    settlementHealthMonitor.stop();
     autoRebalancer.stop();
   });
   const timer = setInterval(() => {

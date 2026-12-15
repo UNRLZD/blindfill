@@ -1,9 +1,10 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Lock } from "lucide-react";
 import { motion } from "motion/react";
-import type { DemoAuthSession } from "../api.js";
-import { loginInvite } from "../api.js";
+import { fetchSettlementHealth, loginInvite, type DemoAuthSession, type SettlementHealth } from "../api.js";
+import { formatUserError } from "../lib/formatError.js";
 import { FooterLinks } from "./FooterLinks.js";
+import { SettlementNotice } from "./SettlementNotice.js";
 import { HalftoneDotField } from "./UnrlzdDotArt.js";
 import "../styles/poc.css";
 
@@ -18,8 +19,30 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
   const [code, setCode] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [settlementHealth, setSettlementHealth] = useState<SettlementHealth | null>(null);
   const [pulseKey, setPulseKey] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let ctrl: AbortController | null = null;
+    const poll = () => {
+      ctrl?.abort();
+      ctrl = new AbortController();
+      void fetchSettlementHealth(ctrl.signal).then((health) => {
+        if (!active) return;
+        // Strictly fail-open: if /healthz fails (null), render no false banner
+        setSettlementHealth(health);
+      });
+    };
+    poll();
+    const timer = setInterval(poll, 30_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      ctrl?.abort();
+    };
+  }, []);
 
   function triggerPulse() {
     setPulseKey((k) => k + 1);
@@ -39,7 +62,7 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
       const session = await loginInvite(code.trim());
       props.onAuthenticated(session);
     } catch (err) {
-      setError((err as Error).message);
+      setError(formatUserError(err).message);
     } finally {
       setLoading(false);
     }
@@ -72,6 +95,8 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
         <p className="eg-subhead">
           Powered by BlindFill v2.0, built on top of NEAR Confidential Intents
         </p>
+
+        <SettlementNotice health={settlementHealth} variant="gate" />
 
         <form onSubmit={handleSubmit} className="eg-cmd-form">
           <div className="eg-cmd-bar">

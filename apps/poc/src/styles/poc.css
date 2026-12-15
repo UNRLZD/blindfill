@@ -570,6 +570,11 @@
   color: var(--ep-t1);
 }
 
+.ep-mf-row.is-failed .ep-mf-idx,
+.ep-mf-row.is-failed .ep-mf-title {
+  color: var(--ep-red);
+}
+
 .ep-mf-body {
   min-width: 0;
   display: flex;

@@ -54,6 +54,7 @@ export {
 } from "./solver/protocol.js";
 export {
   BlindFillClient,
+  SolverApiError,
   verifyTdxAttestation,
   type BlindFillClientOptions,
   type IndependentPriceOracle,

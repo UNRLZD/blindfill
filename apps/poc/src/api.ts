@@ -1,6 +1,7 @@
 import {
   BlindFillClient,
   ConfidentialIntentsRail,
+  SolverApiError,
   deriveFarAccount,
   deriveFreshWallet,
   planStealthSplit,
@@ -21,6 +22,7 @@ import {
   clampSlippageBps,
   computeFittingStealthSplits,
 } from "./lib/buyLimits.js";
+import { formatUserError } from "./lib/formatError.js";
 
 export const DEFAULT_SOLVER_URL = "https://solver.unrealized.trade";
 export const PINNED_TDX_MRTD =
@@ -402,11 +404,46 @@ export function normalizeRecentTrades(raw: unknown): TokenRecentTrade[] {
   return out;
 }
 
+export interface SettlementHealth {
+  readonly status: "ok" | "unavailable";
+  readonly reason: string | null;
+  readonly sinceMs: number | null;
+  readonly lastCheckedMs: number | null;
+}
+
+export function normalizeSettlementHealth(raw: unknown): SettlementHealth | null {
+  if (!raw || typeof raw !== "object") return null;
+  const rec = raw as Record<string, unknown>;
+  if (rec.status !== "ok" && rec.status !== "unavailable") return null;
+  return {
+    status: rec.status,
+    reason: typeof rec.reason === "string" ? rec.reason : null,
+    sinceMs: typeof rec.sinceMs === "number" && Number.isFinite(rec.sinceMs) ? rec.sinceMs : null,
+    lastCheckedMs: typeof rec.lastCheckedMs === "number" && Number.isFinite(rec.lastCheckedMs) ? rec.lastCheckedMs : null,
+  };
+}
+
+/**
+ * Fetches advisory settlement health from solver `/healthz`.
+ * Strictly fail-open: returns null on any network, HTTP, or parse failure.
+ */
+export async function fetchSettlementHealth(signal?: AbortSignal): Promise<SettlementHealth | null> {
+  try {
+    const r = await fetch(`${SOLVER_URL}/healthz`, { signal });
+    if (!r.ok) return null;
+    const j = (await r.json()) as { settlementHealth?: unknown };
+    return normalizeSettlementHealth(j?.settlementHealth);
+  } catch {
+    return null;
+  }
+}
+
 export interface TokenStreamEvent {
   readonly candles?: readonly CandleBar[];
   readonly candle?: CandleBar;
   readonly priceUsd?: number;
   readonly trades?: readonly TokenRecentTrade[];
+  readonly settlementHealth?: SettlementHealth;
 }
 
 export function parseTokenStreamPayload(raw: unknown): TokenStreamEvent | null {
@@ -420,12 +457,14 @@ export function parseTokenStreamPayload(raw: unknown): TokenStreamEvent | null {
   const priceUsd = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : undefined;
   const tradesSource = rec.recentTrades ?? rec.trades ?? (rec.trade ? [rec.trade] : undefined);
   const trades = tradesSource ? normalizeRecentTrades(tradesSource) : undefined;
-  if (!candles?.length && !candle && priceUsd === undefined && !trades?.length) return null;
+  const settlementHealth = normalizeSettlementHealth(rec.settlementHealth) ?? undefined;
+  if (!candles?.length && !candle && priceUsd === undefined && !trades?.length && !settlementHealth) return null;
   return {
     candles: candles?.length ? candles : undefined,
     candle,
     priceUsd,
     trades: trades?.length ? trades : undefined,
+    settlementHealth,
   };
 }
 
@@ -718,8 +757,20 @@ export async function loginInvite(inviteCode: string): Promise<DemoAuthSession> 
       clientFarAccountId: localSeed.farAccountId,
     }),
   });
-  const j = (await r.json()) as DemoAuthSession & { error?: string; boundFarAccountId?: string };
-  if (!r.ok) throw new Error(j.error ?? `Login failed (${r.status})`);
+  const text = await r.text();
+  let j: (DemoAuthSession & { error?: string; code?: string; stage?: string; boundFarAccountId?: string }) | null = null;
+  try {
+    j = text ? (JSON.parse(text) as DemoAuthSession & { error?: string; code?: string; stage?: string; boundFarAccountId?: string }) : null;
+  } catch {
+    j = null;
+  }
+  if (!r.ok || !j) {
+    throw new SolverApiError(j?.error ?? `Login failed (${r.status}): ${text.slice(0, 200)}`, {
+      status: r.status,
+      code: typeof j?.code === "string" ? j.code : undefined,
+      stage: typeof j?.stage === "string" ? j.stage : undefined,
+    });
+  }
   return resolveDemoLoginSession(j, localSeed, trimmed);
 }
 
@@ -1156,9 +1207,12 @@ export async function executeStealthSplitBuy(params: {
       });
       positions.push(res.position);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const formatted = formatUserError(err);
       if (positions.length > 0) {
-        throw new Error(`${positions.length} of ${plan.sliceCount} slices filled; slice ${i + 1} failed: ${msg}`);
+        throw new SolverApiError(
+          `${positions.length} of ${plan.sliceCount} slices filled; slice ${i + 1} failed: ${formatted.message}`,
+          { status: 400, code: formatted.code, stage: formatted.stage },
+        );
       }
       throw err;
     }

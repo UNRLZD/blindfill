@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { deriveFarAccount, type AttestationReport } from "@unrlzd/blindfill";
+import { deriveFarAccount, SolverApiError, type AttestationReport } from "@unrlzd/blindfill";
 import sdkPkg from "../../../packages/sdk/package.json";
 import {
   PINNED_TDX_COMPOSE_HASH,
@@ -16,6 +16,7 @@ import {
   hexToBytes,
   normalizeCandles,
   normalizeTickers,
+  parseTokenStreamPayload,
   resolveDemoLoginSession,
   SOLVER_URL,
   type PositionRecord,
@@ -31,6 +32,7 @@ import {
 import { MODE_DESCRIPTIONS, ModeSwitcher } from "./components/ModeSwitcher.js";
 import { NEAR_DOTS_GEOMETRY, parseNearDotsSvg } from "./components/nearDotsGeometry.js";
 import { SdkPreviewTab } from "./components/SdkPreviewTab.js";
+import { SETTLEMENT_NOTICE_TEXT, SettlementNotice } from "./components/SettlementNotice.js";
 import {
   SlippageControl,
   commitSlippageCustomInput,
@@ -40,8 +42,9 @@ import {
 } from "./components/SlippageControl.js";
 import { TrackerComparison } from "./components/TrackerComparison.js";
 import { ZeroCustodyInspector } from "./components/ZeroCustodyInspector.js";
+import { formatUserError } from "./lib/formatError.js";
 import { tokenGroupKey } from "./lib/positionGroups.js";
-import { PositionSummarySection, TradeTicketPanel } from "./mvp/TradeTicketPanel.js";
+import { PositionSummarySection, TradeTicketPanel, VisualFillStepper } from "./mvp/TradeTicketPanel.js";
 import {
   buildNearDevelopDots,
   evaluateNearDevelopDot,
@@ -1482,5 +1485,213 @@ describe("BlindFill POC app", () => {
     expect(pocSlipHtml).toContain("Slippage 3%");
     expect(pocSlipHtml).not.toContain("Zero wallet link");
     expect(pocSlipHtml).not.toContain("bf-slip-meta");
+  });
+
+  it("formatUserError sanitizes all failure categories, handles SolverApiError, strips raw JSON/HTML/correlationId, and never says '1Click is down'", () => {
+    const apiErr = new SolverApiError(
+      "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      { status: 400, code: "SETTLEMENT_UNAVAILABLE", stage: "vault" },
+    );
+    expect(formatUserError(apiErr)).toEqual({
+      message: "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      code: "SETTLEMENT_UNAVAILABLE",
+      stage: "vault",
+    });
+
+    const quoting400 = formatUserError(
+      new Error('Private payment quote failed (400): {"message":"Quoting for this pair is not available","correlationId":"cid_web_1"}'),
+    );
+    expect(quoting400.code).toBe("SETTLEMENT_UNAVAILABLE");
+    expect(quoting400.stage).toBe("vault");
+    expect(quoting400.message).not.toContain("{");
+    expect(quoting400.message).not.toContain("correlationId");
+
+    const html521 = formatUserError("Private payment quote failed (521): <!DOCTYPE html><html><title>521 Web server is down</title></html>");
+    expect(html521.code).toBe("SETTLEMENT_UNAVAILABLE");
+    expect(html521.stage).toBe("vault");
+    expect(html521.message).not.toContain("<!DOCTYPE");
+    expect(html521.message).not.toContain("<html");
+
+    // P1 #1: 400 "Amount is too low" returns clean amount message (NOT SETTLEMENT_UNAVAILABLE)
+    const amtLow = formatUserError(
+      new Error('Private payment quote failed (400): {"message":"Amount is too low","correlationId":"cid_amt"}'),
+    );
+    expect(amtLow.code).toBe("SOLVER_ERROR");
+    expect(amtLow.stage).toBe("vault");
+    expect(amtLow.message.toLowerCase()).toContain("amount");
+    expect(amtLow.message).not.toContain("cid_amt");
+
+    // P1 #3: Relay/DEX 502 HTML returns stage="dex" and NEVER claims "No funds were moved"
+    const relay502 = formatUserError("Relay quote failed (502): <html>Bad Gateway</html>");
+    expect(relay502.stage).toBe("dex");
+    expect(relay502.code).toBe("DEX_ROUTE_UNAVAILABLE");
+    expect(relay502.message.toLowerCase()).not.toContain("no funds were moved");
+    expect(relay502.message).not.toContain("<html");
+
+    // Post-move recovery messages always preserve stage="vault" even when re-inspected as plain strings
+    const creditPendingPlain = formatUserError(
+      "On-chain sell succeeded, but private USDC credit is delayed while NEAR Intents recovers. Your credit is journaled for automatic recovery — do not retry.",
+    );
+    expect(creditPendingPlain.code).toBe("CREDIT_PENDING");
+    expect(creditPendingPlain.stage).toBe("vault");
+    expect(creditPendingPlain.message.toLowerCase()).not.toContain("no funds were moved");
+
+    const settlementPendingPlain = formatUserError(
+      "Settlement confirmation is delayed while NEAR Intents recovers. Your transaction is tracked for automatic recovery — do not retry.",
+    );
+    expect(settlementPendingPlain.code).toBe("SETTLEMENT_PENDING");
+    expect(settlementPendingPlain.stage).toBe("vault");
+    expect(settlementPendingPlain.message.toLowerCase()).not.toContain("no funds were moved");
+
+    const settlementUnavailablePlain = formatUserError(
+      "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+    );
+    expect(settlementUnavailablePlain.stage).toBe("vault");
+
+    const insuff = formatUserError(new Error("Insufficient private USDC balance"));
+    expect(insuff.code).toBe("INSUFFICIENT_BALANCE");
+    expect(insuff.stage).toBe("vault");
+
+    const dex = formatUserError(new Error("NO_ROUTES_FOUND: price impact exceeded slippage"));
+    expect(dex.code).toBe("DEX_ROUTE_UNAVAILABLE");
+    expect(dex.stage).toBe("dex");
+
+    const floatErr = formatUserError(new Error("INSUFFICIENT_SOLVER_FLOAT on solana"));
+    expect(floatErr.code).toBe("FLOAT_REBALANCING");
+    expect(floatErr.stage).toBe("solver");
+
+    const timeout = formatUserError(new Error("Solana tx 5xyz confirm timeout"));
+    expect(timeout.code).toBe("CHAIN_TIMEOUT");
+    expect(timeout.stage).toBe("dex");
+
+    const netErr = formatUserError(new TypeError("Failed to fetch"));
+    expect(netErr.code).toBe("NETWORK_ERROR");
+    expect(netErr.message).toContain("no funds were moved");
+
+    const noDown = formatUserError("Alert: 1Click is down");
+    expect(noDown.message.toLowerCase()).not.toContain("1click is down");
+    expect(noDown.message.toLowerCase()).toContain("temporarily unavailable");
+
+    const rawFallback = formatUserError('Unexpected upstream {"error":"Boom","correlationId":"secret_cid"}\n    at fn (app.js:1:1)');
+    expect(rawFallback.message).not.toContain("{");
+    expect(rawFallback.message).not.toContain("correlationId");
+    expect(rawFallback.message).not.toContain("app.js");
+  });
+
+  it("VisualFillStepper attributes errorStage='vault' to Private Vault (NOT Solver), and accurately highlights solver/dex/wallet hops", () => {
+    const baseProps = {
+      running: false,
+      error: "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      // 1 step (derive-w) previously caused activeHop=1 and falsely highlighted Solver in red!
+      steps: [{ step: "derive-w", label: "Derived fresh wallet", ms: 2, detail: "addr" }],
+      lastExec: null,
+      chainMeta: { label: "Solana", short: "SOL", icon: "/chains/sol.png" },
+      dexLabel: "Jupiter",
+      onInspectInPoc: () => {},
+    };
+
+    const vaultHtml = renderToStaticMarkup(
+      createElement(VisualFillStepper, { ...baseProps, errorStage: "vault" }),
+    );
+    expect(vaultHtml).toMatch(/data-hop="vault"[^>]*class="mvp-hop\s+failed"/);
+    expect(vaultHtml).not.toMatch(/data-hop="solver"[^>]*failed/);
+
+    const solverHtml = renderToStaticMarkup(
+      createElement(VisualFillStepper, { ...baseProps, errorStage: "solver" }),
+    );
+    expect(solverHtml).toMatch(/data-hop="solver"[^>]*failed/);
+    expect(solverHtml).not.toMatch(/data-hop="vault"[^>]*failed/);
+
+    const dexHtml = renderToStaticMarkup(
+      createElement(VisualFillStepper, { ...baseProps, errorStage: "dex" }),
+    );
+    expect(dexHtml).toMatch(/data-hop="dex"[^>]*failed/);
+
+    const walletHtml = renderToStaticMarkup(
+      createElement(VisualFillStepper, { ...baseProps, errorStage: "wallet" }),
+    );
+    expect(walletHtml).toMatch(/data-hop="wallet"[^>]*failed/);
+  });
+
+  it("SettlementNotice renders null on ok/undefined and calm monochrome notice on unavailable, and SSE parser extracts settlementHealth", () => {
+    expect(renderToStaticMarkup(createElement(SettlementNotice, { health: undefined }))).toBe("");
+    expect(renderToStaticMarkup(createElement(SettlementNotice, { health: null }))).toBe("");
+    expect(
+      renderToStaticMarkup(
+        createElement(SettlementNotice, {
+          health: { status: "ok", reason: null, sinceMs: null, lastCheckedMs: 1_770_000_000_000 },
+        }),
+      ),
+    ).toBe("");
+
+    const unavailHtml = renderToStaticMarkup(
+      createElement(SettlementNotice, {
+        health: {
+          status: "unavailable",
+          reason: "NEAR Intents private settlement is temporarily unavailable.",
+          sinceMs: 1_770_000_000_000,
+          lastCheckedMs: 1_770_000_030_000,
+        },
+        variant: "terminal",
+      }),
+    );
+    expect(unavailHtml).toContain('data-testid="settlement-notice"');
+    expect(unavailHtml).toContain(SETTLEMENT_NOTICE_TEXT);
+    expect(unavailHtml.toLowerCase()).not.toContain("1click is down");
+
+    const parsed = parseTokenStreamPayload({
+      priceUsd: 0.5,
+      settlementHealth: {
+        status: "unavailable",
+        reason: "NEAR Intents private settlement is temporarily unavailable.",
+        sinceMs: 1_770_000_000_000,
+        lastCheckedMs: 1_770_000_030_000,
+      },
+    });
+    expect(parsed?.settlementHealth?.status).toBe("unavailable");
+  });
+
+  it("TradeTicketPanel renders partial-fill / multi-wallet error progress intact without double-formatting", () => {
+    const partialMsg =
+      "Sold 1/3 wallets (+$4.20 credited); next wallet failed: No liquid DEX route available at this size or slippage. Try a smaller amount or higher slippage.";
+    const tok = {
+      chain: "solana" as const,
+      address: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+      symbol: "JUP",
+      name: "Jupiter",
+      decimals: 6,
+      priceUsd: 0.5,
+      liquidityUsd: 1_000_000,
+      vol24hUsd: 250_000,
+      venue: "Jupiter",
+    };
+    const html = renderToStaticMarkup(
+      createElement(TradeTicketPanel, {
+        token: tok,
+        catalog: [tok],
+        insights: null,
+        farUsdc: 5,
+        maxSwapUsd: 5,
+        usdInput: "1.00",
+        onUsdInputChange: () => {},
+        execMode: "direct",
+        onExecModeChange: () => {},
+        slippageBps: 300,
+        onSlippageBpsChange: () => {},
+        running: false,
+        busySellId: null,
+        error: partialMsg,
+        errorStage: "dex",
+        lastExec: null,
+        execChain: "solana",
+        traceSteps: [{ step: "sell-prepare", label: "Sell prepared", ms: 20 }],
+        positions: [],
+        onBuy: () => {},
+        onSellGroup: () => {},
+        onOpenShareGroup: () => {},
+        onInspectInPoc: () => {},
+      }),
+    );
+    expect(html).toContain("Sold 1/3 wallets (+$4.20 credited); next wallet failed: No liquid DEX route available at this size or slippage.");
   });
 });

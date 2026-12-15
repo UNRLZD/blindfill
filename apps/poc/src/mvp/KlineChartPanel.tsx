@@ -16,6 +16,7 @@ import {
   type CandleBar,
   type CandleTimeframe,
   type CatalogToken,
+  type SettlementHealth,
   type TokenRecentTrade,
   fetchCandles,
   subscribeTokenStream,
@@ -232,6 +233,7 @@ export function KlineChartPanel(props: {
   readonly onCandlesLoaded?: (bars: readonly CandleBar[]) => void;
   readonly onStreamTrades?: (trades: readonly TokenRecentTrade[]) => void;
   readonly onLivePrice?: (chain: ChainId, address: string, priceUsd: number) => void;
+  readonly onSettlementHealth?: (health: SettlementHealth) => void;
 }) {
   const panelRef = useRef<HTMLDivElement | null>(null);
   const canvasHostRef = useRef<HTMLDivElement | null>(null);
@@ -291,6 +293,8 @@ export function KlineChartPanel(props: {
   onCandlesLoadedRef.current = props.onCandlesLoaded;
   const onLivePriceRef = useRef(props.onLivePrice);
   onLivePriceRef.current = props.onLivePrice;
+  const onSettlementHealthRef = useRef(props.onSettlementHealth);
+  onSettlementHealthRef.current = props.onSettlementHealth;
 
   const pairTfKey = token ? `${token.chain}:${token.address.toLowerCase()}:${tf}` : "";
 
@@ -333,6 +337,9 @@ export function KlineChartPanel(props: {
 
     const unsubStream = subscribeTokenStream(token.chain, token.address, tf, (ev) => {
       if (!active) return;
+      if (ev.settlementHealth) {
+        onSettlementHealthRef.current?.(ev.settlementHealth);
+      }
       if (ev.trades && ev.trades.length > 0) {
         onStreamTradesRef.current?.(ev.trades);
       }

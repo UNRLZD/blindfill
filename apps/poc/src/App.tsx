@@ -10,12 +10,14 @@ import {
   fetchCatalog,
   fetchOffCatalogSpotPrices,
   fetchRebalanceQuotes,
+  fetchSettlementHealth,
   fetchTickers,
   readFarUsdcBalance,
   type CatalogToken,
   type DemoAuthSession,
   type PositionRecord,
   type RebalanceRoute,
+  type SettlementHealth,
   type TickerQuote,
 } from "./api.js";
 import {
@@ -27,6 +29,7 @@ import {
   formatMaxUsd,
   validateBuyRequest,
 } from "./lib/buyLimits.js";
+import { formatUserError, type ErrorStage } from "./lib/formatError.js";
 import {
   applyExactSellFillToPosition,
   groupOpenPositionsByToken,
@@ -40,6 +43,7 @@ import { FooterLinks } from "./components/FooterLinks.js";
 import { ModeSwitcher, type AppMode } from "./components/ModeSwitcher.js";
 import { MvpTrenches, type ExecMode, type LastExecutionBanner } from "./components/MvpTrenches.js";
 import { SdkPreviewTab } from "./components/SdkPreviewTab.js";
+import { SettlementNotice } from "./components/SettlementNotice.js";
 import { SlippageControl } from "./components/SlippageControl.js";
 import {
   CHAIN_META,
@@ -116,6 +120,8 @@ export function App() {
   const [running, setRunning] = useState<boolean>(false);
   const [busySellId, setBusySellId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorStage, setErrorStage] = useState<ErrorStage | null>(null);
+  const [settlementHealth, setSettlementHealth] = useState<SettlementHealth | null>(null);
   const [lastPayload, setLastPayload] = useState<string | null>(null);
 
   const [attestation, setAttestation] = useState<AttestationReport | null>(null);
@@ -245,7 +251,9 @@ export function App() {
         }
       } catch (e) {
         if (active && prevPricesRef.current.size === 0) {
-          setError(`Token feed unavailable: ${(e as Error).message}`);
+          const formatted = formatUserError(e);
+          setError(`Token feed temporarily unavailable. ${formatted.message}`);
+          setErrorStage(null);
         }
       } finally {
         pollBusy = false;
@@ -264,21 +272,41 @@ export function App() {
         .catch(() => {});
     };
 
+    let healthCtrl: AbortController | null = null;
+    const loadSettlementHealth = () => {
+      healthCtrl?.abort();
+      healthCtrl = new AbortController();
+      void fetchSettlementHealth(healthCtrl.signal).then((health) => {
+        if (!active) return;
+        // Strictly fail-open: only apply valid health payloads; never render a false banner on fetch error
+        if (health) setSettlementHealth(health);
+      });
+    };
+
     void loadFeed();
     loadTickers();
+    loadSettlementHealth();
     const pollId = setInterval(loadFeed, 20_000);
     const tickerId = setInterval(loadTickers, 30_000);
+    const healthId = setInterval(loadSettlementHealth, 30_000);
 
     fetchAttestation().then((a) => active && setAttestation(a)).catch(() => {});
     fetchRebalanceQuotes().then((r) => active && setRebalRoutes(r)).catch(() => {});
     readFarUsdcBalance(session)
       .then((b) => active && setFarUsdc(b))
-      .catch((e) => active && setError(`Balance check failed: ${(e as Error).message}`));
+      .catch((e) => {
+        if (!active) return;
+        const formatted = formatUserError(e);
+        setError(formatted.message);
+        setErrorStage(formatted.stage ?? null);
+      });
 
     return () => {
       active = false;
       clearInterval(pollId);
       clearInterval(tickerId);
+      clearInterval(healthId);
+      healthCtrl?.abort();
     };
   }, [session]);
 
@@ -420,6 +448,7 @@ export function App() {
   function selectToken(t: CatalogToken) {
     setSelectedToken(t);
     setError(null);
+    setErrorStage(null);
     if (!busy && traceSteps.length === 0) setExecChain(null);
   }
 
@@ -435,11 +464,13 @@ export function App() {
     });
     if (!guard.ok) {
       setError(guard.reason);
+      setErrorStage(null);
       return;
     }
     setRunning(true);
     setExecChain(selectedToken.chain);
     setError(null);
+    setErrorStage(null);
     setTotalMs(null);
     setLastExec(null);
     setTraceSteps([]);
@@ -503,9 +534,10 @@ export function App() {
         description: `Filled in ${(elapsed / 1000).toFixed(1)}s on ${CHAIN_META[selectedToken.chain].label}`,
       });
     } catch (err) {
-      const msg = (err as Error).message;
-      setError(msg);
-      toast.error(msg);
+      const formatted = formatUserError(err);
+      setError(formatted.message);
+      setErrorStage(formatted.stage ?? null);
+      toast.error(formatted.message);
     } finally {
       setRunning(false);
       void readFarUsdcBalance(session).then(setFarUsdc).catch(() => {});
@@ -518,6 +550,7 @@ export function App() {
     if (plan.length === 0) {
       const msg = "Position balance is too small to sell that slice.";
       setError(msg);
+      setErrorStage("wallet");
       toast.error(msg);
       return;
     }
@@ -530,6 +563,7 @@ export function App() {
     setBusySellId(groupKey);
     setExecChain(first.chain);
     setError(null);
+    setErrorStage(null);
     setTotalMs(null);
     setLastExec(null);
     setTraceSteps([]);
@@ -610,7 +644,7 @@ export function App() {
         description: creditLabel,
       });
     } catch (err) {
-      const rawMsg = (err as Error).message;
+      const formatted = formatUserError(err);
       if (completedLegs > 0) {
         const elapsed = Math.round(performance.now() - t0);
         setTotalMs(elapsed);
@@ -622,12 +656,14 @@ export function App() {
           txHash: lastFill?.txHash,
         });
         const creditPart = hasCreditedUsd ? ` (+$${totalCreditedUsd.toFixed(2)} credited)` : "";
-        const msg = `Sold ${completedLegs}/${plan.length} wallets${creditPart}; next wallet failed: ${rawMsg}`;
+        const msg = `Sold ${completedLegs}/${plan.length} wallets${creditPart}; next wallet failed: ${formatted.message}`;
         setError(msg);
+        setErrorStage(formatted.stage ?? null);
         toast.error(msg);
       } else {
-        setError(rawMsg);
-        toast.error(rawMsg);
+        setError(formatted.message);
+        setErrorStage(formatted.stage ?? null);
+        toast.error(formatted.message);
       }
     } finally {
       setBusySellId(null);
@@ -975,6 +1011,9 @@ export function App() {
             running={running}
             busySellId={busySellId}
             error={error}
+            errorStage={errorStage}
+            settlementHealth={settlementHealth}
+            onSettlementHealth={setSettlementHealth}
             lastExec={lastExec}
             execChain={execChain}
             traceSteps={traceSteps}
@@ -994,6 +1033,7 @@ export function App() {
           />
         ) : (
           <div className="poc-stage">
+            <SettlementNotice health={settlementHealth} variant="terminal" />
             {pocTab === "trade" && (
               <>
                 {/* Mobile & Tablet Portrait 2-way POC Trade switcher (<= 959px) */}
@@ -1229,6 +1269,8 @@ export function App() {
                       running={busy}
                       totalMs={totalMs}
                       activeChainLabel={CHAIN_META[execChain ?? selectedToken?.chain ?? "solana"].label}
+                      error={error}
+                      errorStage={errorStage}
                     />
                   </div>
                 </section>

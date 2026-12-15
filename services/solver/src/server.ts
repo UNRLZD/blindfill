@@ -29,6 +29,13 @@ import {
 } from "./candles.js";
 import { CHAIN_DEFAULTS, type SolverConfig } from "./config.js";
 import { DemoGuard } from "./demo-guard.js";
+import {
+  SolverClassifiedError,
+  classifySolverError,
+  isHtmlOrCloudflareBody,
+  isUpstreamSettlementUnavailable,
+  redactErrorText,
+} from "./errors.js";
 import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type PreparedBuyStorage } from "./executors/interface.js";
 import { redactRpcUrl } from "./executors/near.js";
 import { AsyncKeyedMutex } from "./fs-atomic.js";
@@ -37,6 +44,11 @@ import { fetchFreeLivePriceUsd, fetchTokenInsights } from "./insights.js";
 import { fetchProxiedLogo, validateLogoUrlSyntax } from "./logo-proxy.js";
 import { fetchRebalanceQuotes } from "./rebalancer/loop.js";
 import type { AutoRebalancerStatus } from "./rebalancer/auto-rebalancer.js";
+import {
+  DEFAULT_HEALTH_SNAPSHOT,
+  type SettlementHealthMonitor,
+  type SettlementHealthSnapshot,
+} from "./settlement/health-monitor.js";
 import { OneClickFarTransport, type JournalObligation } from "./settlement/oneclick-far.js";
 import type { FinalizedPayment, SettlementTransport } from "./settlement/interface.js";
 import { DstackAttestationProvider, type AttestationRequestParams } from "./tee/dstack.js";
@@ -170,6 +182,10 @@ export interface SolverDependencies {
   readonly attestationProvider?: {
     getAttestation(params: AttestationRequestParams): Promise<AttestationReport>;
   };
+  readonly settlementHealthMonitor?: Pick<
+    SettlementHealthMonitor,
+    "getSnapshot" | "recordSuccess" | "recordFailure" | "stop"
+  >;
 }
 
 async function readBody<T>(req: IncomingMessage): Promise<T> {
@@ -252,16 +268,6 @@ function isValidAdminToken(req: IncomingMessage, founderAdminToken: string | und
   return givenBuf.length === expectedBuf.length && timingSafeEqual(givenBuf, expectedBuf);
 }
 
-function redactErrorText(err: unknown, targetUrl?: string): string {
-  let msg = err instanceof Error ? err.message : String(err);
-  if (targetUrl && msg.includes(targetUrl)) {
-    msg = msg.split(targetUrl).join(redactRpcUrl(targetUrl));
-  }
-  return msg
-    .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1")
-    .replace(/([?&](?:api[-_]?key|apikey|d?key|token|access[-_]?token|secret)=)[^&\s)'"]+/gi, "$1[REDACTED]");
-}
-
 function logEvent(level: number, msg: string, fields: Record<string, unknown> = {}): void {
   // Never log secrets or userFarId <-> recipientW mappings
   console.log(JSON.stringify({ t: new Date().toISOString(), level, svc: "blindfill-solver", msg, ...fields }));
@@ -305,6 +311,17 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
   const chainMutex = deps.chainMutex ?? new AsyncKeyedMutex();
   const attestationProvider = deps.attestationProvider ?? new DstackAttestationProvider();
   const { config, ledger, demoGuard, settlement, executors } = deps;
+
+  function getSanitizedSettlementHealth(): SettlementHealthSnapshot {
+    const snap = deps.settlementHealthMonitor?.getSnapshot();
+    if (!snap) return DEFAULT_HEALTH_SNAPSHOT;
+    return {
+      status: snap.status === "unavailable" ? "unavailable" : "ok",
+      reason: typeof snap.reason === "string" ? snap.reason : null,
+      sinceMs: typeof snap.sinceMs === "number" && Number.isFinite(snap.sinceMs) ? snap.sinceMs : null,
+      lastCheckedMs: typeof snap.lastCheckedMs === "number" && Number.isFinite(snap.lastCheckedMs) ? snap.lastCheckedMs : null,
+    };
+  }
 
   async function buildStreamFrame(tok: CatalogToken, tf: CandleTf) {
     // Hard rule: 4s SSE ticks NEVER call Codex; use cached bars/insights + FREE DexScreener live spot price.
@@ -374,6 +391,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       candle,
       trades: insights.recentTrades.slice(0, 30),
       updatedAt: Date.now(),
+      settlementHealth: getSanitizedSettlementHealth(),
     };
   }
 
@@ -428,6 +446,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             solverFarId: settlement.getSolverFarId(),
             chainAddresses: chainAddrs,
             floats: ledger.snapshot(),
+            settlementHealth: getSanitizedSettlementHealth(),
             ...(deps.autoRebalancer ? { rebalancer: deps.autoRebalancer.getStatus() } : {}),
           },
           cors,
@@ -580,7 +599,13 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           const snap = await buildStreamFrame(tok, tf);
           writeEvent("snapshot", snap);
         } catch {
-          writeEvent("snapshot", { priceUsd: tok.priceUsd, candle: null, trades: [], updatedAt: Date.now() });
+          writeEvent("snapshot", {
+            priceUsd: tok.priceUsd,
+            candle: null,
+            trades: [],
+            updatedAt: Date.now(),
+            settlementHealth: getSanitizedSettlementHealth(),
+          });
         }
 
         if (!closed && !req.destroyed && !res.destroyed && !res.writableEnded) {
@@ -794,13 +819,25 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           hdrs.authorization = `Bearer ${deps.oneClickApiKey}`;
         }
         const targetUrl = `https://1click.chaindefuser.com${ocPath}${url.search}`;
-        const r = await fetch(targetUrl, {
-          method: req.method,
-          headers: hdrs,
-          body: rawBody,
-          signal: AbortSignal.timeout(25_000),
-        });
+        let r: Response;
+        try {
+          r = await fetch(targetUrl, {
+            method: req.method,
+            headers: hdrs,
+            body: rawBody,
+            signal: AbortSignal.timeout(25_000),
+          });
+        } catch (railErr) {
+          deps.settlementHealthMonitor?.recordFailure(railErr);
+          throw railErr;
+        }
         const text = await r.text();
+        if (r.ok && (ocPath === "/v0/quote" || ocPath === "/v0/submit-intent")) {
+          deps.settlementHealthMonitor?.recordSuccess();
+        } else if (!r.ok && (r.status >= 500 || isHtmlOrCloudflareBody(text))) {
+          // Never let user-initiated proxied 400s trip global settlementHealth; only 5xx or HTML/Cloudflare outages
+          deps.settlementHealthMonitor?.recordFailure(text, r.status);
+        }
         if (ocPath === "/v0/quote" && r.ok) {
           try {
             const qj = JSON.parse(text) as { quote?: { depositAddress?: string } };
@@ -916,10 +953,12 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
               assetId: config.farUsdcAssetId,
               amount: payUnits.toString(),
             });
+            deps.settlementHealthMonitor?.recordSuccess();
             expectedDepositAddress = prepPay.depositAddress;
             expectedPayload = prepPay.unsignedPayload;
             allowedRailDeposits.add(prepPay.depositAddress);
           } catch (e) {
+            deps.settlementHealthMonitor?.recordFailure(e);
             ledger.release(quoteId);
             throw e;
           }
@@ -1017,7 +1056,13 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             amount: stored.response.payAmount,
             state: "INTENT_SUBMITTED",
           });
-          const sub = await settlement.submitUserPayment(body.signedPaymentIntent, depositAddress);
+          let sub: { readonly intentId: string; readonly ackMs: number };
+          try {
+            sub = await settlement.submitUserPayment(body.signedPaymentIntent, depositAddress);
+          } catch (subErr) {
+            deps.settlementHealthMonitor?.recordFailure(subErr);
+            throw subErr;
+          }
           traceSteps.push({
             step: "far-submit",
             label: "Private intent submitted to intents.far",
@@ -1046,7 +1091,16 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
               allowOptimisticDemoAck: false,
             });
           } catch (finErr) {
+            deps.settlementHealthMonitor?.recordFailure(finErr);
             await storagePrepPromise;
+            const finMsg = redactErrorText(finErr);
+            if (isUpstreamSettlementUnavailable(finErr) || /timed?\s*out|timeout/i.test(finMsg)) {
+              throw new SolverClassifiedError(
+                "Settlement confirmation is delayed while NEAR Intents recovers. Your transaction is tracked for automatic recovery — do not retry.",
+                "SETTLEMENT_PENDING",
+                "vault",
+              );
+            }
             throw finErr;
           }
           if (fin.status === "REFUNDED" || fin.status === "FAILED") {
@@ -1058,6 +1112,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             await storagePrepPromise;
             throw new Error(`intents.far settlement ended ${fin.status}`);
           }
+          deps.settlementHealthMonitor?.recordSuccess();
           if (fin.amountIn && /^\d+$/.test(fin.amountIn) && BigInt(fin.amountIn) > 0n && BigInt(fin.amountIn) < BigInt(stored.response.payAmount)) {
             await storagePrepPromise;
             throw new Error(`Settled payment ${fin.amountIn} < quoted ${stored.response.payAmount}`);
@@ -1085,13 +1140,29 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             }
             // Proven pre-broadcast failure: transition to idempotent REFUND_SUBMITTED before crediting
             settlement.transitionObligation?.(depositAddress, { state: "PAID" });
-            const cred = await settlement.creditUserPrivateBalance(
-              verifiedSignerId,
-              stored.response.payAsset,
-              BigInt(stored.response.payAmount),
-              (refundDep) => settlement.transitionObligation?.(depositAddress, { state: "REFUND_SUBMITTED", refundDepositAddress: refundDep }),
-            );
-            if (cred.status === "SUCCESS") settlement.clearObligation?.(depositAddress);
+            try {
+              const cred = await settlement.creditUserPrivateBalance(
+                verifiedSignerId,
+                stored.response.payAsset,
+                BigInt(stored.response.payAmount),
+                (refundDep) => settlement.transitionObligation?.(depositAddress, { state: "REFUND_SUBMITTED", refundDepositAddress: refundDep }),
+              );
+              if (cred.status === "SUCCESS") {
+                deps.settlementHealthMonitor?.recordSuccess();
+                settlement.clearObligation?.(depositAddress);
+              }
+            } catch (credErr) {
+              deps.settlementHealthMonitor?.recordFailure(credErr);
+              const credMsg = redactErrorText(credErr);
+              if (isUpstreamSettlementUnavailable(credErr) || /timed?\s*out|timeout/i.test(credMsg)) {
+                throw new SolverClassifiedError(
+                  "Settlement confirmation is delayed while NEAR Intents recovers. Your transaction is tracked for automatic recovery — do not retry.",
+                  "SETTLEMENT_PENDING",
+                  "vault",
+                );
+              }
+              throw credErr;
+            }
             throw err;
           }
 
@@ -1238,15 +1309,26 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           amount: creditUnits.toString(),
           state: "SELL_CREDIT_PENDING",
         });
-        const cred = await settlement.creditUserPrivateBalance(
-          sq.userFarId,
-          config.farUsdcAssetId,
-          creditUnits,
-          (refundDep) => settlement.transitionObligation?.(obId, { state: "REFUND_SUBMITTED", refundDepositAddress: refundDep }),
-        );
+        let cred: FinalizedPayment;
+        try {
+          cred = await settlement.creditUserPrivateBalance(
+            sq.userFarId,
+            config.farUsdcAssetId,
+            creditUnits,
+            (refundDep) => settlement.transitionObligation?.(obId, { state: "REFUND_SUBMITTED", refundDepositAddress: refundDep }),
+          );
+        } catch (credErr) {
+          deps.settlementHealthMonitor?.recordFailure(credErr);
+          throw new SolverClassifiedError(
+            "On-chain sell succeeded, but private USDC credit is delayed while NEAR Intents recovers. Your credit is journaled for automatic recovery — do not retry.",
+            "CREDIT_PENDING",
+            "vault",
+          );
+        }
         if (cred.status !== "SUCCESS") {
           throw new Error(`Private credit ended ${cred.status}`);
         }
+        deps.settlementHealthMonitor?.recordSuccess();
         settlement.clearObligation?.(obId);
         traceSteps.push({
           step: "far-credit",
@@ -1276,9 +1358,10 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
 
       sendJson(res, 404, { error: "Not found" }, cors);
     } catch (err) {
-      const msg = redactErrorText(err);
-      logEvent(40, "request error", { path, err: msg });
-      sendJson(res, 400, { error: msg }, cors);
+      const rawMsg = redactErrorText(err);
+      const classified = classifySolverError(err);
+      logEvent(40, "request error", { path, code: classified.code, stage: classified.stage, err: rawMsg });
+      sendJson(res, 400, { error: classified.message, code: classified.code, stage: classified.stage }, cors);
     }
   });
 
@@ -1287,6 +1370,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
   server.headersTimeout = 66_000;
 
   server.on("close", () => {
+    deps.settlementHealthMonitor?.stop();
     for (const cleanup of [...activeStreams]) cleanup();
   });
 

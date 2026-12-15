@@ -49,6 +49,8 @@ import {
 import { FloatLedger } from "./ledger/float-ledger.js";
 import { fetchRebalanceQuotes } from "./rebalancer/loop.js";
 import { createSolverServer, isPlausibleSpotPrice, validateChainTokenAddress } from "./server.js";
+import { classifySolverError } from "./errors.js";
+import { SettlementHealthMonitor } from "./settlement/health-monitor.js";
 import { loadConfigFromEnv } from "./config.js";
 import { atomicWriteJson } from "./fs-atomic.js";
 import { OneClickFarTransport } from "./settlement/oneclick-far.js";
@@ -9147,6 +9149,650 @@ describe("@unrlzd/blindfill-solver", () => {
     } finally {
       await near.flushPendingInits();
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("SettlementHealthMonitor applies 2-strike debounce, ignores HTTP 429, recovers in 1 hit, and supports live traffic fast-path", async () => {
+    let now = 1_770_000_000_000;
+    const probeBodies: Array<Record<string, unknown>> = [];
+    const responses: Array<{ status: number; bodyText?: string; throwErr?: Error }> = [
+      { status: 521, bodyText: "<!DOCTYPE html><html><title>521 Web server is down</title></html>" },
+      { status: 429, bodyText: '{"message":"Too Many Requests"}' },
+      { status: 400, bodyText: '{"message":"Quoting for this pair is not available","correlationId":"corr-xyz"}' },
+      { status: 200, bodyText: '{"quote":{"amountIn":"1000000"}}' },
+    ];
+    let idx = 0;
+
+    const farUsdc = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
+    const solverFarId = "a".repeat(64);
+    const monitor = new SettlementHealthMonitor({
+      apiKey: "secret_oneclick_jwt_do_not_leak",
+      farUsdcAssetId: farUsdc,
+      solverFarId,
+      okIntervalMs: 60_000,
+      unavailableIntervalMs: 30_000,
+      nowFn: () => now,
+      fetchFn: (async (_url, init) => {
+        probeBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        const next = responses[idx++] ?? { status: 200, bodyText: "{}" };
+        if (next.throwErr) throw next.throwErr;
+        return new Response(next.bodyText ?? "", { status: next.status });
+      }) as typeof fetch,
+    });
+
+    // Initial state is fail-open "ok"
+    expect(monitor.getSnapshot()).toEqual({
+      status: "ok",
+      reason: null,
+      sinceMs: null,
+      lastCheckedMs: null,
+    });
+
+    // 1st strike (521 HTML): stays "ok" (2-strike debounce)
+    now += 1_000;
+    const afterStrike1 = await monitor.checkNow();
+    expect(afterStrike1.status).toBe("ok");
+    expect(afterStrike1.reason).toBeNull();
+    expect(afterStrike1.lastCheckedMs).toBe(now);
+    // Verify exact $0 dry CONFIDENTIAL_INTENTS quote payload with distinct refundTo !== recipient
+    expect(probeBodies[0]).toMatchObject({
+      dry: true,
+      swapType: "EXACT_INPUT",
+      originAsset: farUsdc,
+      destinationAsset: farUsdc,
+      depositType: "CONFIDENTIAL_INTENTS",
+      recipientType: "CONFIDENTIAL_INTENTS",
+      refundType: "CONFIDENTIAL_INTENTS",
+      amount: "1000000",
+      refundTo: "11".repeat(32),
+      recipient: solverFarId,
+    });
+    expect(probeBodies[0]?.refundTo).not.toBe(probeBodies[0]?.recipient);
+
+    // HTTP 429 rate-limit MUST NOT count as strike 2
+    now += 1_000;
+    const after429 = await monitor.checkNow();
+    expect(after429.status).toBe("ok");
+    expect(after429.reason).toBeNull();
+
+    // 2nd consecutive real unavailability (400 Quoting not available): flips to "unavailable"
+    now += 1_000;
+    const afterStrike2 = await monitor.checkNow();
+    expect(afterStrike2).toEqual({
+      status: "unavailable",
+      reason: "NEAR Intents private settlement is temporarily unavailable.",
+      sinceMs: now,
+      lastCheckedMs: now,
+    });
+    expect(JSON.stringify(afterStrike2)).not.toContain("corr-xyz");
+    expect(JSON.stringify(afterStrike2)).not.toContain("secret_oneclick_jwt");
+    expect(JSON.stringify(afterStrike2)).not.toContain("1click.chaindefuser.com");
+    expect(JSON.stringify(afterStrike2).toLowerCase()).not.toContain("1click is down");
+
+    // 1-hit recovery via HTTP 200 dry quote
+    now += 1_000;
+    const afterRecover = await monitor.checkNow();
+    expect(afterRecover).toEqual({
+      status: "ok",
+      reason: null,
+      sinceMs: null,
+      lastCheckedMs: now,
+    });
+
+    // Live traffic fast-path: recordFailure ignores 429, trips on 2 real upstream failures, recordSuccess recovers in 1 hit
+    now += 1_000;
+    monitor.recordFailure(new Error("HTTP 429 Too Many Requests"), 429);
+    expect(monitor.getSnapshot().status).toBe("ok");
+    monitor.recordFailure(new Error('Private payment quote failed (400): {"message":"Quoting for this pair is not available","correlationId":"c1"}'));
+    expect(monitor.getSnapshot().status).toBe("ok");
+    now += 1_000;
+    monitor.recordFailure(new Error("Private payment quote failed (521): <!DOCTYPE html><html>Cloudflare</html>"));
+    expect(monitor.getSnapshot().status).toBe("unavailable");
+    expect(monitor.getSnapshot().sinceMs).toBe(now);
+
+    now += 1_000;
+    const recoveredByTraffic = monitor.recordSuccess();
+    expect(recoveredByTraffic).toEqual({
+      status: "ok",
+      reason: null,
+      sinceMs: null,
+      lastCheckedMs: now,
+    });
+
+    // Injectable probeFn + timer lifecycle cleans up cleanly on stop()
+    let probeCalls = 0;
+    const timedMonitor = new SettlementHealthMonitor({
+      farUsdcAssetId: farUsdc,
+      solverFarId,
+      okIntervalMs: 25,
+      unavailableIntervalMs: 15,
+      probeFn: async () => {
+        probeCalls += 1;
+        return { status: 200 };
+      },
+    });
+    timedMonitor.start();
+    await new Promise((r) => setTimeout(r, 70));
+    timedMonitor.stop();
+    const stoppedCalls = probeCalls;
+    expect(stoppedCalls).toBeGreaterThanOrEqual(2);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(probeCalls).toBe(stoppedCalls);
+  });
+
+  it("exposes sanitized settlementHealth in /healthz and /v1/stream SSE, stays strictly fail-open on /v1/quote, and classifies upstream errors cleanly", async () => {
+    const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: "health-test-code" });
+    const ledger = new FloatLedger();
+    ledger.setChainFloat("solana", 5_000_000_000n, 10_000_000n);
+    const demoGuard = new DemoGuard({
+      masterSecret: "health-test-secret",
+      inviteCodes: ["health-test-code"],
+      maxBudgetUsd: 10,
+      maxSwapUsd: 2,
+    });
+    const session = demoGuard.authenticateInvite("health-test-code");
+
+    const monitor = new SettlementHealthMonitor({
+      farUsdcAssetId: config.farUsdcAssetId,
+      solverFarId: "b".repeat(64),
+      probeFn: async () => ({ status: 521, bodyText: "<!DOCTYPE html><html>521</html>" }),
+    });
+    // Trip monitor to unavailable (2 strikes)
+    await monitor.checkNow();
+    await monitor.checkNow();
+    expect(monitor.getSnapshot().status).toBe("unavailable");
+
+    let failQuoteMode: "none" | "quoting-unavailable" | "amount-too-low" = "none";
+    const { server } = createSolverServer({
+      config,
+      oneClickApiKey: "secret_key_never_exposed",
+      demoModeOnly: true,
+      ledger,
+      demoGuard,
+      settlementHealthMonitor: monitor,
+      settlement: {
+        mode: "oneclick-far-http",
+        getSolverFarId: () => "b".repeat(64),
+        preparePaymentForQuote: async () => {
+          if (failQuoteMode === "quoting-unavailable") {
+            throw new Error(
+              'Private payment quote failed (400): {"message":"Quoting for this pair is not available","correlationId":"corr_live_987"}',
+            );
+          }
+          if (failQuoteMode === "amount-too-low") {
+            throw new Error('Private payment quote failed (400): {"message":"Amount is too low","correlationId":"corr_low_123"}');
+          }
+          return {
+            quoteId: "q_far_1",
+            depositAddress: "d".repeat(64),
+            unsignedPayload: "{}",
+            amountIn: "1020000",
+          };
+        },
+        submitUserPayment: async () => ({ intentId: "i_1", ackMs: 10 }),
+        waitForFinality: async () => ({ intentId: "i_1", status: "SUCCESS", settlementMs: 10, amountIn: "1020000", amountOut: "1020000" }),
+        creditUserPrivateBalance: async () => ({ intentId: "c_1", status: "SUCCESS", settlementMs: 10, amountIn: "1000000", amountOut: "1000000" }),
+      },
+      executors: {
+        solana: {
+          chain: "solana",
+          getSolverAddress: () => "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
+          getFloatBalance: async () => 5_000_000_000n,
+          quoteBuy: async () => ({
+            chain: "solana",
+            tokenOut: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+            amountInNative: "10000000",
+            amountInUsd: 1,
+            expectedOut: "2000000",
+            minAmountOut: "1940000",
+            expectedOutUsd: 1,
+            slippageBps: 300,
+            solverChainAddress: "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
+            refundableOverhead: { nativeAmount: "0", nativeSymbol: "SOL", usdEstimate: 0, description: "none" },
+            rawContext: {},
+          }),
+          executeBuy: async () => {
+            throw new Error("not used");
+          },
+          prepareSell: async () => {
+            throw new Error("not used");
+          },
+          submitSell: async () => {
+            throw new Error("not used");
+          },
+        },
+      },
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1) /healthz exposes strictly sanitized settlementHealth
+      const hRes = await fetch(`${baseUrl}/healthz`);
+      expect(hRes.status).toBe(200);
+      const hJson = (await hRes.json()) as { settlementHealth?: Record<string, unknown> };
+      expect(Object.keys(hJson.settlementHealth ?? {}).sort()).toEqual(["lastCheckedMs", "reason", "sinceMs", "status"]);
+      expect(hJson.settlementHealth?.status).toBe("unavailable");
+      expect(hJson.settlementHealth?.reason).toBe("NEAR Intents private settlement is temporarily unavailable.");
+
+      // 2) /v1/stream SSE snapshot includes settlementHealth
+      const sseFrame = await new Promise<string>((resolve, reject) => {
+        const req = httpRequest(
+          `${baseUrl}/v1/stream?chain=solana&address=JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN&tf=15m`,
+          (res) => {
+            let buf = "";
+            res.on("data", (ch) => {
+              buf += ch.toString("utf8");
+              if (buf.includes("\n\n")) {
+                req.destroy();
+                resolve(buf);
+              }
+            });
+          },
+        );
+        req.on("error", (e) => {
+          if ((e as NodeJS.ErrnoException).code !== "ECONNRESET") reject(e);
+        });
+        req.end();
+      });
+      const dataLine = sseFrame.split("\n").find((l) => l.startsWith("data: "));
+      expect(dataLine).toBeTruthy();
+      const snap = JSON.parse(dataLine!.slice("data: ".length)) as { settlementHealth?: Record<string, unknown> };
+      expect(snap.settlementHealth?.status).toBe("unavailable");
+      expect(snap.settlementHealth?.reason).toBe("NEAR Intents private settlement is temporarily unavailable.");
+
+      // 3) Strictly advisory & fail-open: /v1/quote STILL succeeds while monitor is "unavailable" AND recovers monitor in 1 hit!
+      const qOkRes = await fetch(`${baseUrl}/v1/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-demo-token": session.sessionToken },
+        body: JSON.stringify({
+          chain: "solana",
+          side: "buy",
+          tokenIn: config.farUsdcAssetId,
+          tokenOut: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+          amountIn: "1000000",
+          slippageBps: 300,
+          userFarId: session.farAccountId,
+        }),
+      });
+      expect(qOkRes.status).toBe(200);
+      expect(monitor.getSnapshot().status).toBe("ok");
+
+      // 4) Two live quote failures with upstream "Quoting for this pair is not available" return sanitized error+code+stage AND flip monitor fast-path
+      failQuoteMode = "quoting-unavailable";
+      for (let i = 0; i < 2; i++) {
+        const qFailRes = await fetch(`${baseUrl}/v1/quote`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-demo-token": session.sessionToken },
+          body: JSON.stringify({
+            chain: "solana",
+            side: "buy",
+            tokenIn: config.farUsdcAssetId,
+            tokenOut: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+            amountIn: "1000000",
+            slippageBps: 300,
+            userFarId: session.farAccountId,
+          }),
+        });
+        expect(qFailRes.status).toBe(400);
+        const errBody = (await qFailRes.json()) as { error: string; code: string; stage: string };
+        expect(errBody.error).toBe(
+          "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+        );
+        expect(errBody.code).toBe("SETTLEMENT_UNAVAILABLE");
+        expect(errBody.stage).toBe("vault");
+        expect(errBody.error).not.toContain("corr_live_987");
+        expect(errBody.error).not.toContain("{");
+      }
+      expect(monitor.getSnapshot().status).toBe("unavailable");
+
+      // 5) P1 #1: Two "Amount is too low" 400 failures leave settlementHealth === "ok" and return clean amount message
+      monitor.recordSuccess();
+      expect(monitor.getSnapshot().status).toBe("ok");
+      failQuoteMode = "amount-too-low";
+      for (let i = 0; i < 2; i++) {
+        const lowRes = await fetch(`${baseUrl}/v1/quote`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-demo-token": session.sessionToken },
+          body: JSON.stringify({
+            chain: "solana",
+            side: "buy",
+            tokenIn: config.farUsdcAssetId,
+            tokenOut: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+            amountIn: "1000000",
+            slippageBps: 300,
+            userFarId: session.farAccountId,
+          }),
+        });
+        expect(lowRes.status).toBe(400);
+        const lowBody = (await lowRes.json()) as { error: string; code: string; stage: string };
+        expect(lowBody.code).toBe("SOLVER_ERROR");
+        expect(lowBody.code).not.toBe("SETTLEMENT_UNAVAILABLE");
+        expect(lowBody.stage).toBe("vault");
+        expect(lowBody.error.toLowerCase()).toContain("amount");
+        expect(lowBody.error).not.toContain("corr_low_123");
+      }
+      expect(monitor.getSnapshot().status).toBe("ok");
+
+      // 6) P1 #2: /v1/rail/v0/quote returning 400 "Quoting for this pair is not available" MUST NOT trip settlementHealth, whereas 521 HTML DOES
+      const origFetch = globalThis.fetch;
+      let railStubMode: "400-quoting" | "521-html" = "400-quoting";
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (target.startsWith("https://1click.chaindefuser.com/")) {
+          if (railStubMode === "400-quoting") {
+            return new Response(
+              JSON.stringify({ message: "Quoting for this pair is not available", correlationId: "rail_400" }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response("<!DOCTYPE html><html><title>521 Web server is down</title></html>", {
+            status: 521,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+      try {
+        const railPayload = JSON.stringify({
+          depositType: "CONFIDENTIAL_INTENTS",
+          recipientType: "CONFIDENTIAL_INTENTS",
+          recipient: "b".repeat(64),
+          originAsset: config.farUsdcAssetId,
+          destinationAsset: config.farUsdcAssetId,
+          amount: "1000000",
+        });
+        for (let i = 0; i < 2; i++) {
+          const r400 = await origFetch(`${baseUrl}/v1/rail/v0/quote`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-demo-token": session.sessionToken },
+            body: railPayload,
+          });
+          expect(r400.status).toBe(400);
+        }
+        expect(monitor.getSnapshot().status).toBe("ok");
+
+        railStubMode = "521-html";
+        for (let i = 0; i < 2; i++) {
+          const r521 = await origFetch(`${baseUrl}/v1/rail/v0/quote`, {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-demo-token": session.sessionToken },
+            body: railPayload,
+          });
+          expect(r521.status).toBe(521);
+        }
+        expect(monitor.getSnapshot().status).toBe("unavailable");
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("classifySolverError maps all failure categories cleanly, redacts secrets, and never leaks raw JSON/HTML or says '1Click is down'", () => {
+    const html521 = classifySolverError(
+      new Error("Private payment quote failed (521): <!DOCTYPE html><html><head><title>521 Web server is down</title></head></html>"),
+    );
+    expect(html521).toEqual({
+      message: "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      code: "SETTLEMENT_UNAVAILABLE",
+      stage: "vault",
+    });
+
+    const quoting400 = classifySolverError(
+      new Error('Private payment quote failed (400): {"message":"Quoting for this pair is not available","correlationId":"cid_456"}'),
+    );
+    expect(quoting400).toEqual({
+      message: "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      code: "SETTLEMENT_UNAVAILABLE",
+      stage: "vault",
+    });
+
+    const insuffBal = classifySolverError(new Error("submit-intent failed (400): insufficient private USDC balance"));
+    expect(insuffBal).toEqual({
+      message: "Insufficient private USDC balance for this trade. Try a smaller amount or sell an existing position.",
+      code: "INSUFFICIENT_BALANCE",
+      stage: "vault",
+    });
+
+    const dexRoute = classifySolverError(new Error("Jupiter quote HTTP 400: NO_ROUTES_FOUND due to high price impact"));
+    expect(dexRoute).toEqual({
+      message: "No liquid DEX route available at this size or slippage. Try a smaller amount or higher slippage.",
+      code: "DEX_ROUTE_UNAVAILABLE",
+      stage: "dex",
+    });
+
+    const floatRebal = classifySolverError(new Error("INSUFFICIENT_SOLVER_FLOAT on base: requested=100, free=10"));
+    expect(floatRebal).toEqual({
+      message: "Solver float on this chain is temporarily rebalancing. Try another chain or retry in 1 minute.",
+      code: "FLOAT_REBALANCING",
+      stage: "solver",
+    });
+
+    const rpcTimeout = classifySolverError(new Error("Solana tx 5abc confirm timeout"));
+    expect(rpcTimeout).toEqual({
+      message: "Network confirmation timed out. Check your positions before retrying.",
+      code: "CHAIN_TIMEOUT",
+      stage: "dex",
+    });
+
+    const demoCap = classifySolverError(new Error("Demo swap cap $2.00 exceeded ($5.00)"));
+    expect(demoCap.code).toBe("DEMO_SWAP_CAP");
+    expect(demoCap.stage).toBe("auth");
+
+    const invalidInvite = classifySolverError(new Error("Invalid invite password"));
+    expect(invalidInvite.code).toBe("INVALID_INVITE");
+    expect(invalidInvite.stage).toBe("auth");
+
+    const redacted = classifySolverError(
+      new Error("RPC failed at https://user:pw@rpc.example/?api-key=SUPERSECRET999 Bearer jwt_secret_token\n    at doWork (/app/server.ts:42:10)"),
+    );
+    expect(redacted.message).not.toContain("SUPERSECRET999");
+    expect(redacted.message).not.toContain("jwt_secret_token");
+    expect(redacted.message).not.toContain("user:pw");
+    expect(redacted.message).not.toContain("/app/server.ts");
+
+    const noDownPhrase = classifySolverError(new Error("Upstream notice: 1Click is down right now"));
+    expect(noDownPhrase.message.toLowerCase()).not.toContain("1click is down");
+    expect(noDownPhrase.message.toLowerCase()).toContain("temporarily unavailable");
+
+    // P1 #1: Arbitrary 400 "Amount is too low" is NOT SETTLEMENT_UNAVAILABLE
+    const amtLow = classifySolverError(
+      new Error('Private payment quote failed (400): {"message":"Amount is too low","correlationId":"cid_amt"}'),
+    );
+    expect(amtLow.code).toBe("SOLVER_ERROR");
+    expect(amtLow.stage).toBe("vault");
+    expect(amtLow.message.toLowerCase()).toContain("amount");
+    expect(amtLow.message).not.toContain("cid_amt");
+
+    // P1 #3: DEX / RPC 5xx or HTML returns stage="dex" and NEVER claims "No funds were moved"
+    const jup503 = classifySolverError("Jupiter quote failed (503): <html>Bad Gateway</html>");
+    expect(jup503.stage).toBe("dex");
+    expect(jup503.code).toBe("DEX_ROUTE_UNAVAILABLE");
+    expect(jup503.message.toLowerCase()).not.toContain("no funds were moved");
+    expect(jup503.message).not.toContain("<html");
+  });
+
+  it("post-move settlement errors (/v1/sell-submit credit & /v1/fill waitForFinality) return CREDIT_PENDING / SETTLEMENT_PENDING and NEVER say 'No funds were moved'", async () => {
+    const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: "post-move-code" });
+    const ledger = new FloatLedger();
+    ledger.setChainFloat("solana", 5_000_000_000n, 10_000_000n);
+    const demoGuard = new DemoGuard({
+      masterSecret: "post-move-secret",
+      inviteCodes: ["post-move-code"],
+      maxBudgetUsd: 10,
+      maxSwapUsd: 2,
+    });
+    const session = demoGuard.authenticateInvite("post-move-code");
+    const far = deriveFarAccount(Buffer.from(session.disposableRootHex, "hex"));
+    const walletW = deriveFreshWallet(Buffer.from(session.disposableRootHex, "hex"), "solana", 0).address;
+    const jupMint = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+    ledger.recordDelivery("solana", walletW, jupMint, 1_000_000n);
+
+    const monitor = new SettlementHealthMonitor({
+      farUsdcAssetId: config.farUsdcAssetId,
+      solverFarId: "e".repeat(64),
+      probeFn: async () => ({ status: 200 }),
+    });
+
+    const depositAddr = "d".repeat(64);
+    const { server } = createSolverServer({
+      config,
+      oneClickApiKey: "test-key",
+      demoModeOnly: true,
+      ledger,
+      demoGuard,
+      settlementHealthMonitor: monitor,
+      settlement: {
+        mode: "oneclick-far-http",
+        getSolverFarId: () => "e".repeat(64),
+        preparePaymentForQuote: async (req) => ({
+          quoteId: "q_post_1",
+          depositAddress: depositAddr,
+          unsignedPayload: JSON.stringify({
+            signer_id: req.userFarId,
+            verifying_contract: "intents.far",
+            deadline: new Date(Date.now() + 600_000).toISOString(),
+            nonce: "nonce1",
+            intents: [{ intent: "transfer", receiver_id: depositAddr, tokens: { [req.assetId]: req.amount } }],
+          }),
+          amountIn: req.amount,
+        }),
+        submitUserPayment: async () => ({ intentId: "intent_1", ackMs: 15 }),
+        waitForFinality: async () => {
+          throw new Error("1Click status failed (503): <html>Service Unavailable</html>");
+        },
+        creditUserPrivateBalance: async () => {
+          throw new Error("Private payment quote failed (521): <!DOCTYPE html><html>521 Web server is down</html>");
+        },
+      },
+      executors: {
+        solana: {
+          chain: "solana",
+          getSolverAddress: () => "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
+          getFloatBalance: async () => 5_000_000_000n,
+          quoteBuy: async () => ({
+            chain: "solana",
+            tokenOut: jupMint,
+            amountInNative: "10000000",
+            amountInUsd: 1,
+            expectedOut: "2000000",
+            minAmountOut: "1940000",
+            expectedOutUsd: 1,
+            slippageBps: 300,
+            solverChainAddress: "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
+            refundableOverhead: { nativeAmount: "0", nativeSymbol: "SOL", usdEstimate: 0, description: "none" },
+            rawContext: {},
+          }),
+          executeBuy: async () => {
+            throw new Error("should not reach executeBuy");
+          },
+          prepareSell: async (req) => ({
+            quoteId: req.quoteId,
+            chain: "solana",
+            expectedOut: "1000000",
+            minAmountOut: "950000",
+            expectedOutUsd: 1.0,
+            solverChainAddress: "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
+            expiresAtMs: Date.now() + 30_000,
+            signingPayload: { kind: "solana-vtx", txBase64: "AA==" },
+          }),
+          submitSell: async () => ({
+            txHash: "solSellTx123",
+            explorerUrl: "https://solscan.io/tx/solSellTx123",
+            walletAddressW: walletW,
+            tokenAddress: jupMint,
+            soldAmount: "1000000",
+            proceedsNative: "10000000",
+            proceedsUsd: 1.0,
+            chainMs: 120,
+            rpcChecks: [],
+          }),
+        },
+      },
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const hdrs = { "content-type": "application/json", "x-demo-token": session.sessionToken };
+
+    try {
+      // 1) /v1/sell-submit: on-chain sell succeeds, 521 on creditUserPrivateBalance -> CREDIT_PENDING (never "No funds were moved")
+      const prepRes = await fetch(`${baseUrl}/v1/sell-prepare`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          chain: "solana",
+          tokenAddress: jupMint,
+          amountIn: "1000000",
+          walletAddressW: walletW,
+          walletPublicKeyW: walletW,
+          slippageBps: 500,
+          userFarId: session.farAccountId,
+        }),
+      });
+      expect(prepRes.status).toBe(200);
+      const prep = (await prepRes.json()) as { quoteId: string };
+
+      const sellRes = await fetch(`${baseUrl}/v1/sell-submit`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          quoteId: prep.quoteId,
+          chain: "solana",
+          walletAddressW: walletW,
+          userFarId: session.farAccountId,
+          signedPayload: { kind: "solana-vtx", signedTxBase64: "AA==" },
+        }),
+      });
+      expect(sellRes.status).toBe(400);
+      const sellErr = (await sellRes.json()) as { error: string; code: string; stage: string };
+      expect(sellErr.code).toBe("CREDIT_PENDING");
+      expect(sellErr.stage).toBe("vault");
+      expect(sellErr.error).toContain("journaled for automatic recovery");
+      expect(sellErr.error.toLowerCase()).not.toContain("no funds were moved");
+
+      // 2) /v1/fill: submitUserPayment succeeded, 503 on waitForFinality -> SETTLEMENT_PENDING (never "No funds were moved")
+      const quoteRes = await fetch(`${baseUrl}/v1/quote`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          chain: "solana",
+          side: "buy",
+          tokenIn: config.farUsdcAssetId,
+          tokenOut: jupMint,
+          amountIn: "1000000",
+          slippageBps: 300,
+          userFarId: session.farAccountId,
+        }),
+      });
+      expect(quoteRes.status).toBe(200);
+      const quote = (await quoteRes.json()) as { quoteId: string; depositAddress: string; unsignedPaymentPayload: string };
+      const signedPaymentIntent = far.signRawPayload(quote.unsignedPaymentPayload);
+
+      const fillRes = await fetch(`${baseUrl}/v1/fill`, {
+        method: "POST",
+        headers: hdrs,
+        body: JSON.stringify({
+          quoteId: quote.quoteId,
+          recipientW: walletW,
+          depositAddress: quote.depositAddress,
+          signedPaymentIntent,
+          userFarId: session.farAccountId,
+        }),
+      });
+      expect(fillRes.status).toBe(400);
+      const fillErr = (await fillRes.json()) as { error: string; code: string; stage: string };
+      expect(fillErr.code).toBe("SETTLEMENT_PENDING");
+      expect(fillErr.stage).toBe("vault");
+      expect(fillErr.error).toContain("tracked for automatic recovery");
+      expect(fillErr.error.toLowerCase()).not.toContain("no funds were moved");
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
     }
   });
 });

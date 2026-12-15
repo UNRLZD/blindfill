@@ -417,6 +417,19 @@ function createMockHandler(sdk, state, certSpkiSha256, dcapChain) {
       }
 
       if (req.method === "POST" && path === "/v1/quote") {
+        if (state.quoteUpstreamFailure === "521-html") {
+          const html = "<!DOCTYPE html><html><head><title>521: Web server is down</title></head><body>Cloudflare Error 521</body></html>";
+          res.writeHead(521, { "content-type": "text/html", "content-length": Buffer.byteLength(html) });
+          res.end(html);
+          return;
+        }
+        if (state.quoteUpstreamFailure === "400-quoting-unavailable") {
+          send(400, {
+            error:
+              'Private payment quote failed (400): {"message":"Quoting for this pair is not available","correlationId":"corr_cli_555"}',
+          });
+          return;
+        }
         const sess = state.sessions.get(req.headers["x-demo-token"]);
         if (!sess) {
           send(401, { error: "Valid demo session required" });
@@ -728,6 +741,7 @@ async function startMockServers(sdk, certDir) {
     inflatedPayAmount: false,
     maliciousSellMode: null,
     objectError: false,
+    quoteUpstreamFailure: null,
     balanceUnits: 4_000_000n,
     sessions: new Map(),
     calls: [],
@@ -759,6 +773,7 @@ async function startMockServers(sdk, certDir) {
       state.inflatedPayAmount = false;
       state.maliciousSellMode = null;
       state.objectError = false;
+      state.quoteUpstreamFailure = null;
       state.balanceUnits = 4_000_000n;
       state.sessions.clear();
       state.calls.length = 0;
@@ -1976,6 +1991,36 @@ describe("scripts/try-invite.mjs CLI", () => {
       assert.match(res.stdout, /npx -y @unrlzd\/blindfill@latest --code <INVITE_CODE> \[options\]/);
     } finally {
       rmSync(binTmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("(u) formats upstream 521 HTML and 400 'Quoting for this pair is not available' cleanly in --json output without raw HTML/JSON blobs", async () => {
+    for (const mode of ["521-html", "400-quoting-unavailable"]) {
+      mock.reset();
+      mock.state.quoteUpstreamFailure = mode;
+      const res = await runCli([
+        "--code",
+        INVITE_CODE,
+        "--solver",
+        mock.httpUrl,
+        "--key-dir",
+        join(tmpRoot, `err-${mode}`),
+        "--dry",
+        "--json",
+        "--allow-non-tee",
+      ]);
+      assert.notEqual(res.code, 0);
+      const parsed = JSON.parse(res.stdout);
+      assert.equal(parsed.ok, false);
+      assert.equal(
+        parsed.error,
+        "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      );
+      assert.equal(parsed.error.includes("<!DOCTYPE"), false);
+      assert.equal(parsed.error.includes("<html"), false);
+      assert.equal(parsed.error.includes("correlationId"), false);
+      assert.equal(parsed.error.includes("{"), false);
+      assert.equal(parsed.error.toLowerCase().includes("1click is down"), false);
     }
   });
 });

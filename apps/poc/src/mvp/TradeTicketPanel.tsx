@@ -25,6 +25,7 @@ import {
   formatMaxUsd,
   validateBuyRequest,
 } from "../lib/buyLimits.js";
+import { formatUserError, type ErrorStage } from "../lib/formatError.js";
 import {
   groupClosedPositionsByToken,
   groupOpenPositionsByToken,
@@ -123,9 +124,10 @@ function PressureRow(props: {
 }
 
 /** Consumer-friendly 4-hop visual execution stepper shown below the CTA while filling or after completion. */
-function VisualFillStepper(props: {
+export function VisualFillStepper(props: {
   readonly running: boolean;
   readonly error: string | null;
+  readonly errorStage?: ErrorStage | null;
   readonly steps: readonly TraceStep[];
   readonly lastExec: LastExecutionBanner | null;
   readonly chainMeta: { label: string; short: string; icon: string };
@@ -145,7 +147,22 @@ function VisualFillStepper(props: {
     return 3;
   }, [isDone, props.steps.length]);
 
-  const progressPct = isDone ? 100 : Math.min(92, Math.max(16, activeHop * 28 + 14));
+  const resolvedStage: ErrorStage | undefined = useMemo(() => {
+    if (props.errorStage) return props.errorStage;
+    if (props.error) return formatUserError(props.error).stage;
+    return undefined;
+  }, [props.errorStage, props.error]);
+
+  const failedHopIdx = useMemo(() => {
+    if (resolvedStage === "vault") return 0;
+    if (resolvedStage === "solver") return 1;
+    if (resolvedStage === "dex") return 2;
+    if (resolvedStage === "wallet") return 3;
+    return activeHop;
+  }, [resolvedStage, activeHop]);
+
+  const effectiveHop = isFailed ? failedHopIdx : activeHop;
+  const progressPct = isDone ? 100 : Math.min(92, Math.max(16, effectiveHop * 28 + 14));
 
   const hops = [
     { id: "vault", label: "Private Vault", kind: "vault" as const },
@@ -205,12 +222,13 @@ function VisualFillStepper(props: {
 
       <div className="mvp-stepper-hops">
         {hops.map((hop, idx) => {
-          const completed = isDone || idx < activeHop;
-          const failed = isFailed && idx === activeHop;
+          const completed = isDone || idx < effectiveHop;
+          const failed = isFailed && idx === effectiveHop;
           const active = !isDone && !isFailed && idx === activeHop;
           return (
             <div
               key={hop.id}
+              data-hop={hop.id}
               className={`mvp-hop ${completed ? "done" : ""} ${active ? "active" : ""} ${failed ? "failed" : ""}`}
             >
               <div className="mvp-hop-node">
@@ -277,6 +295,7 @@ export interface TradeTicketProps {
   readonly running: boolean;
   readonly busySellId: string | null;
   readonly error: string | null;
+  readonly errorStage?: ErrorStage | null;
   readonly lastExec: LastExecutionBanner | null;
   readonly execChain?: ChainId | null;
   readonly traceSteps?: readonly TraceStep[];
@@ -305,6 +324,7 @@ export function TradeOrderForm(
     | "running"
     | "busySellId"
     | "error"
+    | "errorStage"
     | "lastExec"
     | "execChain"
     | "traceSteps"
@@ -689,6 +709,7 @@ export function TradeOrderForm(
         <VisualFillStepper
           running={busy}
           error={props.error}
+          errorStage={props.errorStage}
           steps={steps}
           lastExec={props.lastExec}
           chainMeta={stepperChainMeta}
@@ -1112,6 +1133,7 @@ export function TradeTicketPanel(props: TradeTicketProps) {
         running={props.running}
         busySellId={props.busySellId}
         error={props.error}
+        errorStage={props.errorStage}
         lastExec={props.lastExec}
         execChain={props.execChain}
         traceSteps={props.traceSteps}
