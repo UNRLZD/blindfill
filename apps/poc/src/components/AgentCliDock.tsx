@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronUp, Copy, Eye, EyeOff, Terminal, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
+import { version as BLINDFILL_SDK_VERSION } from "../../../../packages/sdk/package.json";
 
 export type DockTarget = "agent" | "cli";
 export type DockScope = "verify" | "trade";
@@ -51,33 +52,25 @@ export function buildAgentCliSnippet(opts: AgentCliSnippetOptions): string {
 
   if (opts.target === "agent" && opts.scope === "verify") {
     return [
-      "Clone https://github.com/UNRLZD/blindfill, run pnpm install && pnpm build, then run:",
-      `pnpm --silent try -- --code=${displayCode} --dry --json`,
+      "Run:",
+      `npx -y @unrlzd/blindfill@${BLINDFILL_SDK_VERSION} --code=${displayCode} --dry --json`,
       "Confirm the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, verify a real $1 mainnet quote with $0 spent, and report the output.",
     ].join("\n");
   }
 
   if (opts.target === "agent" && opts.scope === "trade") {
     return [
-      "Clone https://github.com/UNRLZD/blindfill, run pnpm install && pnpm build, then run:",
-      `BLINDFILL_DEMO_ROOT=${displayRoot} pnpm --silent try -- --code=${displayCode} --json`,
+      "Run:",
+      `BLINDFILL_DEMO_ROOT=${displayRoot} npx -y @unrlzd/blindfill@${BLINDFILL_SDK_VERSION} --code=${displayCode} --json`,
       "Verify the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $10 demo session, and share the explorer links.",
     ].join("\n");
   }
 
   if (opts.target === "cli" && opts.scope === "verify") {
-    return [
-      "git clone https://github.com/UNRLZD/blindfill.git && cd blindfill",
-      "pnpm install && pnpm build",
-      `pnpm --silent try -- --code=${displayCode} --dry --json`,
-    ].join("\n");
+    return `npx -y @unrlzd/blindfill@${BLINDFILL_SDK_VERSION} --code=${displayCode} --dry --json`;
   }
 
-  return [
-    "git clone https://github.com/UNRLZD/blindfill.git && cd blindfill",
-    "pnpm install && pnpm build",
-    `BLINDFILL_DEMO_ROOT=${displayRoot} pnpm --silent try -- --code=${displayCode} --json`,
-  ].join("\n");
+  return `BLINDFILL_DEMO_ROOT=${displayRoot} npx -y @unrlzd/blindfill@${BLINDFILL_SDK_VERSION} --code=${displayCode} --json`;
 }
 
 async function copyTextToClipboard(text: string): Promise<boolean> {

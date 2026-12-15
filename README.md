@@ -49,14 +49,17 @@ Sells run in reverse with closed-loop HMAC provenance. The Solver confirms that 
 ### Try Live Mainnet in 15 Seconds (Human or AI Agent)
 
 - **Browser terminal:** Open [https://confidential.unrealized.trade](https://confidential.unrealized.trade) and enter your invite code.
-- **CLI / AI agent:** `pnpm try` verifies the binary Intel TDX Quote v4 chain to Intel's SGX Root CA, pins `MRTD`, `RTMR3`, and `composeHash`, and binds the live TLS SPKI to `report_data` (including via `--via-proxy` / `HTTPS_PROXY`). It then runs a live mainnet buy + sell round-trip and verifies the recipient wallet had 0 prior transactions:
+- **CLI / AI agent (zero clone required):** Run directly via `npx -y @unrlzd/blindfill@latest` (requires Node `>= 22.12`). It verifies the binary Intel TDX Quote v4 chain to Intel's SGX Root CA, pins `MRTD`, `RTMR3`, and `composeHash`, and binds the live TLS SPKI to `report_data` (including via `--via-proxy` / `HTTPS_PROXY`). It then runs a live mainnet buy + sell round-trip and verifies the recipient wallet had 0 prior transactions:
 
 ```bash
-pnpm install && pnpm build
-pnpm try -- --code <YOUR_INVITE_CODE> --json
+# Verify enclave attestation, login, live $1 mainnet quote, and payload ($0 spent)
+npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --dry --json
+
+# Run a live $1 private mainnet buy + reverse sell back to private USDC
+npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --json
 ```
 
-Add `--dry` to verify attestation, login, live quote, and local payment payload checks with zero funds spent. Pass `--chain <solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), or `--buy-only` to skip the reverse exit. For direct `JSON.parse(stdout)` piping without the pnpm header, use `pnpm --silent try -- --code <YOUR_INVITE_CODE> --json` or `node scripts/try-invite.mjs --code <YOUR_INVITE_CODE> --json`. Device-local root keys and `walletIndex` counters persist in `~/.blindfill-cli/` with `0600` file permissions (`0700` directory) so funded invites are never stranded across runs.
+Pass `--chain <solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), or `--buy-only` to skip the reverse exit. When working inside a local clone of this repository, you can also run `pnpm install && pnpm build && pnpm --silent try -- --code <YOUR_INVITE_CODE> --json` (or `node scripts/try-invite.mjs --code <YOUR_INVITE_CODE> --json`). Device-local root keys and `walletIndex` counters persist in `~/.blindfill-cli/` with `0600` file permissions (`0700` directory) so funded invites are never stranded across runs.
 
 ### Workspace Build and Verification
 

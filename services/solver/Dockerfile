@@ -4,6 +4,7 @@ RUN corepack enable && corepack prepare pnpm@10.33.1 --activate
 
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/sdk/package.json packages/sdk/tsconfig.json ./packages/sdk/
+COPY packages/sdk/bin ./packages/sdk/bin
 COPY services/solver/package.json services/solver/tsconfig.json ./services/solver/
 RUN pnpm install --frozen-lockfile --filter @unrlzd/blindfill --filter @unrlzd/blindfill-solver
 
@@ -16,6 +17,7 @@ WORKDIR /app
 RUN corepack enable && corepack prepare pnpm@10.33.1 --activate
 COPY --from=builder /app/package.json /app/pnpm-workspace.yaml /app/pnpm-lock.yaml ./
 COPY --from=builder /app/packages/sdk/package.json ./packages/sdk/
+COPY --from=builder /app/packages/sdk/bin ./packages/sdk/bin
 COPY --from=builder /app/packages/sdk/dist ./packages/sdk/dist
 COPY --from=builder /app/services/solver/package.json ./services/solver/
 COPY --from=builder /app/services/solver/dist ./services/solver/dist

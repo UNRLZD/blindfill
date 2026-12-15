@@ -5,6 +5,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { deriveFarAccount, type AttestationReport } from "@unrlzd/blindfill";
+import sdkPkg from "../../../packages/sdk/package.json";
 import {
   PINNED_TDX_COMPOSE_HASH,
   PINNED_TDX_MRTD,
@@ -646,6 +647,7 @@ describe("BlindFill POC app", () => {
   it("builds all 4 Agent/CLI snippets cleanly with inviteCode interpolation, strict verify/trade separation, and visual masking", () => {
     const code = "UNRLZD-BETA-42";
     const root = "ab".repeat(32);
+    const pinnedPkg = `@unrlzd/blindfill@${sdkPkg.version}`;
 
     const agentVerify = buildAgentCliSnippet({
       target: "agent",
@@ -653,11 +655,16 @@ describe("BlindFill POC app", () => {
       inviteCode: code,
       disposableRootHex: root,
     });
-    expect(agentVerify).toContain("Clone https://github.com/UNRLZD/blindfill, run pnpm install && pnpm build, then run:");
-    expect(agentVerify).toContain(`pnpm --silent try -- --code=${code} --dry --json`);
-    expect(agentVerify).toContain(
-      "Confirm the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, verify a real $1 mainnet quote with $0 spent, and report the output.",
+    expect(agentVerify).toBe(
+      [
+        "Run:",
+        `npx -y ${pinnedPkg} --code=${code} --dry --json`,
+        "Confirm the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, verify a real $1 mainnet quote with $0 spent, and report the output.",
+      ].join("\n"),
     );
+    expect(agentVerify).not.toContain("git clone");
+    expect(agentVerify).not.toContain("pnpm install");
+    expect(agentVerify).not.toContain("pnpm build");
     expect(agentVerify).not.toContain("Intel TDX");
     expect(agentVerify).not.toContain("BLINDFILL_DEMO_ROOT");
     expect(agentVerify).not.toContain(root);
@@ -669,10 +676,16 @@ describe("BlindFill POC app", () => {
       inviteCode: code,
       disposableRootHex: root,
     });
-    expect(agentTrade).toContain(`BLINDFILL_DEMO_ROOT=${root} pnpm --silent try -- --code=${code} --json`);
-    expect(agentTrade).toContain(
-      "Verify the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $10 demo session, and share the explorer links.",
+    expect(agentTrade).toBe(
+      [
+        "Run:",
+        `BLINDFILL_DEMO_ROOT=${root} npx -y ${pinnedPkg} --code=${code} --json`,
+        "Verify the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $10 demo session, and share the explorer links.",
+      ].join("\n"),
     );
+    expect(agentTrade).not.toContain("git clone");
+    expect(agentTrade).not.toContain("pnpm install");
+    expect(agentTrade).not.toContain("pnpm build");
     expect(agentTrade).not.toContain("Intel TDX");
     expect(agentTrade).not.toContain("--dry");
     expect(agentTrade).not.toContain("—");
@@ -683,13 +696,9 @@ describe("BlindFill POC app", () => {
       inviteCode: code,
       disposableRootHex: root,
     });
-    expect(cliVerify).toBe(
-      [
-        "git clone https://github.com/UNRLZD/blindfill.git && cd blindfill",
-        "pnpm install && pnpm build",
-        `pnpm --silent try -- --code=${code} --dry --json`,
-      ].join("\n"),
-    );
+    expect(cliVerify).toBe(`npx -y ${pinnedPkg} --code=${code} --dry --json`);
+    expect(cliVerify).not.toContain("git clone");
+    expect(cliVerify).not.toContain("pnpm install");
     expect(cliVerify).not.toContain("BLINDFILL_DEMO_ROOT");
     expect(cliVerify).not.toContain(root);
 
@@ -699,13 +708,10 @@ describe("BlindFill POC app", () => {
       inviteCode: code,
       disposableRootHex: root,
     });
-    expect(cliTrade).toBe(
-      [
-        "git clone https://github.com/UNRLZD/blindfill.git && cd blindfill",
-        "pnpm install && pnpm build",
-        `BLINDFILL_DEMO_ROOT=${root} pnpm --silent try -- --code=${code} --json`,
-      ].join("\n"),
-    );
+    expect(cliTrade).toBe(`BLINDFILL_DEMO_ROOT=${root} npx -y ${pinnedPkg} --code=${code} --json`);
+    expect(cliTrade).not.toContain("git clone");
+    expect(cliTrade).not.toContain("pnpm install");
+    expect(cliTrade).not.toContain("--dry");
 
     // Masked visual rendering hides live secrets while preserving copyable unmasked snippets
     const maskedTrade = buildAgentCliSnippet({
@@ -715,8 +721,9 @@ describe("BlindFill POC app", () => {
       disposableRootHex: root,
       maskSecrets: true,
     });
-    expect(maskedTrade).toContain(`BLINDFILL_DEMO_ROOT=${MASKED_SECRET_VALUE}`);
-    expect(maskedTrade).toContain(`--code=${MASKED_SECRET_VALUE}`);
+    expect(maskedTrade).toBe(
+      `BLINDFILL_DEMO_ROOT=${MASKED_SECRET_VALUE} npx -y ${pinnedPkg} --code=${MASKED_SECRET_VALUE} --json`,
+    );
     expect(maskedTrade).not.toContain(root);
     expect(maskedTrade).not.toContain(code);
 
@@ -727,7 +734,7 @@ describe("BlindFill POC app", () => {
       disposableRootHex: root,
       maskSecrets: true,
     });
-    expect(maskedVerify).toContain(`--code=${MASKED_SECRET_VALUE} --dry --json`);
+    expect(maskedVerify).toContain(`npx -y ${pinnedPkg} --code=${MASKED_SECRET_VALUE} --dry --json`);
     expect(maskedVerify).not.toContain(code);
     expect(maskedVerify).not.toContain("BLINDFILL_DEMO_ROOT");
 

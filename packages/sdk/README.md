@@ -10,6 +10,20 @@ The compiled bundle is `7.7 KB` gzipped (`21.5 KB` raw ESM), verified on every b
 pnpm add @unrlzd/blindfill
 ```
 
+## CLI / AI Agent Quickstart
+
+Run the bundled CLI directly with `npx` (Node `>= 22.12`, zero git clone required). It verifies the live Intel TDX DCAP Quote v4 chain to Intel's SGX Root CA, pins `MRTD`, `RTMR3`, and `composeHash`, binds the live TLS SPKI to hardware `report_data`, and executes or dry-runs a private mainnet fill:
+
+```bash
+# Verify enclave attestation, login, live $1 mainnet quote, and payment payload ($0 spent)
+npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --dry --json
+
+# Run a live $1 private mainnet buy and reverse sell back to private USDC
+npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --json
+```
+
+Pass `--chain <solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), `--buy-only` to skip the reverse exit, or `--help` to view all options. For an already-bound browser demo session, pass `BLINDFILL_DEMO_ROOT=<64-or-128-char-hex>` in the environment alongside `--code`. Device-local keys and `walletIndex` counters persist in `~/.blindfill-cli/` (`0600` files in a `0700` directory).
+
 ## Key Derivation and Local Signers
 
 All keys derive deterministically on-device from a `Uint8Array` root of at least 16 bytes. Private keys are never transmitted to any server.

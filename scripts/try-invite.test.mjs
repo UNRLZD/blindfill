@@ -11,10 +11,12 @@ import { after, before, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import { buildSyntheticTdxQuoteV4, createSyntheticDcapChain } from "./tdx-quote-verify.test.mjs";
 import {
+  assertSupportedNodeVersion,
   DEMO_ROOT_MIN_WALLET_INDEX,
   inspectLiveTlsSpkiSha256,
   MAX_FRESH_WALLET_PROBES,
   normalizeProxyUrlString,
+  parseArgs,
   PINNED_TDX_COMPOSE_HASH,
   PINNED_TDX_RTMR3,
   probeWalletIsFresh,
@@ -24,6 +26,7 @@ import {
 } from "./try-invite.mjs";
 
 const CLI_PATH = join(import.meta.dirname, "try-invite.mjs");
+const PKG_CLI_PATH = join(import.meta.dirname, "..", "packages", "sdk", "bin", "blindfill.mjs");
 const SDK_DIST_PATH = join(import.meta.dirname, "..", "packages", "sdk", "dist", "index.mjs");
 const FAR_USDC = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
 const PINNED_TDX_MRTD =
@@ -1907,6 +1910,72 @@ describe("scripts/try-invite.mjs CLI", () => {
       assert.match(symlinkRes.stdout, /Usage:/);
     } finally {
       await new Promise((resolve) => proxyServer.close(resolve));
+    }
+  });
+
+  it("(r) accepts optional leading 'try' subcommand in parseArgs and direct packages/sdk/bin/blindfill.mjs --help prints npx usage", async () => {
+    const parsedWithTry = parseArgs(["try", "--code", "abc", "--dry"], {});
+    assert.equal(parsedWithTry.code, "abc");
+    assert.equal(parsedWithTry.dry, true);
+
+    const parsedWithoutTry = parseArgs(["--code", "abc", "--dry"], {});
+    assert.equal(parsedWithoutTry.code, "abc");
+    assert.equal(parsedWithoutTry.dry, true);
+
+    assert.throws(() => parseArgs(["--code", "abc", "try"], {}), /Unknown option: try/);
+
+    const helpRes = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [PKG_CLI_PATH, "--help"], { stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (c) => {
+        stdout += c.toString("utf8");
+      });
+      child.stderr.on("data", (c) => {
+        stderr += c.toString("utf8");
+      });
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+    });
+    assert.equal(helpRes.code, 0, `stderr=${helpRes.stderr}`);
+    assert.match(helpRes.stdout, /npx -y @unrlzd\/blindfill@latest --code <INVITE_CODE> \[options\]/);
+    assert.match(helpRes.stdout, /pnpm try -- --code <INVITE_CODE> \[options\]/);
+  });
+
+  it("(s) enforces Node.js >= 22.12.0 via assertSupportedNodeVersion", () => {
+    assert.throws(
+      () => assertSupportedNodeVersion("20.19.0"),
+      /@unrlzd\/blindfill CLI requires Node\.js >= 22\.12\.0 \(found v20\.19\.0\)/,
+    );
+    assert.throws(
+      () => assertSupportedNodeVersion("22.11.9"),
+      /@unrlzd\/blindfill CLI requires Node\.js >= 22\.12\.0 \(found v22\.11\.9\)/,
+    );
+    assert.doesNotThrow(() => assertSupportedNodeVersion("22.12.0"));
+    assert.doesNotThrow(() => assertSupportedNodeVersion("24.22.3"));
+  });
+
+  it("(t) invokes packages/sdk/bin/blindfill.mjs cleanly through a symlink (simulating node_modules/.bin/blindfill)", async () => {
+    const binTmpDir = mkdtempSync(join(tmpdir(), "blindfill-bin-symlink-"));
+    try {
+      const binLink = join(binTmpDir, "blindfill");
+      symlinkSync(PKG_CLI_PATH, binLink);
+      const res = await new Promise((resolve) => {
+        const child = spawn(process.execPath, [binLink, "--help"], { stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (c) => {
+          stdout += c.toString("utf8");
+        });
+        child.stderr.on("data", (c) => {
+          stderr += c.toString("utf8");
+        });
+        child.on("close", (code) => resolve({ code, stdout, stderr }));
+      });
+      assert.equal(res.code, 0, `symlink stderr=${res.stderr}`);
+      assert.match(res.stdout, /Usage:/);
+      assert.match(res.stdout, /npx -y @unrlzd\/blindfill@latest --code <INVITE_CODE> \[options\]/);
+    } finally {
+      rmSync(binTmpDir, { recursive: true, force: true });
     }
   });
 });
