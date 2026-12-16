@@ -79,7 +79,7 @@ export function renderFigure1Architecture() {
   <rect x="24" y="48" width="274" height="108" fill="#ffffff" stroke="#0a0a0a" stroke-width="1.25"/>
   <rect x="24" y="48" width="274" height="22" fill="#0a0a0a"/>
   <text x="34" y="62.5" font-family="${SANS}" font-size="9" font-weight="700" fill="#ffffff">Client Device (@unrlzd/blindfill)</text>
-  <text x="288" y="62" text-anchor="end" font-family="${MONO}" font-size="7.5" fill="#d4d4d2">7.7 KB gz</text>
+  <text x="288" y="62" text-anchor="end" font-family="${MONO}" font-size="7.5" fill="#d4d4d2">7.8 KB gz</text>
 
   <text x="34" y="85" font-family="${SANS}" font-size="8.5" font-weight="600" fill="#0a0a0a">Local Deterministic Key Hierarchy</text>
   <text x="34" y="99" font-family="${MONO}" font-size="7.5" fill="#4a4a4a">deviceRoot -&gt; SLIP-0010 / BIP-44</text>
@@ -114,7 +114,7 @@ export function renderFigure1Architecture() {
   <text x="161" y="295" text-anchor="middle" font-family="${SANS}" font-size="7" fill="#525250">mainnet trace</text>
 
   <rect x="208" y="259" width="80" height="42" fill="#f6f6f5" stroke="#d4d4d2" stroke-width="0.75"/>
-  <text x="248" y="274" text-anchor="middle" font-family="${MONO}" font-size="9.5" font-weight="600" fill="#0a0a0a">35+</text>
+  <text x="248" y="274" text-anchor="middle" font-family="${MONO}" font-size="9.5" font-weight="600" fill="#0a0a0a">39+</text>
   <text x="248" y="286" text-anchor="middle" font-family="${SANS}" font-size="7" fill="#525250">Intents</text>
   <text x="248" y="295" text-anchor="middle" font-family="${SANS}" font-size="7" fill="#525250">chains</text>
 
@@ -151,7 +151,7 @@ export function renderFigure1Architecture() {
   <text x="535.5" y="213.5" text-anchor="middle" font-family="${SANS}" font-size="6.4" fill="#525250">Rhea · NEP-366</text>
 
   <rect x="573" y="190" width="75" height="30" fill="#ffffff" stroke="#b8b8b5" stroke-width="0.75"/>
-  <text x="610.5" y="202.5" text-anchor="middle" font-family="${SANS}" font-size="7.7" font-weight="600" fill="#0a0a0a">35+ Chains</text>
+  <text x="610.5" y="202.5" text-anchor="middle" font-family="${SANS}" font-size="7.7" font-weight="600" fill="#0a0a0a">39+ Chains</text>
   <text x="610.5" y="213.5" text-anchor="middle" font-family="${SANS}" font-size="6.3" fill="#525250">Pluggable Executors</text>
 
   <!-- Arrow: Multi-Chain DEX Plane -> Fresh Wallet W_i -->
