@@ -5,8 +5,9 @@ import {
 } from "@unrlzd/blindfill";
 import { encodeFunctionData, keccak256, parseAbi, parseEther, parseTransaction, recoverTransactionAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { EXPLORER_TX_URL } from "../config.js";
+import { CHAIN_DEFAULTS, EXPLORER_TX_URL } from "../config.js";
 import { AsyncKeyedMutex } from "../fs-atomic.js";
+import { RebalancePreSubmitError } from "../settlement/oneclick-far.js";
 import {
   BSC_MULTICALL3,
   FOURMEME_MANAGER_V2,
@@ -136,6 +137,7 @@ interface PendingEvmSell {
   readonly expectedSteps: readonly ExpectedEvmStep[];
   readonly isFourMemeCurveSell?: boolean;
   readonly optionalFromIndex?: number;
+  readonly reclaimedDustWei?: bigint;
   readonly expectedOutWei: bigint;
   readonly minOutWei: bigint;
   readonly targetGasWei: bigint;
@@ -233,6 +235,90 @@ export class EvmExecutor implements ChainExecutor {
 
   async getFloatBalance(): Promise<bigint> {
     return BigInt(await this.rpc<string>("eth_getBalance", [this.account.address, "latest"]));
+  }
+
+  /**
+   * Sends excess native chain float (ETH / BNB) to a verified 1Click reverse-rebalance deposit address.
+   * Serializes inside `floatMutex`, strictly verifies `bal > minFloorRaw + amountRaw + gasReserve`
+   * BEFORE signing a single byte, then verifies on-chain finality outside the mutex.
+   */
+  async sendNativeToDeposit(depositAddress: string, amountRaw: bigint): Promise<{ txHash: string }> {
+    if (amountRaw <= 0n) {
+      throw new RebalancePreSubmitError(`${this.chain} reverse sweep amount must be > 0 (got ${amountRaw})`);
+    }
+    const trimmed = depositAddress.trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(trimmed) || trimmed.toLowerCase() === NATIVE) {
+      throw new RebalancePreSubmitError(`Invalid ${this.chain} reverse sweep deposit address: ${depositAddress}`);
+    }
+    if (trimmed.toLowerCase() === this.account.address.toLowerCase()) {
+      throw new RebalancePreSubmitError(`Refusing self-transfer reverse sweep on ${this.chain}`);
+    }
+
+    const minFloorRaw = CHAIN_DEFAULTS[this.chain].minFloorRaw;
+
+    const txHash = await this.floatMutex.runExclusive("float", async () => {
+      let bal: bigint;
+      let nonceHex: string;
+      let feeParams: { baseFee: bigint; prio: bigint; maxFeePerGas: bigint };
+      let estimatedGasHex: string | null = null;
+      try {
+        [bal, nonceHex, feeParams, estimatedGasHex] = await Promise.all([
+          this.getFloatBalance(),
+          this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]),
+          this.readGasFeeParams(),
+          this.rpc<string>("eth_estimateGas", [
+            { from: this.account.address, to: trimmed, value: `0x${amountRaw.toString(16)}` },
+          ]).catch(() => null),
+        ]);
+      } catch (e) {
+        throw new RebalancePreSubmitError(`${this.chain} reverse sweep pre-flight RPC failed: ${(e as Error).message}`);
+      }
+      // Guard against smart-contract 1Click deposit forwarders that consume > 21,000 gas while capping at 120,000.
+      const est = estimatedGasHex && /^0x[0-9a-fA-F]+$/.test(estimatedGasHex) ? BigInt(estimatedGasHex) : 25_000n;
+      const bufferedGas = (est * 125n) / 100n;
+      const gasLimit = bufferedGas < 25_000n ? 25_000n : bufferedGas > 120_000n ? 120_000n : bufferedGas;
+      const gasReserve = gasLimit * feeParams.maxFeePerGas + this.gasBufferWei;
+      if (bal <= minFloorRaw + amountRaw + gasReserve) {
+        throw new RebalancePreSubmitError(
+          `${this.chain} reverse sweep rejected: balance ${bal} <= floor ${minFloorRaw} + amount ${amountRaw} + gasReserve ${gasReserve}`,
+        );
+      }
+      const rawSigned = await this.account.signTransaction({
+        type: "eip1559",
+        chainId: this.chainId,
+        nonce: Number(BigInt(nonceHex)),
+        to: trimmed as `0x${string}`,
+        value: amountRaw,
+        data: "0x",
+        gas: gasLimit,
+        maxFeePerGas: feeParams.maxFeePerGas,
+        maxPriorityFeePerGas: feeParams.prio,
+      });
+      try {
+        return await this.sendRawTxSafe(rawSigned);
+      } catch (e) {
+        const msg = (e as Error).message ?? String(e);
+        if (
+          /insufficient funds|nonce too low|intrinsic gas too low|gas required exceeds allowance|replacement transaction underpriced/i.test(
+            msg,
+          )
+        ) {
+          throw new RebalancePreSubmitError(`${this.chain} reverse sweep rejected pre-mempool: ${msg}`);
+        }
+        throw e;
+      }
+    });
+
+    let checks;
+    try {
+      checks = await this.verifyFinality(txHash);
+    } catch (e) {
+      throw new BroadcastError((e as Error).message, txHash);
+    }
+    if (!checks.every((c) => c.ok)) {
+      throw new BroadcastError(`${this.chain} reverse sweep tx ${txHash} failed on-chain finality verification`, txHash);
+    }
+    return { txHash };
   }
 
   private async getNativeUsdPrice(): Promise<number> {
@@ -1015,6 +1101,7 @@ export class EvmExecutor implements ChainExecutor {
     }
     const oneSweepGasWei = 25_000n * maxFeePerGas;
 
+    let reclaimedDustWei = 0n;
     if (isFourMemeCurveSell) {
       const bonusWei = expectedOutWei > minOutWei ? expectedOutWei - minOutWei : 0n;
       const splitBonus = bonusWei >= 40_000_000_000_000n;
@@ -1023,8 +1110,8 @@ export class EvmExecutor implements ChainExecutor {
       const fullExitReserve = ((swapAndApproveGasWei + totalSweepGasWei) * 120n) / 100n + this.gasBufferWei;
       const rawReclaim =
         isFullExit && wBalWei > fullExitReserve + 10_000_000_000_000n ? wBalWei - fullExitReserve : 0n;
-      const reclaimableDustWei = rawReclaim > this.dustWei ? this.dustWei : rawReclaim;
-      const guaranteedSweepWei = minOutWei + reclaimableDustWei;
+      reclaimedDustWei = rawReclaim > this.dustWei ? this.dustWei : rawReclaim;
+      const guaranteedSweepWei = minOutWei + reclaimedDustWei;
       await appendStep("sweep", this.account.address, guaranteedSweepWei, "0x", 25_000n, 25_000n, true);
       if (bonusWei > 0n) {
         optionalFromIndex = stepsOut.length;
@@ -1040,9 +1127,9 @@ export class EvmExecutor implements ChainExecutor {
       const fullExitReserve = ((swapAndApproveGasWei + oneSweepGasWei) * 120n) / 100n + this.gasBufferWei;
       const rawReclaim =
         wBalWei > fullExitReserve + 10_000_000_000_000n ? wBalWei - fullExitReserve : 0n;
-      const reclaimableDustWei = rawReclaim > this.dustWei ? this.dustWei : rawReclaim;
-      if (reclaimableDustWei > 0n) {
-        await appendStep("sweep", this.account.address, reclaimableDustWei, "0x", 25_000n, 25_000n, true);
+      reclaimedDustWei = rawReclaim > this.dustWei ? this.dustWei : rawReclaim;
+      if (reclaimedDustWei > 0n) {
+        await appendStep("sweep", this.account.address, reclaimedDustWei, "0x", 25_000n, 25_000n, true);
       }
     }
 
@@ -1065,6 +1152,7 @@ export class EvmExecutor implements ChainExecutor {
       expectedSteps,
       isFourMemeCurveSell,
       optionalFromIndex,
+      reclaimedDustWei,
       expectedOutWei,
       minOutWei,
       targetGasWei,
@@ -1200,6 +1288,12 @@ export class EvmExecutor implements ChainExecutor {
     // Self-funding deduction: deduct any solver-advanced gas top-up from user's credited proceeds
     const netProceedsWei = delta > topUpWei ? delta - topUpWei : 0n;
     const proceedsUsd = (Number(netProceedsWei) / 1e18) * pending.nativeUsdPrice;
+    const actualReclaimedDustWei =
+      pending.reclaimedDustWei && pending.reclaimedDustWei > 0n && netProceedsWei > 0n
+        ? pending.reclaimedDustWei > netProceedsWei
+          ? netProceedsWei
+          : pending.reclaimedDustWei
+        : 0n;
     return {
       txHash: lastHash,
       additionalTxHashes: hashes.slice(0, -1),
@@ -1208,6 +1302,7 @@ export class EvmExecutor implements ChainExecutor {
       soldAmount: pending.soldAmount,
       proceedsNative: netProceedsWei.toString(),
       proceedsUsd: Number(proceedsUsd.toFixed(4)),
+      ...(actualReclaimedDustWei > 0n ? { rentReclaimedNative: actualReclaimedDustWei.toString() } : {}),
       explorerUrl: `${EXPLORER_TX_URL[this.chain as ChainId]}${lastHash}`,
       chainMs: Math.round(performance.now() - t0),
       rpcChecks: checks,

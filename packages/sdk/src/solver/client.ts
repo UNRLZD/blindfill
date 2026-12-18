@@ -33,6 +33,7 @@ export interface BlindFillClientOptions {
   readonly tdxQuoteVerifier?: (report: AttestationReport) => Promise<boolean> | boolean;
   readonly priceOracle?: IndependentPriceOracle;
   readonly demoToken?: string;
+  readonly betaToken?: string;
   readonly fetchFn?: typeof fetch;
 }
 
@@ -93,6 +94,7 @@ export class BlindFillClient implements BlindFillSolverTransport {
   private readonly tdxQuoteVerifier?: (report: AttestationReport) => Promise<boolean> | boolean;
   private readonly priceOracle?: IndependentPriceOracle;
   private readonly demoToken?: string;
+  private readonly betaToken?: string;
   private readonly fetchFn: typeof fetch;
   private attestedReport: AttestationReport | null = null;
 
@@ -105,6 +107,7 @@ export class BlindFillClient implements BlindFillSolverTransport {
     this.tdxQuoteVerifier = opts.tdxQuoteVerifier;
     this.priceOracle = opts.priceOracle;
     this.demoToken = opts.demoToken;
+    this.betaToken = opts.betaToken;
     this.fetchFn = opts.fetchFn ?? fetch.bind(globalThis);
   }
 
@@ -127,6 +130,7 @@ export class BlindFillClient implements BlindFillSolverTransport {
   private async postJson<T>(path: string, body: unknown): Promise<T> {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (this.demoToken) headers["x-demo-token"] = this.demoToken;
+    if (this.betaToken) headers["x-beta-token"] = this.betaToken;
     const r = await this.fetchFn(`${this.solverUrl}${path}`, {
       method: "POST",
       headers,

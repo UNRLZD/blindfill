@@ -1,6 +1,7 @@
 import type {
   AttestationReport,
   ChainId,
+  FeeBreakdownSummary,
   SolverFillRequest,
   SolverFillResponse,
   SolverQuoteRequest,
@@ -27,6 +28,7 @@ export interface SellPrepareResponse {
   readonly expectedOutUsd: number;
   readonly solverChainAddress: string;
   readonly expiresAtMs: number;
+  readonly feeBreakdown?: FeeBreakdownSummary;
   /** Solana: base64 VersionedTransaction built by Solver; NEAR: NEP-366 actions payload; EVM: unsigned steps. */
   readonly signingPayload:
     | { readonly kind: "solana-vtx"; readonly txBase64: string }

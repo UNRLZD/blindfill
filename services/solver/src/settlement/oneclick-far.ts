@@ -80,6 +80,27 @@ export interface RebalanceToChainResult {
   readonly destTxHashes: readonly string[];
 }
 
+export interface ReverseRebalanceToUsdcRequest {
+  readonly originAsset: string;
+  readonly usdcAssetId: string;
+  readonly refundToChainAddress: string;
+  readonly amountNativeRaw: bigint;
+  readonly nativeUsdPrice: number;
+  readonly nativeDecimals: number;
+  readonly slippageToleranceBps?: number;
+  readonly minOutRatio?: number;
+}
+
+export interface PreparedReverseRebalance {
+  readonly depositAddress: string;
+  readonly amountInRaw: bigint;
+  readonly amountInUsd: number;
+  readonly expectedUsdcOutRaw: bigint;
+  readonly minUsdcOutRaw: bigint;
+  readonly amountOutUsd: number;
+  readonly independentInUsd: number;
+}
+
 function matchesAddress(actual: string | undefined, expected: string): boolean {
   if (typeof actual !== "string" || !actual) return false;
   if (/^0x[0-9a-f]{40}$/i.test(expected) || /^[0-9a-f]{64}$/i.test(expected)) {
@@ -601,6 +622,185 @@ export class OneClickFarTransport implements SettlementTransport {
       independentOutUsd: Number(independentOutUsd.toFixed(4)),
       settlementMs: sub.ackMs + final.settlementMs,
       destTxHashes: final.destTxHashes,
+    };
+  }
+
+  /**
+   * Quotes a reverse rebalance (`ORIGIN_CHAIN` native float -> Solver private USDC `CONFIDENTIAL_INTENTS`)
+   * via 1Click `/v0/quote`, enforcing strict echoed `quoteRequest` verification, independent native USD
+   * valuation, spread gate, and `minAmountOut` slippage tolerance BEFORE any on-chain funds are moved.
+   */
+  async prepareReverseRebalanceToUsdc(req: ReverseRebalanceToUsdcRequest): Promise<PreparedReverseRebalance> {
+    if (req.amountNativeRaw <= 0n) {
+      throw new RebalancePreSubmitError(`Reverse rebalance native amount must be > 0 (got ${req.amountNativeRaw})`);
+    }
+    if (!req.originAsset.trim() || !req.usdcAssetId.trim() || !req.refundToChainAddress.trim()) {
+      throw new RebalancePreSubmitError("Reverse rebalance request missing required asset or refund address");
+    }
+    if (!Number.isFinite(req.nativeUsdPrice) || req.nativeUsdPrice <= 0) {
+      throw new RebalancePreSubmitError(`Invalid nativeUsdPrice (${req.nativeUsdPrice})`);
+    }
+    if (!Number.isInteger(req.nativeDecimals) || req.nativeDecimals < 0 || req.nativeDecimals > 30) {
+      throw new RebalancePreSubmitError(`Invalid nativeDecimals (${req.nativeDecimals})`);
+    }
+
+    const slippageToleranceBps = req.slippageToleranceBps ?? 150;
+    const minOutRatio = req.minOutRatio ?? 0.95;
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
+
+    let qRes: Response;
+    try {
+      qRes = await this.fetchFn(`${this.oneClickBaseUrl}/v0/quote`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          dry: false,
+          swapType: "EXACT_INPUT",
+          slippageTolerance: slippageToleranceBps,
+          originAsset: req.originAsset,
+          depositType: "ORIGIN_CHAIN",
+          destinationAsset: req.usdcAssetId,
+          amount: req.amountNativeRaw.toString(),
+          refundTo: req.refundToChainAddress,
+          refundType: "ORIGIN_CHAIN",
+          recipient: this.solverAccountId,
+          recipientType: "CONFIDENTIAL_INTENTS",
+          deadline: new Date(Date.now() + 15 * 60_000).toISOString(),
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+    } catch (e) {
+      throw new RebalancePreSubmitError(`Reverse rebalance quote network error: ${(e as Error).message}`);
+    }
+
+    const qText = await qRes.text();
+    let qBody: {
+      quoteRequest?: {
+        originAsset?: string;
+        destinationAsset?: string;
+        recipient?: string;
+        recipientType?: string;
+        refundTo?: string;
+        refundType?: string;
+        depositType?: string;
+      };
+      quote?: {
+        depositAddress?: string;
+        amountIn?: string;
+        amountOut?: string;
+        minAmountOut?: string;
+        amountInUsd?: string;
+        amountOutUsd?: string;
+      };
+      message?: string;
+    };
+    try {
+      qBody = JSON.parse(qText) as typeof qBody;
+    } catch {
+      qBody = { message: qText.slice(0, 200) };
+    }
+
+    const q = qBody.quote;
+    if (!qRes.ok || !q?.depositAddress?.trim() || !q.amountIn) {
+      throw new RebalancePreSubmitError(
+        `Reverse rebalance quote failed (${qRes.status}): ${qBody.message ?? qText.slice(0, 200)}`,
+      );
+    }
+    if (!/^[1-9]\d*$/.test(q.amountIn) || BigInt(q.amountIn) !== req.amountNativeRaw) {
+      throw new RebalancePreSubmitError(
+        `Reverse rebalance quote amountIn ${q.amountIn} != requested ${req.amountNativeRaw}`,
+      );
+    }
+
+    // Echoed quoteRequest integrity verification BEFORE sending any on-chain native deposit
+    const qr = qBody.quoteRequest;
+    if (!qr) {
+      throw new RebalancePreSubmitError("Reverse rebalance quote missing echoed quoteRequest");
+    }
+    if (!matchesAddress(qr.recipient, this.solverAccountId)) {
+      throw new RebalancePreSubmitError("Reverse rebalance quoteRequest.recipient mismatch");
+    }
+    if (qr.recipientType !== "CONFIDENTIAL_INTENTS") {
+      throw new RebalancePreSubmitError(`Reverse rebalance quoteRequest.recipientType mismatch (${qr.recipientType})`);
+    }
+    if (qr.destinationAsset !== req.usdcAssetId) {
+      throw new RebalancePreSubmitError("Reverse rebalance quoteRequest.destinationAsset mismatch");
+    }
+    if (!matchesAddress(qr.refundTo, req.refundToChainAddress)) {
+      throw new RebalancePreSubmitError("Reverse rebalance quoteRequest.refundTo mismatch");
+    }
+    if (qr.originAsset !== undefined && qr.originAsset !== req.originAsset) {
+      throw new RebalancePreSubmitError("Reverse rebalance quoteRequest.originAsset mismatch");
+    }
+    if (qr.depositType !== undefined && qr.depositType !== "ORIGIN_CHAIN") {
+      throw new RebalancePreSubmitError(`Reverse rebalance quoteRequest.depositType mismatch (${qr.depositType})`);
+    }
+    if (qr.refundType !== undefined && qr.refundType !== "ORIGIN_CHAIN") {
+      throw new RebalancePreSubmitError(`Reverse rebalance quoteRequest.refundType mismatch (${qr.refundType})`);
+    }
+
+    // Independent valuation + minAmountOut slippage gate BEFORE sending native deposit
+    if (!q.amountOut || !/^[1-9]\d*$/.test(q.amountOut)) {
+      throw new RebalancePreSubmitError(`Reverse rebalance quote missing valid integer amountOut (${q.amountOut})`);
+    }
+    if (!q.minAmountOut || !/^[1-9]\d*$/.test(q.minAmountOut)) {
+      throw new RebalancePreSubmitError(`Reverse rebalance quote missing valid integer minAmountOut (${q.minAmountOut})`);
+    }
+    const outUsdcRaw = BigInt(q.amountOut);
+    const minOutUsdcRaw = BigInt(q.minAmountOut);
+    const independentInUsd = (Number(req.amountNativeRaw) / 10 ** req.nativeDecimals) * req.nativeUsdPrice;
+    const independentOutUsd = Number(outUsdcRaw) / 1_000_000;
+    if (!Number.isFinite(independentInUsd) || independentInUsd <= 0) {
+      throw new RebalancePreSubmitError(`Reverse rebalance invalid independentInUsd (${independentInUsd})`);
+    }
+    if (!Number.isFinite(independentOutUsd) || independentOutUsd < independentInUsd * minOutRatio) {
+      throw new RebalancePreSubmitError(
+        `Reverse rebalance spread rejected (independent valuation): outUsdc=$${independentOutUsd.toFixed(4)} < ${(minOutRatio * 100).toFixed(1)}% of inUsd=$${independentInUsd.toFixed(4)}`,
+      );
+    }
+
+    const minAllowedRatioBps = BigInt(Math.max(0, 10_000 - slippageToleranceBps - 25));
+    if (minOutUsdcRaw > outUsdcRaw || minOutUsdcRaw * 10_000n < outUsdcRaw * minAllowedRatioBps) {
+      throw new RebalancePreSubmitError(
+        `Reverse rebalance minAmountOut outside slippage tolerance (${minOutUsdcRaw} vs amountOut ${outUsdcRaw}, slippageBps=${slippageToleranceBps})`,
+      );
+    }
+    const independentMinOutUsd = Number(minOutUsdcRaw) / 1_000_000;
+    const minFloorRatio = Math.max(0, minOutRatio - slippageToleranceBps / 10_000);
+    if (!Number.isFinite(independentMinOutUsd) || independentMinOutUsd < independentInUsd * minFloorRatio) {
+      throw new RebalancePreSubmitError(
+        `Reverse rebalance minAmountOut independent valuation too low ($${independentMinOutUsd.toFixed(4)} < $${(independentInUsd * minFloorRatio).toFixed(4)})`,
+      );
+    }
+
+    // Secondary defense-in-depth check on 1Click's own USD fields
+    const inUsd = Number(q.amountInUsd);
+    const outUsd = Number(q.amountOutUsd);
+    if (!Number.isFinite(inUsd) || inUsd <= 0 || !Number.isFinite(outUsd) || outUsd <= 0) {
+      throw new RebalancePreSubmitError(
+        `Reverse rebalance quote missing valid USD values (in=${q.amountInUsd}, out=${q.amountOutUsd})`,
+      );
+    }
+    if (inUsd < independentInUsd * 0.9) {
+      throw new RebalancePreSubmitError(
+        `Reverse rebalance quote amountInUsd ($${inUsd.toFixed(4)}) deviates excessively from independent native value ($${independentInUsd.toFixed(4)})`,
+      );
+    }
+    if (outUsd < inUsd * minOutRatio) {
+      throw new RebalancePreSubmitError(
+        `Reverse rebalance spread rejected: outUsd=$${outUsd.toFixed(4)} < ${(minOutRatio * 100).toFixed(1)}% of inUsd=$${inUsd.toFixed(4)}`,
+      );
+    }
+
+    return {
+      depositAddress: q.depositAddress.trim(),
+      amountInRaw: req.amountNativeRaw,
+      amountInUsd: inUsd,
+      expectedUsdcOutRaw: outUsdcRaw,
+      minUsdcOutRaw: minOutUsdcRaw,
+      amountOutUsd: outUsd,
+      independentInUsd: Number(independentInUsd.toFixed(4)),
     };
   }
 }

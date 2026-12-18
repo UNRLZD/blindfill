@@ -58,6 +58,7 @@ export interface ChainExecutor {
   readonly chain: ChainId;
   getSolverAddress(): string;
   getFloatBalance(): Promise<bigint>;
+  sendNativeToDeposit?(depositAddress: string, amountRaw: bigint): Promise<{ txHash: string }>;
   quoteBuy(tokenAddress: string, usdAmount: number, slippageBps: number, tokenUsdPrice: number): Promise<BuyQuoteResult>;
   prepareBuyStorage?(quote: BuyQuoteResult, recipientW: string): Promise<PreparedBuyStorage>;
   executeBuy(quote: BuyQuoteResult, recipientW: string, preparedStorage?: PreparedBuyStorage): Promise<ExecutedBuyResult>;

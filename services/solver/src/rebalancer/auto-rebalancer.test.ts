@@ -2,11 +2,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChainId } from "@unrlzd/blindfill";
+import { Keypair } from "@solana/web3.js";
 import { KeyPair } from "near-api-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CHAIN_DEFAULTS, DEFAULT_FAR_USDC, loadConfigFromEnv, type RebalanceConfig } from "../config.js";
 import { DemoGuard } from "../demo-guard.js";
+import { EvmExecutor } from "../executors/evm.js";
 import { NearExecutor } from "../executors/near.js";
+import { SolanaExecutor } from "../executors/solana.js";
 import type { NativeAsset } from "../executors/price-cache.js";
 import { AsyncKeyedMutex } from "../fs-atomic.js";
 import { FloatLedger } from "../ledger/float-ledger.js";
@@ -17,6 +20,7 @@ import {
   type RebalanceStatusCheckResult,
   type RebalanceToChainRequest,
   type RebalanceToChainResult,
+  type ReverseRebalanceToUsdcRequest,
 } from "../settlement/oneclick-far.js";
 import {
   AutoRebalancer,
@@ -1292,5 +1296,711 @@ describe("AutoRebalancer & OneClickFarTransport.rebalanceToChain", () => {
     expect(st.dailyUsedUsd).toBe(0);
     expect(st.lastEvents).toHaveLength(10);
     expect(st.lastEvents.every((e) => e.status === "error" && e.code === "upstream_error")).toBe(true);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Wave 2.1: Adaptive Two-Way Hot-Float Engine v2
+  // ---------------------------------------------------------------------------
+
+  it("parses optional Wave 2.1 adaptive REBALANCE_* env overrides without altering default empty-env config", () => {
+    const { config: v2Cfg } = loadConfigFromEnv({
+      REBALANCE_ENABLED: "true",
+      REBALANCE_ADAPTIVE_ENABLED: "true",
+      REBALANCE_HIGH_WATERMARK_RATIO: "1.6",
+      REBALANCE_LOW_WATERMARK_RATIO: "0.5",
+      REBALANCE_USDC_TARGET_RESERVE_USD: "60",
+      REBALANCE_SUCCESS_COOLDOWN_MS: "15000",
+      REBALANCE_TARGET_BNB_USD: "80",
+      REBALANCE_TARGET_SOLANA_USD: "65",
+    });
+    expect(v2Cfg.rebalance.adaptiveEnabled).toBe(true);
+    expect(v2Cfg.rebalance.highWatermarkRatio).toBe(1.6);
+    expect(v2Cfg.rebalance.lowWatermarkRatio).toBe(0.5);
+    expect(v2Cfg.rebalance.usdcTargetReserveUsd).toBe(60);
+    expect(v2Cfg.rebalance.successCooldownMs).toBe(15_000);
+    expect(v2Cfg.rebalance.perChainTargetsUsd).toEqual({ bnb: 80, solana: 65 });
+  });
+
+  it("executes reverse sweep (BNB -> USDC & SOL -> USDC), persists pendingReverseByChain BEFORE broadcast, and respects USDC reserve vs 1.8x force rule", async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    const ledger = new FloatLedger();
+    // Target = $28, highWatermark (1.55x) = $43.40, forceSweep (1.8x) = $50.40, usdcTargetReserve = $24
+    // BNB: 0.095 BNB @ $500 = $47.50 (between 1.55x and 1.8x -> only sweeps when solverUsdcUsd < $24!)
+    const bnbInit = 95_000_000_000_000_000n;
+    ledger.setChainFloat("bnb", bnbInit, CHAIN_DEFAULTS.bnb.minFloorRaw);
+    // SOL: 0.60 SOL @ $100 = $60.00 (> 1.8x target = $50.40 -> sweeps EVEN when solverUsdcUsd >= $24!)
+    const solInit = 600_000_000n;
+    ledger.setChainFloat("solana", solInit, CHAIN_DEFAULTS.solana.minFloorRaw);
+
+    let persistedBeforeBnbSend: unknown;
+    let persistedBeforeSolSend: unknown;
+    const sentNative: Array<{ chain: ChainId; depositAddress: string; amountRaw: bigint }> = [];
+    const preparedReqs: ReverseRebalanceToUsdcRequest[] = [];
+
+    const bnbExec = makeExecutor("bnb", "0xBnbSolver0000000000000000000000000000001", bnbInit, {
+      sendNativeToDeposit: async (depositAddress, amountRaw) => {
+        persistedBeforeBnbSend = JSON.parse(readFileSync(join(dir, "rebalance-state.json"), "utf8"));
+        sentNative.push({ chain: "bnb", depositAddress, amountRaw });
+        bnbExec.setBalance(bnbExec.getBalanceRaw() - amountRaw);
+        return { txHash: "0xBnbRevTx1" };
+      },
+    });
+    const solExec = makeExecutor("solana", "SolSolverAddr111", solInit, {
+      sendNativeToDeposit: async (depositAddress, amountRaw) => {
+        persistedBeforeSolSend = JSON.parse(readFileSync(join(dir, "rebalance-state.json"), "utf8"));
+        sentNative.push({ chain: "solana", depositAddress, amountRaw });
+        solExec.setBalance(solExec.getBalanceRaw() - amountRaw);
+        return { txHash: "SolRevTx1" };
+      },
+    });
+
+    let solverUsdcRaw = 40_000_000n; // $40 >= $24 usdcTargetReserveUsd
+    const settlement: RebalanceSettlementClient = {
+      getSolverPrivateUsdcBalance: async () => solverUsdcRaw,
+      rebalanceToChain: vi.fn(),
+      prepareReverseRebalanceToUsdc: async (req) => {
+        preparedReqs.push(req);
+        const inUsd = (Number(req.amountNativeRaw) / 10 ** req.nativeDecimals) * req.nativeUsdPrice;
+        return {
+          depositAddress: req.originAsset.includes("bnb") ? "0x1ClickBnbDep000000000000000000000000001" : "1ClickSolDep111111111111111111111111111",
+          amountInRaw: req.amountNativeRaw,
+          amountInUsd: inUsd,
+          expectedUsdcOutRaw: BigInt(Math.round(inUsd * 0.996 * 1_000_000)),
+          minUsdcOutRaw: BigInt(Math.round(inUsd * 0.985 * 1_000_000)),
+          amountOutUsd: inUsd * 0.996,
+          independentInUsd: inUsd,
+        };
+      },
+      checkRebalanceStatus: async () => ({
+        status: "SUCCESS",
+        intentHash: "ih_rev_ok",
+        destTxHashes: [],
+        settlementMs: 6_200,
+      }),
+    };
+
+    const rebalancer = new AutoRebalancer({
+      config: { ...DEFAULT_TEST_CONFIG, usdcTargetReserveUsd: 24, cooldownMs: 0 },
+      usdcAssetId: DEFAULT_FAR_USDC,
+      settlement,
+      ledger,
+      executors: { bnb: bnbExec, solana: solExec },
+      isPaused: () => false,
+      journalDir: dir,
+      chainMutex: new AsyncKeyedMutex(),
+      getNativeUsdPrice: makePrices(),
+      now: () => BASE_NOW_MS,
+      log: () => {},
+    });
+
+    // 1) BNB is $47.50 (1.55x..1.8x) while USDC is $40 (>= $24 reserve): MUST NOT sweep!
+    await rebalancer.triggerCheck("bnb");
+    expect(sentNative).toHaveLength(0);
+
+    // 2) SOL is $60.00 (> 1.8x = $50.40) even with USDC $40: MUST force-sweep clamped $25 (0.25 SOL)!
+    await rebalancer.triggerCheck("solana");
+    expect(sentNative).toHaveLength(1);
+    expect(sentNative[0]).toEqual({
+      chain: "solana",
+      depositAddress: "1ClickSolDep111111111111111111111111111",
+      amountRaw: 250_000_000n,
+    });
+    expect(
+      (persistedBeforeSolSend as { pendingReverseByChain?: Record<string, { depositAddress: string }> }).pendingReverseByChain?.solana?.depositAddress,
+    ).toBe("1ClickSolDep111111111111111111111111111");
+    expect(ledger.getChainState("solana")?.availableRaw).toBe(350_000_000n);
+    expect(rebalancer.getStatus().lastEvents.at(-1)).toMatchObject({
+      chain: "solana",
+      amountUsd: 25,
+      status: "ok",
+      code: "ok",
+      direction: "to_usdc",
+    });
+
+    // 3) Drop Solver USDC to $15 (< $24 target reserve): NOW BNB ($47.50 > $43.40) sweeps $19.50 (0.039 BNB)!
+    solverUsdcRaw = 15_000_000n;
+    await rebalancer.triggerCheck("bnb");
+    expect(sentNative).toHaveLength(2);
+    expect(sentNative[1]!.chain).toBe("bnb");
+    expect(sentNative[1]!.amountRaw).toBe(39_000_000_000_000_000n); // $19.50 / $500 = 0.039 BNB
+    expect(
+      (persistedBeforeBnbSend as { pendingReverseByChain?: Record<string, { depositAddress: string }> }).pendingReverseByChain?.bnb?.depositAddress,
+    ).toBe("0x1ClickBnbDep000000000000000000000000001");
+    expect(ledger.getChainState("bnb")?.availableRaw).toBe(bnbInit - 39_000_000_000_000_000n);
+    expect(rebalancer.getStatus().lastEvents.at(-1)).toMatchObject({
+      chain: "bnb",
+      amountUsd: 19.5,
+      status: "ok",
+      code: "ok",
+      direction: "to_usdc",
+    });
+
+    // Verify pendingReverseByChain was cleared after both sweeps settled
+    const finalDisk = JSON.parse(readFileSync(join(dir, "rebalance-state.json"), "utf8")) as {
+      pendingReverseByChain?: Record<string, unknown>;
+    };
+    expect(finalDisk.pendingReverseByChain).toEqual({});
+    expect(preparedReqs[0]!.originAsset).toBe("nep141:sol.omft.near");
+    expect(preparedReqs[1]!.originAsset).toBe("nep141:bnb.omdep.near");
+  });
+
+  it("OneClickFarTransport.prepareReverseRebalanceToUsdc validates echoed quoteRequest, independent spread, and minAmountOut before moving native funds", async () => {
+    const solverSeedHex = "55".repeat(32);
+    const bnbAddr = "0xAbCdEf0123456789012345678901234567890123";
+    let quoteResp: Record<string, unknown> = {};
+
+    const transport = new OneClickFarTransport({
+      apiKey: "test-key",
+      solverSeedHex,
+      fetchFn: (async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        expect(body.originAsset).toBe("nep141:bnb.omdep.near");
+        expect(body.depositType).toBe("ORIGIN_CHAIN");
+        expect(body.destinationAsset).toBe(DEFAULT_FAR_USDC);
+        expect(body.recipientType).toBe("CONFIDENTIAL_INTENTS");
+        expect(body.refundType).toBe("ORIGIN_CHAIN");
+        return new Response(JSON.stringify(quoteResp), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+
+    // Case 1: Tampered recipient (not Solver FAR ID) -> rejected with RebalancePreSubmitError
+    quoteResp = {
+      quoteRequest: {
+        originAsset: "nep141:bnb.omdep.near",
+        destinationAsset: DEFAULT_FAR_USDC,
+        depositType: "ORIGIN_CHAIN",
+        recipientType: "CONFIDENTIAL_INTENTS",
+        recipient: "ff".repeat(32),
+        refundTo: bnbAddr.toLowerCase(),
+        refundType: "ORIGIN_CHAIN",
+      },
+      quote: {
+        depositAddress: "0x1ClickDep0000000000000000000000000000001",
+        amountIn: "50000000000000000", // 0.05 BNB = $25
+        amountOut: "24950000",
+        minAmountOut: "24575750",
+        amountInUsd: "25.00",
+        amountOutUsd: "24.95",
+      },
+    };
+    await expect(
+      transport.prepareReverseRebalanceToUsdc({
+        originAsset: "nep141:bnb.omdep.near",
+        usdcAssetId: DEFAULT_FAR_USDC,
+        refundToChainAddress: bnbAddr,
+        amountNativeRaw: 50_000_000_000_000_000n,
+        nativeUsdPrice: 500,
+        nativeDecimals: 18,
+      }),
+    ).rejects.toThrow(/quoteRequest\.recipient mismatch/i);
+
+    // Case 2: Lied amountOutUsd while raw USDC amountOut is only $20 (< 95% of $25)
+    quoteResp = {
+      quoteRequest: {
+        originAsset: "nep141:bnb.omdep.near",
+        destinationAsset: DEFAULT_FAR_USDC,
+        depositType: "ORIGIN_CHAIN",
+        recipientType: "CONFIDENTIAL_INTENTS",
+        recipient: transport.getSolverFarId(),
+        refundTo: bnbAddr.toLowerCase(),
+        refundType: "ORIGIN_CHAIN",
+      },
+      quote: {
+        depositAddress: "0x1ClickDep0000000000000000000000000000002",
+        amountIn: "50000000000000000",
+        amountOut: "20000000", // $20 USDC independent < $23.75!
+        minAmountOut: "19700000",
+        amountInUsd: "25.00",
+        amountOutUsd: "24.95", // Lie!
+      },
+    };
+    await expect(
+      transport.prepareReverseRebalanceToUsdc({
+        originAsset: "nep141:bnb.omdep.near",
+        usdcAssetId: DEFAULT_FAR_USDC,
+        refundToChainAddress: bnbAddr,
+        amountNativeRaw: 50_000_000_000_000_000n,
+        nativeUsdPrice: 500,
+        nativeDecimals: 18,
+      }),
+    ).rejects.toThrow(/independent valuation/i);
+
+    // Case 3: Valid quote with lowercased EVM refundTo -> passes cleanly
+    quoteResp = {
+      quoteRequest: {
+        originAsset: "nep141:bnb.omdep.near",
+        destinationAsset: DEFAULT_FAR_USDC,
+        depositType: "ORIGIN_CHAIN",
+        recipientType: "CONFIDENTIAL_INTENTS",
+        recipient: transport.getSolverFarId(),
+        refundTo: bnbAddr.toLowerCase(),
+        refundType: "ORIGIN_CHAIN",
+      },
+      quote: {
+        depositAddress: "0x1ClickDep0000000000000000000000000000003",
+        amountIn: "50000000000000000",
+        amountOut: "24920000",
+        minAmountOut: "24546200",
+        amountInUsd: "25.00",
+        amountOutUsd: "24.92",
+      },
+    };
+    const prepared = await transport.prepareReverseRebalanceToUsdc({
+      originAsset: "nep141:bnb.omdep.near",
+      usdcAssetId: DEFAULT_FAR_USDC,
+      refundToChainAddress: bnbAddr,
+      amountNativeRaw: 50_000_000_000_000_000n,
+      nativeUsdPrice: 500,
+      nativeDecimals: 18,
+    });
+    expect(prepared.depositAddress).toBe("0x1ClickDep0000000000000000000000000000003");
+    expect(prepared.expectedUsdcOutRaw).toBe(24_920_000n);
+    expect(prepared.minUsdcOutRaw).toBe(24_546_200n);
+    expect(prepared.independentInUsd).toBe(25);
+  });
+
+  it("reconciles pendingReverseByChain across crash/restart with ZERO duplicate native broadcasts", async () => {
+    const dir = makeTempDir();
+    tempDirs.push(dir);
+    let nowMs = BASE_NOW_MS;
+
+    const ledger1 = new FloatLedger();
+    ledger1.setChainFloat("bnb", 120_000_000_000_000_000n, CHAIN_DEFAULTS.bnb.minFloorRaw); // 0.12 BNB = $60 (> 1.8x $28)
+    const bnbExec1 = makeExecutor("bnb", "0xBnbSolver0000000000000000000000000000002", 120_000_000_000_000_000n, {
+      sendNativeToDeposit: async (_dep, amt) => {
+        bnbExec1.setBalance(bnbExec1.getBalanceRaw() - amt);
+        return { txHash: "0xBnbCrashTx1" };
+      },
+    });
+
+    // Instance 1 broadcasts native deposit, then crashes / times out polling 1Click status!
+    const rb1 = new AutoRebalancer({
+      config: DEFAULT_TEST_CONFIG,
+      usdcAssetId: DEFAULT_FAR_USDC,
+      settlement: {
+        getSolverPrivateUsdcBalance: async () => 10_000_000n,
+        rebalanceToChain: vi.fn(),
+        prepareReverseRebalanceToUsdc: async (req) => ({
+          depositAddress: "0x1ClickCrashRevDep00000000000000000000001",
+          amountInRaw: req.amountNativeRaw,
+          amountInUsd: 25,
+          expectedUsdcOutRaw: 24_900_000n,
+          minUsdcOutRaw: 24_500_000n,
+          amountOutUsd: 24.9,
+          independentInUsd: 25,
+        }),
+        checkRebalanceStatus: async () => ({
+          status: "PENDING",
+          destTxHashes: [],
+          settlementMs: 90_000,
+        }),
+      },
+      ledger: ledger1,
+      executors: { bnb: bnbExec1 },
+      isPaused: () => false,
+      journalDir: dir,
+      getNativeUsdPrice: makePrices(),
+      now: () => nowMs,
+      log: () => {},
+    });
+
+    await rb1.triggerCheck("bnb");
+    expect(rb1.getStatus().lastEvents.at(-1)).toMatchObject({
+      chain: "bnb",
+      status: "error",
+      code: "timeout",
+      direction: "to_usdc",
+    });
+
+    const savedOnDisk = JSON.parse(readFileSync(join(dir, "rebalance-state.json"), "utf8")) as {
+      pendingReverseByChain?: Record<string, { depositAddress: string; amountUsd: number; txHash?: string }>;
+    };
+    expect(savedOnDisk.pendingReverseByChain?.bnb?.depositAddress).toBe("0x1ClickCrashRevDep00000000000000000000001");
+    expect(savedOnDisk.pendingReverseByChain?.bnb?.txHash).toBe("0xBnbCrashTx1");
+
+    // Instance 2 restarts from same journalDir: MUST reconcile via checkRebalanceStatus with ZERO duplicate sendNativeToDeposit!
+    const ledger2 = new FloatLedger();
+    ledger2.setChainFloat("bnb", 120_000_000_000_000_000n, CHAIN_DEFAULTS.bnb.minFloorRaw);
+    const duplicateSendSpy = vi.fn();
+    const duplicatePrepSpy = vi.fn();
+    const bnbExec2 = makeExecutor("bnb", "0xBnbSolver0000000000000000000000000000002", 70_000_000_000_000_000n, {
+      sendNativeToDeposit: duplicateSendSpy,
+    });
+
+    let revStatus: RebalanceStatusCheckResult = { status: "PENDING", destTxHashes: [], settlementMs: 100 };
+    const statusSpy = vi.fn(async () => revStatus);
+
+    const rb2 = new AutoRebalancer({
+      config: DEFAULT_TEST_CONFIG,
+      usdcAssetId: DEFAULT_FAR_USDC,
+      settlement: {
+        getSolverPrivateUsdcBalance: async () => 10_000_000n,
+        rebalanceToChain: vi.fn(),
+        prepareReverseRebalanceToUsdc: duplicatePrepSpy,
+        checkRebalanceStatus: statusSpy,
+      },
+      ledger: ledger2,
+      executors: { bnb: bnbExec2 },
+      isPaused: () => false,
+      journalDir: dir,
+      getNativeUsdPrice: makePrices(),
+      now: () => nowMs,
+      log: () => {},
+    });
+
+    // 1st poll after restart: still PENDING -> zero duplicate broadcast
+    nowMs += 30_000;
+    await rb2.triggerCheck("bnb");
+    expect(statusSpy).toHaveBeenCalledWith("0x1ClickCrashRevDep00000000000000000000001", 3_000, BASE_NOW_MS);
+    expect(duplicatePrepSpy).not.toHaveBeenCalled();
+    expect(duplicateSendSpy).not.toHaveBeenCalled();
+
+    // 2nd poll after restart: 1Click returns SUCCESS -> clears pendingReverseByChain & refreshes float
+    revStatus = { status: "SUCCESS", intentHash: "ih_rev_recovered", destTxHashes: [], settlementMs: 150 };
+    nowMs += 30_000;
+    await rb2.triggerCheck("bnb");
+    expect(duplicatePrepSpy).not.toHaveBeenCalled();
+    expect(duplicateSendSpy).not.toHaveBeenCalled();
+    expect(ledger2.getChainState("bnb")?.availableRaw).toBe(70_000_000_000_000_000n);
+    expect(rb2.getStatus().lastEvents.at(-1)).toMatchObject({
+      chain: "bnb",
+      amountUsd: 25,
+      status: "ok",
+      code: "ok",
+      direction: "to_usdc",
+    });
+
+    const clearedDisk = JSON.parse(readFileSync(join(dir, "rebalance-state.json"), "utf8")) as {
+      pendingReverseByChain?: Record<string, unknown>;
+    };
+    expect(clearedDisk.pendingReverseByChain?.bnb).toBeUndefined();
+  });
+
+  it("shifts dynamic per-chain targets every 15 min from 1h + 6h EWMA net flow, strictly clamped to [minFloorUsd, 40% totalFloat]", async () => {
+    let nowMs = BASE_NOW_MS;
+    const ledger = new FloatLedger();
+    // Total chain float = $100 (near) + $200 (sol) + $200 (base) + $100 (hood) + $200 (bnb) = $800
+    // Plus Solver USDC = $200 => Total float = $1,000 => 40% cap = $400!
+    ledger.setChainFloat("near", 50n * 10n ** 24n, CHAIN_DEFAULTS.near.minFloorRaw); // $100, floor $0.40
+    ledger.setChainFloat("solana", 2_000_000_000n, CHAIN_DEFAULTS.solana.minFloorRaw); // $200, floor $1.00
+    ledger.setChainFloat("base", 100_000_000_000_000_000n, CHAIN_DEFAULTS.base.minFloorRaw); // $200, floor $1.00
+    ledger.setChainFloat("robinhood", 50_000_000_000_000_000n, CHAIN_DEFAULTS.robinhood.minFloorRaw); // $100, floor $1.00
+    ledger.setChainFloat("bnb", 400_000_000_000_000_000n, CHAIN_DEFAULTS.bnb.minFloorRaw); // $200, floor $12.50
+
+    const rebalancer = new AutoRebalancer({
+      config: {
+        ...DEFAULT_TEST_CONFIG,
+        adaptiveEnabled: true,
+        targetUsd: 100,
+        perChainTargetsUsd: { bnb: 120, solana: 100 },
+      },
+      usdcAssetId: DEFAULT_FAR_USDC,
+      settlement: {
+        getSolverPrivateUsdcBalance: async () => 200_000_000n, // $200 USDC
+        rebalanceToChain: vi.fn(),
+        checkRebalanceStatus: defaultStatusCheck,
+      },
+      ledger,
+      executors: {},
+      isPaused: () => false,
+      getNativeUsdPrice: makePrices(),
+      now: () => nowMs,
+      log: () => {},
+    });
+
+    // Massive buy wave on BNB (+$2000), massive sell wave on SOL (-$1000), moderate buy on Base (+$100)
+    rebalancer.recordFill("bnb", "buy", 2_000);
+    rebalancer.recordFill("solana", "sell", 1_000);
+    rebalancer.recordFill("base", "buy", 100);
+
+    // Before 15 minutes have elapsed: targets MUST NOT shift yet
+    nowMs += 10 * 60_000;
+    await rebalancer.recalculateAdaptiveTargets(false);
+    expect(rebalancer.getEffectiveTargetUsd("bnb")).toBe(120);
+    expect(rebalancer.getEffectiveTargetUsd("solana")).toBe(100);
+    expect(rebalancer.getEffectiveTargetUsd("base")).toBe(100);
+
+    // Advance past 15 minutes -> recalculation triggers!
+    nowMs += 5 * 60_000;
+    await rebalancer.recalculateAdaptiveTargets(false);
+
+    // BNB buy wave clamped strictly at 40% of $1,000 total float = $400
+    expect(rebalancer.getEffectiveTargetUsd("bnb")).toBe(400);
+    // SOL sell wave floored at max(minFloorUsd=$1, 50% of baseTarget=$50) = $50 so buy capacity never collapses
+    expect(rebalancer.getEffectiveTargetUsd("solana")).toBe(50);
+    // Base moderate buy shifts UP above $100 and well below $400
+    expect(rebalancer.getEffectiveTargetUsd("base")).toBeGreaterThan(100);
+    expect(rebalancer.getEffectiveTargetUsd("base")).toBeLessThan(400);
+
+    // After 48h quiet period, 1h & 6h EWMA decay near zero -> targets smoothly revert to base
+    nowMs += 48 * 60 * 60_000;
+    await rebalancer.recalculateAdaptiveTargets(false);
+    expect(rebalancer.getEffectiveTargetUsd("bnb")).toBeCloseTo(120, 0);
+    expect(rebalancer.getEffectiveTargetUsd("solana")).toBeCloseTo(100, 0);
+  });
+
+  it("notifyFill triggers immediate debounced refill, enforces 15s success cooldown vs 60s->180s->900s failure backoff, and caps adaptive chunk at 50% of targetUsd", async () => {
+    let nowMs = BASE_NOW_MS;
+    const ledger = new FloatLedger();
+    // Adaptive targetUsd = $100 -> lowWatermark (0.55x) = $55, maxChunk capped at min(80, 50% * 100 = 50) = $50!
+    ledger.setChainFloat("solana", 200_000_000n, CHAIN_DEFAULTS.solana.minFloorRaw); // $20 SOL (< $55)
+    const solExec = makeExecutor("solana", "SolSolverAddr111", 200_000_000n);
+
+    let shouldFail = false;
+    const chunksRequested: number[] = [];
+
+    const rebalancer = new AutoRebalancer({
+      config: {
+        ...DEFAULT_TEST_CONFIG,
+        adaptiveEnabled: true,
+        targetUsd: 100,
+        minChunkUsd: 10,
+        maxChunkUsd: 80,
+        maxDailyUsd: 1_000,
+        successCooldownMs: 15_000,
+      },
+      usdcAssetId: DEFAULT_FAR_USDC,
+      settlement: {
+        getSolverPrivateUsdcBalance: async () => 500_000_000n,
+        checkRebalanceStatus: defaultStatusCheck,
+        rebalanceToChain: async (req) => {
+          const usd = Number(req.amountUsdcRaw) / 1_000_000;
+          chunksRequested.push(usd);
+          if (shouldFail) {
+            throw new RebalancePreSubmitError("1Click temporary outage");
+          }
+          // Slightly increase balance (keep < $55 so subsequent triggers remain eligible)
+          solExec.setBalance(solExec.getBalanceRaw() + 10_000_000n);
+          return {
+            depositAddress: `dep_fast_${chunksRequested.length}`,
+            intentHash: `ih_fast_${chunksRequested.length}`,
+            amountInUsdcUsd: usd,
+            amountOutFormatted: "0.50",
+            amountOutUsd: usd * 0.998,
+            independentOutUsd: usd * 0.998,
+            settlementMs: 5_000,
+            destTxHashes: ["tx_fast"],
+          };
+        },
+      },
+      ledger,
+      executors: { solana: solExec },
+      isPaused: () => false,
+      notifyDebounceMs: 10,
+      getNativeUsdPrice: makePrices(),
+      now: () => nowMs,
+      log: () => {},
+    });
+
+    // 1) Burst of notifyFill calls coalesces into ONE immediate trigger without waiting for 45s poll timer!
+    rebalancer.notifyFill("solana", "buy", 10);
+    rebalancer.notifyFill("solana", "buy", 12);
+    rebalancer.notifyFill("solana", "buy", 8);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Needed $80, maxChunkUsd=$80, but adaptive 50% target cap clamps chunk to $50!
+    expect(chunksRequested).toEqual([50]);
+    expect(rebalancer.getChainFlowEwma("solana").ewma1hUsd).toBe(30);
+
+    // 2) Fast 15s success cooldown: blocked at +14s, allowed at +15s
+    nowMs += 14_000;
+    await rebalancer.triggerCheck("solana");
+    expect(chunksRequested).toHaveLength(1);
+
+    nowMs += 1_000; // +15s total
+    shouldFail = true;
+    await rebalancer.triggerCheck("solana"); // Failure #1 -> 60s backoff
+    expect(chunksRequested).toHaveLength(2);
+
+    // 3) Failure #1 backoff = 60s (blocked at +59s, runs at +60s)
+    nowMs += 59_000;
+    await rebalancer.triggerCheck("solana");
+    expect(chunksRequested).toHaveLength(2);
+    nowMs += 1_000;
+    await rebalancer.triggerCheck("solana"); // Failure #2 -> 180s backoff
+    expect(chunksRequested).toHaveLength(3);
+
+    // 4) Failure #2 backoff = 180s (blocked at +179s, runs at +180s)
+    nowMs += 179_000;
+    await rebalancer.triggerCheck("solana");
+    expect(chunksRequested).toHaveLength(3);
+    nowMs += 1_000;
+    await rebalancer.triggerCheck("solana"); // Failure #3 -> 900s backoff
+    expect(chunksRequested).toHaveLength(4);
+
+    // 5) Failure #3 backoff = 900s (blocked at +899s, runs at +900s)
+    nowMs += 899_000;
+    await rebalancer.triggerCheck("solana");
+    expect(chunksRequested).toHaveLength(4);
+    nowMs += 1_000;
+    await rebalancer.triggerCheck("solana"); // Failure #4 -> STILL capped at 900s!
+    expect(chunksRequested).toHaveLength(5);
+
+    nowMs += 900_000;
+    shouldFail = false;
+    await rebalancer.triggerCheck("solana"); // SUCCESS -> resets failure streak back to 15s!
+    expect(chunksRequested).toHaveLength(6);
+
+    nowMs += 15_000;
+    await rebalancer.triggerCheck("solana");
+    expect(chunksRequested).toHaveLength(7);
+
+    rebalancer.stop();
+  });
+
+  it("computeInstantLimits caps buys & sells at min(betaPerTxCapUsd, floor(freeFloatUsd * 0.70)) without leaking raw balances or addresses", async () => {
+    const ledger = new FloatLedger();
+    // SOL: 1.01 SOL available, 0.01 SOL floor => $100 spendable -> 70% = $70 (capped to $50 beta cap)
+    ledger.setChainFloat("solana", 1_010_000_000n, 10_000_000n);
+    // BNB: 0.075 BNB available, 0.025 BNB floor => 0.05 BNB = $25 spendable -> 70% = $17.50 => floor = $17
+    ledger.setChainFloat("bnb", 75_000_000_000_000_000n, 25_000_000_000_000_000n);
+    // Base: paused (below floor) -> $0
+    ledger.setChainFloat("base", 100n, CHAIN_DEFAULTS.base.minFloorRaw);
+    // NEAR: 20.2 NEAR available, 0.2 NEAR floor => 20 NEAR = $40 spendable; reserve 5 NEAR ($10) -> $30 free -> 70% = $21
+    ledger.setChainFloat("near", 20_200_000_000_000_000_000_000_000n, 200_000_000_000_000_000_000_000n);
+    ledger.reserve("q_near_res", "near", 5_000_000_000_000_000_000_000_000n, 60_000);
+    ledger.pin("q_near_res");
+
+    let paused = false;
+    const rebalancer = new AutoRebalancer({
+      config: DEFAULT_TEST_CONFIG,
+      usdcAssetId: DEFAULT_FAR_USDC,
+      settlement: {
+        getSolverPrivateUsdcBalance: async () => 40_000_000n, // $40 USDC -> 70% = $28
+        rebalanceToChain: vi.fn(),
+        checkRebalanceStatus: defaultStatusCheck,
+      },
+      ledger,
+      executors: {},
+      isPaused: () => paused,
+      getNativeUsdPrice: makePrices(),
+      now: () => BASE_NOW_MS,
+      log: () => {},
+    });
+
+    const limits = await rebalancer.computeInstantLimits(50);
+    expect(limits).toEqual({
+      maxInstantBuyUsd: {
+        near: 21,
+        solana: 50,
+        base: 0,
+        robinhood: 0,
+        bnb: 17,
+      },
+      maxInstantSellUsd: 28,
+    });
+    expect(Object.keys(limits).sort()).toEqual(["maxInstantBuyUsd", "maxInstantSellUsd"]);
+
+    // When globally paused, all limits must drop immediately to 0
+    paused = true;
+    const pausedLimits = await rebalancer.computeInstantLimits(50);
+    expect(pausedLimits).toEqual({
+      maxInstantBuyUsd: { near: 0, solana: 0, base: 0, robinhood: 0, bnb: 0 },
+      maxInstantSellUsd: 0,
+    });
+  });
+
+  it("EvmExecutor.sendNativeToDeposit enforces floor+gas guard BEFORE broadcast and completes verified transfer when above floor", async () => {
+    const testPrivHex = "0x" + "77".repeat(32);
+    const depositAddr = "0x1234567890abcdef1234567890abcdef12345678";
+    let balanceWei = 30_000_000_000_000_000n; // 0.030 BNB (floor = 0.025 BNB -> only 0.005 BNB free)
+    let sendRawCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((async (_url, init) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as { method: string };
+      if (req.method === "eth_getBalance") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `0x${balanceWei.toString(16)}` }), { status: 200 });
+      }
+      if (req.method === "eth_getTransactionCount") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x5" }), { status: 200 });
+      }
+      if (req.method === "eth_getBlockByNumber") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { baseFeePerGas: "0x3b9aca00" } }), { status: 200 });
+      }
+      if (req.method === "eth_maxPriorityFeePerGas" || req.method === "eth_gasPrice") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x3b9aca00" }), { status: 200 });
+      }
+      if (req.method === "eth_sendRawTransaction") {
+        sendRawCalls += 1;
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x" + "ab".repeat(32) }), { status: 200 });
+      }
+      if (req.method === "eth_getTransactionReceipt") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { status: "0x1", blockNumber: "0x100" } }), { status: 200 });
+      }
+      throw new Error(`Unexpected EVM RPC method: ${req.method}`);
+    }) as typeof fetch);
+
+    const bnbExec = new EvmExecutor({
+      chain: "bnb",
+      chainId: 56,
+      privateKeyHex: testPrivHex,
+      rpcs: ["https://bsc-rpc-1.test", "https://bsc-rpc-2.test"],
+      dustWei: CHAIN_DEFAULTS.bnb.gasDustWei!,
+    });
+
+    // 1) Sweep 0.010 BNB when balance is 0.030 BNB and floor is 0.025 BNB -> MUST throw RebalancePreSubmitError with 0 broadcasts!
+    await expect(bnbExec.sendNativeToDeposit(depositAddr, 10_000_000_000_000_000n)).rejects.toThrow(RebalancePreSubmitError);
+    expect(sendRawCalls).toBe(0);
+
+    // 2) Boundary check: exact floor + amount (no room for gasReserve) -> MUST reject with 0 broadcasts!
+    balanceWei = CHAIN_DEFAULTS.bnb.minFloorRaw + 10_000_000_000_000_000n;
+    await expect(bnbExec.sendNativeToDeposit(depositAddr, 10_000_000_000_000_000n)).rejects.toThrow(/reverse sweep rejected/i);
+    expect(sendRawCalls).toBe(0);
+
+    // 3) Rejects invalid / self address before any RPC
+    await expect(bnbExec.sendNativeToDeposit(bnbExec.getSolverAddress(), 1_000_000_000_000_000n)).rejects.toThrow(/self-transfer/i);
+    await expect(bnbExec.sendNativeToDeposit("0x0000000000000000000000000000000000000000", 1_000_000_000_000_000n)).rejects.toThrow(/Invalid bnb/i);
+
+    // 4) Sufficient balance (0.10 BNB) -> signs, broadcasts, verifies finality, returns txHash!
+    balanceWei = 100_000_000_000_000_000n;
+    const res = await bnbExec.sendNativeToDeposit(depositAddr, 20_000_000_000_000_000n);
+    expect(res.txHash).toBe("0x" + "ab".repeat(32));
+    expect(sendRawCalls).toBe(1);
+  });
+
+  it("SolanaExecutor & NearExecutor sendNativeToDeposit enforce floor+gas guards BEFORE broadcast", async () => {
+    // Solana floor guard (floor = 10_000_000n, gasReserve = 10_000n)
+    const solKp = Keypair.generate();
+    const destSol = Keypair.generate().publicKey.toBase58();
+    const solExec = new SolanaExecutor({
+      floatSecret: Array.from(solKp.secretKey),
+      rpcs: ["https://sol-rpc-1.test", "https://sol-rpc-2.test"],
+    });
+    vi.spyOn(solExec, "getFloatBalance").mockResolvedValue(15_000_000n); // only 5_000_000n above floor
+    await expect(solExec.sendNativeToDeposit(destSol, 5_000_000n)).rejects.toThrow(RebalancePreSubmitError);
+    await expect(solExec.sendNativeToDeposit(solExec.getSolverAddress(), 1_000_000n)).rejects.toThrow(/self-transfer/i);
+
+    // NEAR floor guard (floor = 0.20 NEAR, gasReserve = 0.05 NEAR)
+    const nearKp = KeyPair.fromRandom("ed25519");
+    let nearSendTxCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((async (_url, init) => {
+      const rpcReq = JSON.parse(String(init?.body ?? "{}")) as {
+        method: string;
+        params: { request_type?: string };
+      };
+      if (rpcReq.method === "query" && rpcReq.params.request_type === "view_account") {
+        // 0.30 NEAR balance -> floor 0.20 + gas 0.05 = 0.25 -> cannot sweep 0.10 NEAR!
+        return new Response(JSON.stringify({ result: { amount: "300000000000000000000000" } }), { status: 200 });
+      }
+      if (rpcReq.method === "send_tx") {
+        nearSendTxCalls += 1;
+        return new Response(JSON.stringify({ result: {} }), { status: 200 });
+      }
+      throw new Error(`Unexpected NEAR RPC method: ${rpcReq.method}`);
+    }) as typeof fetch);
+
+    const nearExec = new NearExecutor({
+      accountId: "solver-guard.near",
+      privateKey: nearKp.toString(),
+      rpcs: ["https://near-rpc-1.test", "https://near-rpc-2.test"],
+    });
+    await expect(
+      nearExec.sendNativeToDeposit("1click-deposit.near", 100_000_000_000_000_000_000_000n),
+    ).rejects.toThrow(RebalancePreSubmitError);
+    expect(nearSendTxCalls).toBe(0);
   });
 });

@@ -1,0 +1,709 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { b58Decode } from "@unrlzd/blindfill";
+import { atomicWriteJson, readJsonSafe } from "./fs-atomic.js";
+
+const FAR_ACCOUNT_ID_RE = /^[0-9a-f]{64}$/i;
+const HEX_128_RE = /^[0-9a-f]{128}$/i;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const MAX_PENDING_CHALLENGES = 500;
+const MAX_ACTIVE_SESSIONS_PRUNE_THRESHOLD = 1_000;
+const ONE_HOUR_MS = 3_600_000;
+const ONE_DAY_MS = 86_400_000;
+
+export interface BetaAuthOptions {
+  readonly masterSecret: string;
+  readonly inviteSpecs: readonly string[];
+  readonly maxSwapUsd?: number;
+  readonly maxSwapsPerHour?: number;
+  readonly sessionTtlMs?: number;
+  readonly challengeTtlMs?: number;
+  readonly journalDir?: string;
+  readonly now?: () => number;
+}
+
+export interface BetaChallenge {
+  readonly challengeId: string;
+  readonly inviteId: string;
+  readonly farAccountId: string;
+  readonly challenge: string;
+  readonly expiresAtMs: number;
+}
+
+export interface BetaSession {
+  readonly sessionToken: string;
+  readonly tier: "beta_invite";
+  readonly inviteId: string;
+  readonly farAccountId: string;
+  readonly maxSwapUsd: number;
+  readonly isFoundingBeta: boolean;
+  readonly kolId?: string;
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface BetaRailQuoteRequest {
+  readonly depositType?: unknown;
+  readonly recipientType?: unknown;
+  readonly recipient?: unknown;
+  readonly refundTo?: unknown;
+  readonly refundType?: unknown;
+}
+
+export type BetaInviteStatus = "UNBOUND" | "BOUND" | "TRADED";
+
+export interface BetaInviteTelemetryRow {
+  readonly index: number;
+  readonly inviteId: string;
+  readonly codeHint: string;
+  readonly isFoundingBeta: boolean;
+  readonly kolId: string | null;
+  readonly status: BetaInviteStatus;
+  readonly totalSwapCount: number;
+  readonly swapsLastHour: number;
+  readonly totalVolumeUsd: number;
+  readonly boundAt: string | null;
+  readonly firstLoginAt: string | null;
+  readonly lastActiveAt: string | null;
+  readonly farAccountIdPrefix: string | null;
+}
+
+export interface BetaFunnelTelemetry {
+  readonly paused: boolean;
+  readonly maxSwapUsd: number;
+  readonly maxSwapsPerHour: number;
+  readonly totalInvites: number;
+  readonly boundCount: number;
+  readonly activeCount: number;
+  readonly tradedCount: number;
+  readonly totalSwapCount: number;
+  readonly totalVolumeUsd: number;
+  readonly invites: readonly BetaInviteTelemetryRow[];
+}
+
+interface ConfiguredBetaInvite {
+  readonly index: number;
+  readonly inviteId: string;
+  readonly codeDigest: Buffer;
+  readonly codeHint: string;
+  readonly isFoundingBeta: boolean;
+  readonly kolId?: string;
+}
+
+interface PendingChallengeRecord {
+  readonly challengeId: string;
+  readonly inviteId: string;
+  readonly farAccountId: string;
+  readonly publicKeyBytes: Uint8Array;
+  readonly challenge: string;
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+interface PersistedBetaBinding {
+  boundFarAccountId: string;
+  boundAtMs: number;
+  firstLoginAtMs: number;
+  lastActiveAtMs: number;
+  totalSwapCount: number;
+  totalVolumeUsd: number;
+  swapTimestampsMs: number[];
+}
+
+function roundUsd6(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+function maskInviteCode(code: string): string {
+  const trimmed = code.trim();
+  if (trimmed.length >= 10) {
+    return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+  }
+  if (trimmed.length >= 8) {
+    return `${trimmed.slice(0, 2)}...${trimmed.slice(-2)}`;
+  }
+  return "***";
+}
+
+function parseInviteSpec(rawSpec: string): { code: string; isFoundingBeta: boolean; kolId?: string } | null {
+  const trimmed = rawSpec.trim();
+  if (!trimmed) return null;
+
+  let remaining = trimmed;
+  let isFoundingBeta = false;
+  let kolId: string | undefined;
+
+  while (true) {
+    const colonIdx = remaining.lastIndexOf(":");
+    if (colonIdx < 0) break;
+    const suffix = remaining.slice(colonIdx + 1).trim();
+    if (/^founding$/i.test(suffix)) {
+      isFoundingBeta = true;
+      remaining = remaining.slice(0, colonIdx);
+      continue;
+    }
+    const kolMatch = /^kol=(.*)$/i.exec(suffix);
+    if (kolMatch) {
+      const parsedKol = kolMatch[1]!.trim();
+      if (!parsedKol || /\s/.test(parsedKol)) {
+        throw new Error(`Invalid empty or whitespace kol modifier in beta invite spec`);
+      }
+      kolId = parsedKol;
+      remaining = remaining.slice(0, colonIdx);
+      continue;
+    }
+    break;
+  }
+
+  const code = remaining.trim();
+  if (!code) {
+    throw new Error("Beta invite spec is missing invite code");
+  }
+  return { code, isFoundingBeta, ...(kolId ? { kolId } : {}) };
+}
+
+function parseEd25519PublicKey(publicKey: string): Uint8Array {
+  const trimmed = typeof publicKey === "string" ? publicKey.trim() : "";
+  if (!trimmed) {
+    throw new Error("Ed25519 public key is required");
+  }
+  if (trimmed.startsWith("ed25519:")) {
+    const b58Part = trimmed.slice("ed25519:".length).trim();
+    if (!b58Part) throw new Error("Invalid ed25519 public key");
+    let decoded: Uint8Array;
+    try {
+      decoded = b58Decode(b58Part);
+    } catch {
+      throw new Error("Invalid base58 in ed25519 public key");
+    }
+    if (decoded.length !== 32) {
+      throw new Error(`Invalid ed25519 public key length: expected 32 bytes, got ${decoded.length}`);
+    }
+    return decoded;
+  }
+  if (FAR_ACCOUNT_ID_RE.test(trimmed)) {
+    return new Uint8Array(Buffer.from(trimmed, "hex"));
+  }
+  throw new Error("Invalid publicKey format (expected ed25519:<base58> or 64-character hex)");
+}
+
+function parseEd25519Signature(signature: string): Uint8Array {
+  const trimmed = typeof signature === "string" ? signature.trim() : "";
+  if (!trimmed) {
+    throw new Error("Ed25519 signature is required");
+  }
+  if (trimmed.startsWith("ed25519:")) {
+    const b58Part = trimmed.slice("ed25519:".length).trim();
+    if (!b58Part) throw new Error("Invalid ed25519 signature");
+    let decoded: Uint8Array;
+    try {
+      decoded = b58Decode(b58Part);
+    } catch {
+      throw new Error("Invalid base58 in ed25519 signature");
+    }
+    if (decoded.length !== 64) {
+      throw new Error(`Invalid ed25519 signature length: expected 64 bytes, got ${decoded.length}`);
+    }
+    return decoded;
+  }
+  if (HEX_128_RE.test(trimmed)) {
+    return new Uint8Array(Buffer.from(trimmed, "hex"));
+  }
+  if (BASE64_RE.test(trimmed) && trimmed.length % 4 !== 1) {
+    const buf = Buffer.from(trimmed, "base64");
+    const canonical = buf.toString("base64").replace(/=+$/, "");
+    if (buf.length === 64 && canonical === trimmed.replace(/=+$/, "")) {
+      return new Uint8Array(buf);
+    }
+  }
+  throw new Error("Invalid signature format (expected ed25519:<base58>, base64, or 128-character hex)");
+}
+
+function validatePositiveFinite(name: string, value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive finite number`);
+  }
+  return value;
+}
+
+/**
+ * Beta Auth Guard:
+ * - Cleanly separated from DemoGuard (never touches demo_code or disposable roots).
+ * - Authenticates self-funded beta invites via constant-time HMAC lookup + single-use
+ *   Ed25519 challenge-response ownership proof.
+ * - Enforces permanent 1-to-1 invite -> farAccountId binding persisted atomically to disk.
+ * - Scopes 1Click rail quotes strictly to the authenticated session's own farAccountId.
+ */
+export class BetaAuthGuard {
+  private readonly masterSecret: string;
+  private readonly now: () => number;
+  private readonly configuredInvites: ConfiguredBetaInvite[] = [];
+  private readonly invitesById = new Map<string, ConfiguredBetaInvite>();
+  private readonly pendingChallenges = new Map<string, PendingChallengeRecord>();
+  private readonly sessionsByToken = new Map<string, BetaSession>();
+  private readonly persistedBindings = new Map<string, PersistedBetaBinding>();
+  private readonly statePath?: string;
+  private paused = false;
+
+  readonly maxSwapUsd: number;
+  readonly maxSwapsPerHour: number;
+  readonly sessionTtlMs: number;
+  readonly challengeTtlMs: number;
+
+  constructor(opts: BetaAuthOptions) {
+    if (typeof opts.masterSecret !== "string" || opts.masterSecret.trim().length === 0) {
+      throw new Error("BetaAuthGuard requires a non-empty masterSecret");
+    }
+    this.masterSecret = opts.masterSecret;
+    this.now = opts.now ?? (() => Date.now());
+    this.maxSwapUsd = validatePositiveFinite("maxSwapUsd", opts.maxSwapUsd ?? 500);
+    this.maxSwapsPerHour = Math.floor(validatePositiveFinite("maxSwapsPerHour", opts.maxSwapsPerHour ?? 120));
+    this.sessionTtlMs = validatePositiveFinite("sessionTtlMs", opts.sessionTtlMs ?? 12 * ONE_HOUR_MS);
+    this.challengeTtlMs = validatePositiveFinite("challengeTtlMs", opts.challengeTtlMs ?? 120_000);
+
+    const seenDigests = new Set<string>();
+    let idx = 0;
+    for (const rawSpec of opts.inviteSpecs) {
+      const parsed = parseInviteSpec(rawSpec);
+      if (!parsed) continue;
+      const digest = this.digestInviteCode(parsed.code);
+      const digestHex = digest.toString("hex");
+      if (seenDigests.has(digestHex)) continue;
+      seenDigests.add(digestHex);
+      idx += 1;
+      const inviteId = `beta-${digestHex.slice(0, 12)}`;
+      const invite: ConfiguredBetaInvite = {
+        index: idx,
+        inviteId,
+        codeDigest: digest,
+        codeHint: maskInviteCode(parsed.code),
+        isFoundingBeta: parsed.isFoundingBeta,
+        ...(parsed.kolId ? { kolId: parsed.kolId } : {}),
+      };
+      this.configuredInvites.push(invite);
+      this.invitesById.set(inviteId, invite);
+    }
+
+    if (opts.journalDir) {
+      mkdirSync(opts.journalDir, { recursive: true, mode: 0o700 });
+      this.statePath = join(opts.journalDir, "beta-auth.json");
+      const saved = readJsonSafe<Record<string, PersistedBetaBinding>>(this.statePath);
+      if (saved && typeof saved === "object") {
+        for (const [inviteId, row] of Object.entries(saved)) {
+          if (!row || typeof row !== "object") continue;
+          if (typeof row.boundFarAccountId !== "string" || !FAR_ACCOUNT_ID_RE.test(row.boundFarAccountId.trim())) {
+            continue;
+          }
+          const boundFarAccountId = row.boundFarAccountId.trim().toLowerCase();
+          const swapTimestampsMs = Array.isArray(row.swapTimestampsMs)
+            ? row.swapTimestampsMs.filter((n) => typeof n === "number" && Number.isFinite(n))
+            : [];
+          const totalSwapCount =
+            typeof row.totalSwapCount === "number" && Number.isFinite(row.totalSwapCount) && row.totalSwapCount >= 0
+              ? Math.max(Math.floor(row.totalSwapCount), swapTimestampsMs.length)
+              : swapTimestampsMs.length;
+          const totalVolumeUsd =
+            typeof row.totalVolumeUsd === "number" && Number.isFinite(row.totalVolumeUsd) && row.totalVolumeUsd >= 0
+              ? roundUsd6(row.totalVolumeUsd)
+              : 0;
+          const boundAtMs =
+            typeof row.boundAtMs === "number" && Number.isFinite(row.boundAtMs) ? row.boundAtMs : 0;
+          const firstLoginAtMs =
+            typeof row.firstLoginAtMs === "number" && Number.isFinite(row.firstLoginAtMs)
+              ? row.firstLoginAtMs
+              : boundAtMs;
+          const lastActiveAtMs =
+            typeof row.lastActiveAtMs === "number" && Number.isFinite(row.lastActiveAtMs)
+              ? row.lastActiveAtMs
+              : firstLoginAtMs;
+
+          this.persistedBindings.set(inviteId, {
+            boundFarAccountId,
+            boundAtMs,
+            firstLoginAtMs,
+            lastActiveAtMs,
+            totalSwapCount,
+            totalVolumeUsd,
+            swapTimestampsMs,
+          });
+        }
+      }
+    }
+  }
+
+  private digestInviteCode(rawCode: string): Buffer {
+    return createHmac("sha256", this.masterSecret).update(`beta-invite:${rawCode.trim()}`).digest();
+  }
+
+  private matchInviteConstantTime(inviteCode: string): ConfiguredBetaInvite | null {
+    const trimmed = typeof inviteCode === "string" ? inviteCode.trim() : "";
+    if (!trimmed) return null;
+    const givenDigest = this.digestInviteCode(trimmed);
+    let matched: ConfiguredBetaInvite | null = null;
+    for (const invite of this.configuredInvites) {
+      if (timingSafeEqual(givenDigest, invite.codeDigest)) {
+        matched = invite;
+      }
+    }
+    return matched;
+  }
+
+  private persistBindings(): void {
+    if (!this.statePath) return;
+    atomicWriteJson(this.statePath, Object.fromEntries(this.persistedBindings.entries()));
+  }
+
+  private pruneChallenges(nowMs: number): void {
+    for (const [id, rec] of this.pendingChallenges.entries()) {
+      if (rec.expiresAtMs <= nowMs) {
+        this.pendingChallenges.delete(id);
+      }
+    }
+    while (this.pendingChallenges.size >= MAX_PENDING_CHALLENGES) {
+      const oldestKey = this.pendingChallenges.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingChallenges.delete(oldestKey);
+    }
+  }
+
+  private pruneExpiredSessions(nowMs: number): void {
+    if (this.sessionsByToken.size < MAX_ACTIVE_SESSIONS_PRUNE_THRESHOLD) return;
+    for (const [tok, sess] of this.sessionsByToken.entries()) {
+      if (sess.expiresAtMs <= nowMs) {
+        this.sessionsByToken.delete(tok);
+      }
+    }
+  }
+
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  setPaused(next: boolean): void {
+    this.paused = next;
+  }
+
+  /**
+   * Step 1 of Ed25519 ownership proof:
+   * Validates beta invite (constant-time HMAC), verifies publicKey maps 1:1 to farAccountId,
+   * enforces permanent 1-to-1 invite binding, and issues a single-use random challenge.
+   */
+  issueChallenge(inviteCode: string, farAccountId: string, publicKey: string): BetaChallenge {
+    if (this.paused) {
+      throw new Error("Beta mode is temporarily paused by operator");
+    }
+    const invite = this.matchInviteConstantTime(inviteCode);
+    if (!invite) {
+      throw new Error("Invalid beta invite code");
+    }
+
+    const trimmedAccount = typeof farAccountId === "string" ? farAccountId.trim() : "";
+    if (!FAR_ACCOUNT_ID_RE.test(trimmedAccount)) {
+      throw new Error("Invalid farAccountId (expected 64-character hex public account ID)");
+    }
+    const normalizedAccount = trimmedAccount.toLowerCase();
+
+    const rawPubKey32 = parseEd25519PublicKey(publicKey);
+    const derivedAccountBuf = Buffer.from(rawPubKey32);
+    const expectedAccountBuf = Buffer.from(normalizedAccount, "hex");
+    if (!timingSafeEqual(derivedAccountBuf, expectedAccountBuf)) {
+      throw new Error("Ed25519 public key does not match farAccountId");
+    }
+
+    const existingBinding = this.persistedBindings.get(invite.inviteId);
+    if (existingBinding && existingBinding.boundFarAccountId !== normalizedAccount) {
+      throw new Error("Beta invite code is already bound to another account");
+    }
+
+    const nowMs = this.now();
+    this.pruneChallenges(nowMs);
+
+    const challengeId = `chl_${randomBytes(16).toString("hex")}`;
+    const nonceHex = randomBytes(32).toString("hex");
+    const expiresAtMs = nowMs + this.challengeTtlMs;
+    const challenge = `blindfill-beta-auth:v1:${invite.inviteId}:${normalizedAccount}:${nonceHex}:${expiresAtMs}`;
+
+    this.pendingChallenges.set(challengeId, {
+      challengeId,
+      inviteId: invite.inviteId,
+      farAccountId: normalizedAccount,
+      publicKeyBytes: rawPubKey32,
+      challenge,
+      createdAtMs: nowMs,
+      expiresAtMs,
+    });
+
+    return {
+      challengeId,
+      inviteId: invite.inviteId,
+      farAccountId: normalizedAccount,
+      challenge,
+      expiresAtMs,
+    };
+  }
+
+  /**
+   * Step 2 of Ed25519 ownership proof:
+   * Immediately consumes single-use challenge, verifies expiry and Ed25519 signature,
+   * permanently binds invite -> farAccountId, and issues a short-lived random bearer session token.
+   */
+  verifyChallenge(challengeId: string, signature: string): BetaSession {
+    if (this.paused) {
+      throw new Error("Beta mode is temporarily paused by operator");
+    }
+    const trimmedId = typeof challengeId === "string" ? challengeId.trim() : "";
+    if (!trimmedId) {
+      throw new Error("Challenge ID is required");
+    }
+    const record = this.pendingChallenges.get(trimmedId);
+    if (!record) {
+      throw new Error("Unknown or already-consumed beta auth challenge");
+    }
+    // Consume immediately before expiry/signature checks so replays or retries on the same challenge always fail.
+    this.pendingChallenges.delete(trimmedId);
+
+    const nowMs = this.now();
+    if (nowMs >= record.expiresAtMs) {
+      throw new Error("Beta auth challenge has expired");
+    }
+
+    const invite = this.invitesById.get(record.inviteId);
+    if (!invite) {
+      throw new Error("Configured beta invite no longer exists");
+    }
+
+    // Re-check permanent 1-to-1 binding to defeat concurrent challenge races on an unbound invite.
+    const existingBinding = this.persistedBindings.get(invite.inviteId);
+    if (existingBinding && existingBinding.boundFarAccountId !== record.farAccountId) {
+      throw new Error("Beta invite code is already bound to another account");
+    }
+
+    const sigBytes = parseEd25519Signature(signature);
+    const challengeBytes = new TextEncoder().encode(record.challenge);
+    let verified = false;
+    try {
+      verified = ed25519.verify(sigBytes, challengeBytes, record.publicKeyBytes);
+    } catch {
+      verified = false;
+    }
+    if (!verified) {
+      throw new Error("Invalid Ed25519 signature for beta auth challenge");
+    }
+
+    const nextBinding: PersistedBetaBinding = existingBinding
+      ? {
+          ...existingBinding,
+          lastActiveAtMs: nowMs,
+        }
+      : {
+          boundFarAccountId: record.farAccountId,
+          boundAtMs: nowMs,
+          firstLoginAtMs: nowMs,
+          lastActiveAtMs: nowMs,
+          totalSwapCount: 0,
+          totalVolumeUsd: 0,
+          swapTimestampsMs: [],
+        };
+    this.persistedBindings.set(invite.inviteId, nextBinding);
+    this.persistBindings();
+
+    this.pruneExpiredSessions(nowMs);
+    const sessionToken = randomBytes(32).toString("hex");
+    const session: BetaSession = {
+      sessionToken,
+      tier: "beta_invite",
+      inviteId: invite.inviteId,
+      farAccountId: record.farAccountId,
+      maxSwapUsd: this.maxSwapUsd,
+      isFoundingBeta: invite.isFoundingBeta,
+      ...(invite.kolId ? { kolId: invite.kolId } : {}),
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + this.sessionTtlMs,
+    };
+    this.sessionsByToken.set(sessionToken, session);
+    return session;
+  }
+
+  getSession(token: string | undefined): BetaSession | null {
+    if (!token) return null;
+    const sess = this.sessionsByToken.get(token);
+    if (!sess) return null;
+    if (this.now() >= sess.expiresAtMs) {
+      this.sessionsByToken.delete(token);
+      return null;
+    }
+    return sess;
+  }
+
+  /** Enforces pause, expiry, and sliding hourly rate limit (used on sells so winning exits are never trapped by buy caps). */
+  assertRateLimitAllowed(session: BetaSession): void {
+    if (this.paused) {
+      throw new Error("Beta mode is paused by operator");
+    }
+    const nowMs = this.now();
+    if (nowMs >= session.expiresAtMs) {
+      throw new Error("Beta session has expired");
+    }
+    const binding = this.persistedBindings.get(session.inviteId);
+    const recentSwaps = (binding?.swapTimestampsMs ?? []).filter((t) => nowMs - t < ONE_HOUR_MS);
+    if (recentSwaps.length >= this.maxSwapsPerHour) {
+      throw new Error(`Beta rate limit reached (${this.maxSwapsPerHour} swaps/hr)`);
+    }
+  }
+
+  assertSwapAllowed(session: BetaSession, usdAmount: number): void {
+    this.assertRateLimitAllowed(session);
+    if (!Number.isFinite(usdAmount) || usdAmount <= 0) {
+      throw new Error("Swap amount must be positive");
+    }
+    const effectiveCapUsd = Math.min(session.maxSwapUsd, this.maxSwapUsd);
+    if (usdAmount > effectiveCapUsd) {
+      throw new Error(`Beta per-swap cap exceeded: $${usdAmount.toFixed(2)} > $${effectiveCapUsd.toFixed(2)} max`);
+    }
+  }
+
+  recordSwap(session: BetaSession, usdAmount: number): void {
+    if (!Number.isFinite(usdAmount) || usdAmount <= 0) {
+      throw new Error("Swap amount must be positive");
+    }
+    const nowMs = this.now();
+    const prev = this.persistedBindings.get(session.inviteId);
+    const recentSwaps = (prev?.swapTimestampsMs ?? []).filter((t) => nowMs - t < ONE_HOUR_MS);
+    recentSwaps.push(nowMs);
+    const next: PersistedBetaBinding = {
+      boundFarAccountId: prev?.boundFarAccountId ?? session.farAccountId.toLowerCase(),
+      boundAtMs: prev?.boundAtMs ?? session.createdAtMs,
+      firstLoginAtMs: prev?.firstLoginAtMs ?? session.createdAtMs,
+      lastActiveAtMs: nowMs,
+      totalSwapCount: (prev?.totalSwapCount ?? 0) + 1,
+      totalVolumeUsd: roundUsd6((prev?.totalVolumeUsd ?? 0) + usdAmount),
+      swapTimestampsMs: recentSwaps,
+    };
+    this.persistedBindings.set(session.inviteId, next);
+    this.persistBindings();
+  }
+
+  /**
+   * Scopes 1Click `/v0/quote` proxy access strictly to the authenticated beta session:
+   * - Self-funded deposits: ORIGIN_CHAIN -> CONFIDENTIAL_INTENTS (recipient === session.farAccountId)
+   * - Self-funded withdrawals: CONFIDENTIAL_INTENTS (refundTo === session.farAccountId) -> DESTINATION_CHAIN
+   * - Optional Solver payment (when solverFarId passed): CONFIDENTIAL_INTENTS (refundTo === session.farAccountId)
+   *   -> CONFIDENTIAL_INTENTS (recipient === solverFarId)
+   * Rejects every cross-account, missing-refundTo, or non-session proxy attempt fail-closed.
+   */
+  assertRailQuoteAllowed(
+    session: BetaSession,
+    quoteReq: BetaRailQuoteRequest,
+    opts?: { readonly solverFarId?: string },
+  ): void {
+    if (this.paused) {
+      throw new Error("Beta mode is paused by operator");
+    }
+    if (this.now() >= session.expiresAtMs) {
+      throw new Error("Beta session has expired");
+    }
+
+    const sessionFar = session.farAccountId.trim().toLowerCase();
+    const depositType = typeof quoteReq.depositType === "string" ? quoteReq.depositType.trim() : "";
+    const recipientType = typeof quoteReq.recipientType === "string" ? quoteReq.recipientType.trim() : "";
+    const recipient = typeof quoteReq.recipient === "string" ? quoteReq.recipient.trim() : "";
+    const refundTo = typeof quoteReq.refundTo === "string" ? quoteReq.refundTo.trim() : "";
+    const refundType = typeof quoteReq.refundType === "string" ? quoteReq.refundType.trim() : undefined;
+
+    // 1. Self-funded deposit into the authenticated session's own private farAccountId
+    if (depositType === "ORIGIN_CHAIN" && recipientType === "CONFIDENTIAL_INTENTS") {
+      if (recipient.toLowerCase() !== sessionFar) {
+        throw new Error("Beta rail deposit quote must target the authenticated session farAccountId");
+      }
+      if (refundType === "CONFIDENTIAL_INTENTS" && refundTo.toLowerCase() !== sessionFar) {
+        throw new Error("Beta rail deposit quote refundTo must match the authenticated session farAccountId");
+      }
+      return;
+    }
+
+    // 2. Self-funded withdrawal from the authenticated session's own private farAccountId to an external chain address
+    if (depositType === "CONFIDENTIAL_INTENTS" && recipientType === "DESTINATION_CHAIN") {
+      if (!recipient) {
+        throw new Error("Beta rail withdrawal quote requires a destination recipient address");
+      }
+      if (!refundTo || refundTo.toLowerCase() !== sessionFar) {
+        throw new Error("Beta rail withdrawal quote refundTo must match the authenticated session farAccountId");
+      }
+      if (refundType !== undefined && refundType !== "CONFIDENTIAL_INTENTS") {
+        throw new Error("Beta rail withdrawal quote refundType must be CONFIDENTIAL_INTENTS");
+      }
+      return;
+    }
+
+    // 3. Optional Solver-bound confidential payment when caller explicitly supplies solverFarId
+    if (
+      opts?.solverFarId &&
+      depositType === "CONFIDENTIAL_INTENTS" &&
+      recipientType === "CONFIDENTIAL_INTENTS" &&
+      recipient.toLowerCase() === opts.solverFarId.trim().toLowerCase() &&
+      refundTo.toLowerCase() === sessionFar
+    ) {
+      return;
+    }
+
+    throw new Error("Beta rail quote rejected: only self-funded deposits and withdrawals for the authenticated session are allowed");
+  }
+
+  /** Sanitized founder funnel telemetry (zero raw invite codes, zero full keys/account IDs, zero session tokens). */
+  getFunnelTelemetry(nowMs = this.now()): BetaFunnelTelemetry {
+    let boundCount = 0;
+    let activeCount = 0;
+    let tradedCount = 0;
+    let totalSwapCount = 0;
+    let totalVolumeUsd = 0;
+
+    const invites: BetaInviteTelemetryRow[] = this.configuredInvites.map((inv) => {
+      const binding = this.persistedBindings.get(inv.inviteId);
+      const swapTimestampsMs = binding?.swapTimestampsMs ?? [];
+      const rowSwapCount = binding?.totalSwapCount ?? 0;
+      const rowVolumeUsd = roundUsd6(binding?.totalVolumeUsd ?? 0);
+      const swapsLastHour = swapTimestampsMs.filter((t) => nowMs - t < ONE_HOUR_MS && t <= nowMs).length;
+      const status: BetaInviteStatus =
+        rowSwapCount > 0 || rowVolumeUsd > 0 ? "TRADED" : binding ? "BOUND" : "UNBOUND";
+
+      if (status !== "UNBOUND") boundCount += 1;
+      if (status === "TRADED") tradedCount += 1;
+      if (binding && nowMs - binding.lastActiveAtMs < ONE_DAY_MS && binding.lastActiveAtMs <= nowMs) {
+        activeCount += 1;
+      }
+      totalSwapCount += rowSwapCount;
+      totalVolumeUsd = roundUsd6(totalVolumeUsd + rowVolumeUsd);
+
+      return {
+        index: inv.index,
+        inviteId: inv.inviteId,
+        codeHint: inv.codeHint,
+        isFoundingBeta: inv.isFoundingBeta,
+        kolId: inv.kolId ?? null,
+        status,
+        totalSwapCount: rowSwapCount,
+        swapsLastHour,
+        totalVolumeUsd: rowVolumeUsd,
+        boundAt: binding?.boundAtMs ? new Date(binding.boundAtMs).toISOString() : null,
+        firstLoginAt: binding?.firstLoginAtMs ? new Date(binding.firstLoginAtMs).toISOString() : null,
+        lastActiveAt: binding?.lastActiveAtMs ? new Date(binding.lastActiveAtMs).toISOString() : null,
+        farAccountIdPrefix: binding ? binding.boundFarAccountId.slice(0, 12) : null,
+      };
+    });
+
+    return {
+      paused: this.paused,
+      maxSwapUsd: this.maxSwapUsd,
+      maxSwapsPerHour: this.maxSwapsPerHour,
+      totalInvites: invites.length,
+      boundCount,
+      activeCount,
+      tradedCount,
+      totalSwapCount,
+      totalVolumeUsd,
+      invites,
+    };
+  }
+}

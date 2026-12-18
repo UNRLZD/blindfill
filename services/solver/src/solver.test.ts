@@ -8,8 +8,11 @@ import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-tok
 import { encodeFunctionResult, keccak256, parseEther, parseTransaction } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { KeyPair, KeyPairSigner, actions as nearActions, buildDelegateAction, encodeDelegateAction } from "near-api-js";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { describe, expect, it, vi } from "vitest";
+import { BetaAuthGuard } from "./beta-auth.js";
 import { DemoGuard } from "./demo-guard.js";
+import { FeeLedger } from "./ledger/fee-ledger.js";
 import { EvmExecutor } from "./executors/evm.js";
 import {
   BSC_MULTICALL3,
@@ -76,7 +79,7 @@ import { loadConfigFromEnv } from "./config.js";
 import { atomicWriteJson } from "./fs-atomic.js";
 import { OneClickFarTransport } from "./settlement/oneclick-far.js";
 import { extractReceiptBalanceDelta, NearExecutor, redactRpcUrl } from "./executors/near.js";
-import { computeNearDelegateActionHash, deriveFarAccount, deriveFreshWallet, signNearDelegateAction } from "@unrlzd/blindfill";
+import { b58Encode, computeNearDelegateActionHash, deriveFarAccount, deriveFreshWallet, encodePayloadBytes, signNearDelegateAction } from "@unrlzd/blindfill";
 
 describe("@unrlzd/blindfill-solver", () => {
   it("matches near-api-js encodeDelegateAction and KeyPairSigner signature byte-for-byte", async () => {
@@ -10623,6 +10626,433 @@ describe("@unrlzd/blindfill-solver", () => {
       resetMarketDataCaches();
       resetInsightsCaches();
       resetCodexCaches();
+    }
+  });
+
+  it("Wave 2 end-to-end: dual-mode beta/demo auth, owner-scoped rail deposits, locked 150/50 + KOL/discount fees, untaxed rent/dust refund, /healthz limits, and founder /v1/admin/telemetry", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "bf-wave2-e2e-"));
+    const solverFarId = "9".repeat(64);
+    const betaRoot = new Uint8Array(32).fill(0x5a);
+    const betaAccount = deriveFarAccount(betaRoot);
+    const otherAccount = deriveFarAccount(new Uint8Array(32).fill(0x7c));
+    const cakeAddr = "0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82";
+    const walletW = "0x4444444444444444444444444444444444444444";
+
+    const { config } = loadConfigFromEnv({
+      BLINDFILL_INVITE_CODES: "demo-wave2-code",
+      BETA_INVITE_CODES: "beta-kol-code:founding:kol=alice,beta-std-code",
+      BETA_MAX_SWAP_USD: "500",
+    });
+    const ledger = new FloatLedger();
+    ledger.setChainFloat("bnb", parseEther("2"), parseEther("0.025"));
+    const feeLedger = new FeeLedger({ hmacSecret: "test-fee-hmac-secret", journalDir: tmpDir });
+    const demoGuard = new DemoGuard({
+      masterSecret: "test-demo-secret",
+      inviteCodes: ["demo-wave2-code"],
+      maxBudgetUsd: 10,
+      maxSwapUsd: 2,
+      maxSwapsPerHour: 30,
+    });
+    const betaAuth = new BetaAuthGuard({
+      masterSecret: "test-beta-secret",
+      inviteSpecs: ["beta-kol-code:founding:kol=alice", "beta-std-code"],
+      maxSwapUsd: 500,
+      maxSwapsPerHour: 120,
+      journalDir: tmpDir,
+    });
+
+    const notifyCalls: Array<{ chain: string; side: string; usd: number }> = [];
+    const creditedUnits: bigint[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u.startsWith("https://1click.chaindefuser.com/v0/quote")) {
+        return new Response(
+          JSON.stringify({
+            quote: { depositAddress: "beta-withdraw-dep-addr-1", amountIn: "10000000", amountOut: "9950000" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.startsWith("https://1click.chaindefuser.com/v0/generate-intent")) {
+        return new Response(JSON.stringify({ intent: { standard: "raw_ed25519", payload: "{}" } }), { status: 200 });
+      }
+      if (u.includes("api.dexscreener.com") || u.includes("api.geckoterminal.com") || u.includes("four.meme")) {
+        return new Response(JSON.stringify({ pairs: [], data: [] }), { status: 200 });
+      }
+      return origFetch(input as string, init);
+    }) as typeof fetch;
+
+    const executorsBnbRef = {
+      chain: "bnb" as const,
+      getSolverAddress: () => "0x2222222222222222222222222222222222222222",
+      getFloatBalance: async () => parseEther("2"),
+      quoteBuy: async (_tok: string, usdAmount: number) => ({
+        chain: "bnb" as const,
+        tokenOut: cakeAddr,
+        amountInUsd: usdAmount,
+        amountInNative: parseEther("0.2").toString(),
+        expectedOut: "10000000000000000000",
+        minAmountOut: "9700000000000000000",
+        expectedOutUsd: usdAmount,
+        slippageBps: 300,
+        solverChainAddress: "0x2222222222222222222222222222222222222222",
+        refundableOverhead: {
+          nativeAmount: "350000000000000",
+          nativeSymbol: "BNB",
+          usdEstimate: 0.15,
+          description: "BNB sell gas dust (refunded on 100% exit)",
+        },
+        rawContext: {},
+      }),
+      executeBuy: async () => ({
+        txHash: "0x" + "ab".repeat(32),
+        deliveredAmount: "10000000000000000000",
+        gasDustWei: "350000000000000",
+        explorerUrl: "https://bscscan.com/tx/0x" + "ab".repeat(32),
+        chainMs: 50,
+        rpcChecks: [{ rpc: "mock", ok: true }],
+      }),
+      prepareSell: async (req: { quoteId: string }) => ({
+        quoteId: req.quoteId,
+        chain: "bnb" as const,
+        expectedOut: "100000000000000000",
+        minAmountOut: "95000000000000000",
+        expectedOutUsd: 100,
+        solverChainAddress: "0x2222222222222222222222222222222222222222",
+        expiresAtMs: Date.now() + 20_000,
+        signingPayload: { kind: "evm-steps" as const, chainId: 56, steps: [] },
+      }),
+      // Gross $100.15 includes $0.15 reclaimed unused gas dust (150_000 / 100_150_000 of proceedsNative) ->
+      // taxable sell proceeds = $100.00, 40 bps KOL sell fee = $0.40 -> user credited $99.75 (full $0.15 dust untaxed!)
+      submitSell: async () => ({
+        txHash: "0x" + "cd".repeat(32),
+        walletAddressW: walletW,
+        tokenAddress: cakeAddr,
+        soldAmount: "10000000000000000000",
+        proceedsNative: "100150000",
+        proceedsUsd: 100.15,
+        rentReclaimedNative: "150000",
+        explorerUrl: "https://bscscan.com/tx/0x" + "cd".repeat(32),
+        chainMs: 40,
+        rpcChecks: [{ rpc: "mock", ok: true }],
+      }),
+    };
+
+    const { server } = createSolverServer({
+      config,
+      oneClickApiKey: "test-oc-key",
+      founderAdminToken: "founder-secret-token",
+      demoModeOnly: true,
+      settlement: {
+        mode: "oneclick-far-http",
+        getSolverFarId: () => solverFarId,
+        preparePaymentForQuote: async ({ userFarId, assetId, amount }) => ({
+          quoteId: `ocq_${amount}`,
+          depositAddress: `dep_${amount}_${userFarId.slice(0, 6)}`,
+          unsignedPayload: JSON.stringify({
+            verifying_contract: "intents.far",
+            signer_id: userFarId,
+            deadline: new Date(Date.now() + 600_000).toISOString(),
+            intents: [{ intent: "transfer", receiver_id: `dep_${amount}_${userFarId.slice(0, 6)}`, tokens: { [assetId]: amount } }],
+          }),
+          amountIn: amount,
+          quoteMs: 5,
+          generateMs: 5,
+        }),
+        submitUserPayment: async () => ({ intentId: "intent_w2_buy", ackMs: 12 }),
+        waitForFinality: async () => ({ status: "SUCCESS", intentId: "intent_w2_buy", settlementMs: 25, amountIn: "101350000", amountOut: "101350000" }),
+        creditUserPrivateBalance: async (_to, _asset, amount) => {
+          creditedUnits.push(amount);
+          return { status: "SUCCESS", intentId: "intent_w2_credit", settlementMs: 15, amountIn: amount.toString(), amountOut: amount.toString() };
+        },
+      },
+      ledger,
+      feeLedger,
+      demoGuard,
+      betaAuth,
+      executors: {
+        bnb: executorsBnbRef,
+      },
+      autoRebalancer: {
+        triggerCheck: async () => {},
+        notifyFill: (chain, side, usd) => {
+          notifyCalls.push({ chain, side, usd });
+        },
+        computeInstantLimits: async () => ({
+          maxInstantBuyUsd: { near: 50, solana: 120, base: 80, robinhood: 40, bnb: 350 },
+          maxInstantSellUsd: 350,
+        }),
+        getCachedInstantLimits: () => ({
+          maxInstantBuyUsd: { near: 50, solana: 120, base: 80, robinhood: 40, bnb: 350 },
+          maxInstantSellUsd: 350,
+        }),
+        getStatus: () => ({
+          enabled: true,
+          inFlightChain: null,
+          dailyDay: "2026-12-18",
+          dailyUsedUsd: 0,
+          dailyCapUsd: 150,
+          lastEvents: [],
+        }),
+      },
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    try {
+      // 1) /healthz exposes sanitized instant limits
+      const hz = (await (await origFetch(`${baseUrl}/healthz`)).json()) as {
+        ok: boolean;
+        limits?: { maxInstantBuyUsd: Record<string, number>; maxInstantSellUsd: number };
+      };
+      expect(hz.ok).toBe(true);
+      expect(hz.limits?.maxInstantBuyUsd.bnb).toBe(350);
+      expect(hz.limits?.maxInstantSellUsd).toBe(350);
+
+      // 2) Founder /v1/admin/telemetry rejects missing/wrong token (403)
+      const unauthTel = await origFetch(`${baseUrl}/v1/admin/telemetry`);
+      expect(unauthTel.status).toBe(403);
+
+      // 3) Invalid x-beta-token fails closed (401)
+      const badBeta = await origFetch(`${baseUrl}/v1/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": "bogus-token" },
+        body: JSON.stringify({}),
+      });
+      expect(badBeta.status).toBe(401);
+
+      // 4) Beta Ed25519 challenge-response login (zero disposableRootHex)
+      const chRes = await origFetch(`${baseUrl}/v1/beta/challenge`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          inviteCode: "beta-kol-code",
+          farAccountId: betaAccount.account.accountId,
+          publicKey: betaAccount.account.publicKey,
+        }),
+      });
+      expect(chRes.status).toBe(200);
+      const ch = (await chRes.json()) as { challengeId: string; challenge: string };
+      const sigBytes = ed25519.sign(new TextEncoder().encode(ch.challenge), betaAccount.privateKey);
+      const verRes = await origFetch(`${baseUrl}/v1/beta/verify`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          challengeId: ch.challengeId,
+          signature: `ed25519:${b58Encode(sigBytes)}`,
+        }),
+      });
+      expect(verRes.status).toBe(200);
+      const betaSess = (await verRes.json()) as {
+        sessionToken: string;
+        tier: string;
+        isFoundingBeta: boolean;
+        kolId?: string;
+        disposableRootHex?: unknown;
+      };
+      expect(betaSess.tier).toBe("beta_invite");
+      expect(betaSess.isFoundingBeta).toBe(true);
+      expect(betaSess.kolId).toBe("alice");
+      expect(betaSess.disposableRootHex).toBeUndefined();
+
+      // 5) Demo login + Rail scoping isolation (beta self-funded withdraw allowed; demo withdraw & cross-session deposit hijacking blocked!)
+      const demoLogin = (await (
+        await origFetch(`${baseUrl}/v1/demo/login`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ inviteCode: "demo-wave2-code" }),
+        })
+      ).json()) as { sessionToken: string };
+
+      const betaWithdrawQuote = await origFetch(`${baseUrl}/v1/rail/v0/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": betaSess.sessionToken },
+        body: JSON.stringify({
+          depositType: "CONFIDENTIAL_INTENTS",
+          recipientType: "DESTINATION_CHAIN",
+          recipient: "0x1111111111111111111111111111111111111111",
+          refundTo: betaAccount.account.accountId,
+          refundType: "CONFIDENTIAL_INTENTS",
+        }),
+      });
+      expect(betaWithdrawQuote.status).toBe(200);
+
+      // Cross-account beta deposit rejected (403)
+      const crossBetaDep = await origFetch(`${baseUrl}/v1/rail/v0/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": betaSess.sessionToken },
+        body: JSON.stringify({
+          depositType: "ORIGIN_CHAIN",
+          recipientType: "CONFIDENTIAL_INTENTS",
+          recipient: otherAccount.account.accountId,
+        }),
+      });
+      expect(crossBetaDep.status).toBe(403);
+
+      // Demo user CANNOT generate-intent against beta user's withdrawal depositAddress (403)
+      const demoHijack = await origFetch(`${baseUrl}/v1/rail/v0/generate-intent`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-demo-token": demoLogin.sessionToken },
+        body: JSON.stringify({ depositAddress: "beta-withdraw-dep-addr-1" }),
+      });
+      expect(demoHijack.status).toBe(403);
+
+      // Demo user STILL blocked from external withdraw
+      const demoWithdraw = await origFetch(`${baseUrl}/v1/rail/v0/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-demo-token": demoLogin.sessionToken },
+        body: JSON.stringify({
+          depositType: "CONFIDENTIAL_INTENTS",
+          recipientType: "DESTINATION_CHAIN",
+          recipient: "0x1111111111111111111111111111111111111111",
+        }),
+      });
+      expect(demoWithdraw.status).toBe(400);
+
+      // 6) Beta KOL Buy ($100 -> 120 bps = $1.20 fee: $0.25 protocol, $0.36 KOL, $0.59 terminal; + $0.15 gas dust = $101.35 payAmount)
+      const qRes = await origFetch(`${baseUrl}/v1/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": betaSess.sessionToken },
+        body: JSON.stringify({
+          chain: "bnb",
+          side: "buy",
+          tokenIn: config.farUsdcAssetId,
+          tokenOut: cakeAddr,
+          amountIn: "100000000",
+          slippageBps: 300,
+        }),
+      });
+      expect(qRes.status).toBe(200);
+      const q = (await qRes.json()) as {
+        quoteId: string;
+        payAmount: string;
+        unsignedPaymentPayload: string;
+        depositAddress: string;
+        feeBreakdown: { totalFeeBps: number; protocolFeeBps: number; kolShareBps: number; terminalFeeBps: number; totalFeeUsd: number };
+      };
+      expect(q.feeBreakdown.totalFeeBps).toBe(120);
+      expect(q.feeBreakdown.protocolFeeBps).toBe(25);
+      expect(q.feeBreakdown.kolShareBps).toBe(36);
+      expect(q.feeBreakdown.terminalFeeBps).toBe(59);
+      expect(q.feeBreakdown.totalFeeUsd).toBe(1.2);
+      expect(q.payAmount).toBe("101350000"); // $100 + $0.15 dust + $1.20 fee
+
+      const paySig = ed25519.sign(encodePayloadBytes(q.unsignedPaymentPayload), betaAccount.privateKey);
+      const signedPay = {
+        standard: "raw_ed25519" as const,
+        payload: q.unsignedPaymentPayload,
+        public_key: betaAccount.account.publicKey,
+        signature: `ed25519:${b58Encode(paySig)}`,
+      };
+      const fillRes = await origFetch(`${baseUrl}/v1/fill`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": betaSess.sessionToken },
+        body: JSON.stringify({
+          quoteId: q.quoteId,
+          recipientW: walletW,
+          depositAddress: q.depositAddress,
+          signedPaymentIntent: signedPay,
+        }),
+      });
+      expect(fillRes.status).toBe(200);
+
+      // 7) Beta KOL Full Sell ($100 swap proceeds + $0.15 untaxed gas dust -> 40 bps sell fee = $0.40 on $100 ONLY -> credited $99.75!)
+      const spRes = await origFetch(`${baseUrl}/v1/sell-prepare`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": betaSess.sessionToken },
+        body: JSON.stringify({
+          chain: "bnb",
+          tokenAddress: cakeAddr,
+          amountIn: "10000000000000000000",
+          walletAddressW: walletW,
+          slippageBps: 300,
+          userFarId: betaAccount.account.accountId,
+        }),
+      });
+      expect(spRes.status).toBe(200);
+      const sp = (await spRes.json()) as {
+        quoteId: string;
+        expectedOutUsd: number;
+        feeBreakdown: { totalFeeBps: number; protocolFeeBps: number; kolShareBps: number; terminalFeeBps: number };
+      };
+      expect(sp.feeBreakdown.totalFeeBps).toBe(40);
+      expect(sp.feeBreakdown.protocolFeeBps).toBe(25);
+      expect(sp.feeBreakdown.kolShareBps).toBe(12);
+      expect(sp.feeBreakdown.terminalFeeBps).toBe(3);
+      expect(sp.expectedOutUsd).toBe(99.6);
+
+      const ssRes = await origFetch(`${baseUrl}/v1/sell-submit`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": betaSess.sessionToken },
+        body: JSON.stringify({
+          quoteId: sp.quoteId,
+          chain: "bnb",
+          walletAddressW: walletW,
+          userFarId: betaAccount.account.accountId,
+          signedPayload: { kind: "evm-steps", signedTxsHex: [] },
+        }),
+      });
+      expect(ssRes.status).toBe(200);
+      const ss = (await ssRes.json()) as { creditedUsd: number; traceSteps: Array<{ label: string }> };
+      expect(creditedUnits[0]).toBe(99_750_000n); // $100.15 - $0.40 fee = $99.75 (0% fee on $0.15 refunded dust!)
+      expect(ss.creditedUsd).toBe(99.75);
+      expect(ss.traceSteps[0]?.label).toContain("+ gas dust refunded");
+
+      // 8) Rebalancer notified on both buy and sell
+      expect(notifyCalls).toEqual([
+        { chain: "bnb", side: "buy", usd: 100 },
+        { chain: "bnb", side: "sell", usd: 100.15 },
+      ]);
+
+      // 9) Founder GET /v1/admin/telemetry returns exact revenue splits, KOL accrual, and beta funnel
+      const telRes = await origFetch(`${baseUrl}/v1/admin/telemetry`, {
+        headers: { "x-admin-token": "founder-secret-token" },
+      });
+      expect(telRes.status).toBe(200);
+      const tel = (await telRes.json()) as {
+        fees: {
+          cumulative: { fillCount: number; volumeUsd: number; totalFeeUsd: number; protocolFeeUsd: number; terminalFeeUsd: number; kolShareUsd: number };
+          byKol: Record<string, { accruedShareUsd: number; fillCount: number }>;
+        };
+        beta: { boundCount: number; tradedCount: number };
+      };
+      expect(tel.fees.cumulative.fillCount).toBe(2);
+      expect(tel.fees.cumulative.volumeUsd).toBe(200);
+      expect(tel.fees.cumulative.totalFeeUsd).toBe(1.6); // $1.20 buy + $0.40 sell
+      expect(tel.fees.cumulative.protocolFeeUsd).toBe(0.5); // $0.25 + $0.25
+      expect(tel.fees.cumulative.kolShareUsd).toBe(0.48); // $0.36 + $0.12
+      expect(tel.fees.cumulative.terminalFeeUsd).toBe(0.62); // $0.59 + $0.03
+      expect(tel.fees.byKol.alice?.accruedShareUsd).toBe(0.48);
+      expect(tel.beta.boundCount).toBe(1);
+      expect(tel.beta.tradedCount).toBe(1);
+
+      // 10) Oversized sell > cached maxInstantSellUsd ($350) rejected in /v1/sell-prepare before any on-chain tx
+      ledger.recordDelivery("bnb", walletW, cakeAddr, 50_000_000_000_000_000_000n);
+      const hugePrepOrig = executorsBnbRef.prepareSell;
+      executorsBnbRef.prepareSell = async (req) => ({
+        ...(await hugePrepOrig(req)),
+        expectedOutUsd: 400,
+      });
+      const overSolvent = await origFetch(`${baseUrl}/v1/sell-prepare`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": betaSess.sessionToken },
+        body: JSON.stringify({
+          chain: "bnb",
+          tokenAddress: cakeAddr,
+          amountIn: "50000000000000000000",
+          walletAddressW: walletW,
+          slippageBps: 300,
+          userFarId: betaAccount.account.accountId,
+        }),
+      });
+      expect(overSolvent.status).toBe(400);
+      expect(await overSolvent.text()).toContain("instant USDC liquidity");
+    } finally {
+      globalThis.fetch = origFetch;
+      server.close();
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

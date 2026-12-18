@@ -3,11 +3,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { CHAIN_DEFAULTS, loadConfigFromEnv } from "./config.js";
+import { BetaAuthGuard } from "./beta-auth.js";
 import { initCodexBudgetPersistence } from "./codex.js";
 import { DemoGuard } from "./demo-guard.js";
 import { EvmExecutor } from "./executors/evm.js";
 import { NearExecutor } from "./executors/near.js";
 import { SolanaExecutor } from "./executors/solana.js";
+import { FeeLedger } from "./ledger/fee-ledger.js";
 import { FloatLedger } from "./ledger/float-ledger.js";
 import { AsyncKeyedMutex } from "./fs-atomic.js";
 import { AutoRebalancer } from "./rebalancer/auto-rebalancer.js";
@@ -122,6 +124,10 @@ async function main() {
     process.env.LEDGER_DISK_SALT?.trim() ||
     createHmac("sha256", secrets.solverFarSeedHex).update("blindfill-float-ledger-disk-salt").digest("hex");
   const ledger = new FloatLedger({ persistDir: config.journalDir, diskSalt: ledgerDiskSalt });
+  const feeLedgerSecret = createHmac("sha256", secrets.solverFarSeedHex)
+    .update("blindfill-fee-ledger-hmac-salt")
+    .digest("hex");
+  const feeLedger = new FeeLedger({ hmacSecret: feeLedgerSecret, journalDir: config.journalDir });
   const demoGuard = new DemoGuard({
     masterSecret: secrets.demoMasterSecret,
     inviteCodes: config.inviteCodes,
@@ -129,6 +135,16 @@ async function main() {
     maxSwapUsd: config.demoMaxSwapUsd,
     maxSwapsPerHour: config.demoMaxSwapsPerHour,
     stateDir: config.journalDir,
+  });
+  const betaMasterSecret =
+    process.env.BETA_MASTER_SECRET?.trim() ||
+    createHmac("sha256", secrets.solverFarSeedHex).update("blindfill-beta-auth-master-salt").digest("hex");
+  const betaAuth = new BetaAuthGuard({
+    masterSecret: betaMasterSecret,
+    inviteSpecs: config.betaInviteCodes,
+    maxSwapUsd: config.betaMaxSwapUsd,
+    maxSwapsPerHour: config.betaMaxSwapsPerHour,
+    journalDir: config.journalDir,
   });
 
   const chainMutex = new AsyncKeyedMutex();
@@ -138,7 +154,7 @@ async function main() {
     settlement,
     ledger,
     executors,
-    isPaused: () => demoGuard.isPaused(),
+    isPaused: () => demoGuard.isPaused() || Boolean(betaAuth?.isPaused()),
     journalDir: config.journalDir,
     jupiterApiKey: secrets.jupiterApiKey,
     chainMutex,
@@ -163,7 +179,9 @@ async function main() {
     settlement,
     demoFaucetTransport,
     ledger,
+    feeLedger,
     demoGuard,
+    betaAuth,
     executors,
     chainMutex,
     autoRebalancer,

@@ -1,4 +1,5 @@
 import type { ChainId } from "@unrlzd/blindfill";
+import { loadFeeConfigFromEnv, type FeeConfig } from "./ledger/fee-ledger.js";
 
 export const DEFAULT_FAR_USDC = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
 
@@ -88,6 +89,13 @@ export interface RebalanceConfig {
   readonly minSolverUsdcReserveUsd: number;
   readonly cooldownMs: number;
   readonly maxDailyUsd: number;
+  readonly perChainTargetsUsd?: Partial<Record<ChainId, number>>;
+  readonly highWatermarkRatio?: number;
+  readonly lowWatermarkRatio?: number;
+  readonly usdcTargetReserveUsd?: number;
+  readonly successCooldownMs?: number;
+  readonly adaptiveEnabled?: boolean;
+  readonly reverseEnabled?: boolean;
 }
 
 export interface SolverConfig {
@@ -96,9 +104,13 @@ export interface SolverConfig {
   readonly allowOrigins: readonly string[];
   readonly farUsdcAssetId: string;
   readonly solverSpreadBps: number;
+  readonly fees: FeeConfig;
   readonly demoMaxSessionUsd: number;
   readonly demoMaxSwapUsd: number;
   readonly demoMaxSwapsPerHour: number;
+  readonly betaInviteCodes: readonly string[];
+  readonly betaMaxSwapUsd: number;
+  readonly betaMaxSwapsPerHour: number;
   readonly codexMaxCallsPerDay: number;
   readonly inviteCodes: readonly string[];
   readonly nearRpcs: readonly [string, string];
@@ -117,6 +129,27 @@ function parseBoundedPositiveNum(raw: string | undefined, fallback: number, min:
   return Math.min(max, Math.max(min, v));
 }
 
+function parsePerChainTargetsUsd(env: Record<string, string | undefined>): Partial<Record<ChainId, number>> | undefined {
+  const entries: Array<[ChainId, string | undefined]> = [
+    ["near", env.REBALANCE_TARGET_NEAR_USD],
+    ["solana", env.REBALANCE_TARGET_SOLANA_USD],
+    ["base", env.REBALANCE_TARGET_BASE_USD],
+    ["robinhood", env.REBALANCE_TARGET_ROBINHOOD_USD],
+    ["bnb", env.REBALANCE_TARGET_BNB_USD],
+  ];
+  const out: Partial<Record<ChainId, number>> = {};
+  let hasAny = false;
+  for (const [chain, raw] of entries) {
+    if (raw === undefined || raw.trim() === "") continue;
+    const v = Number(raw);
+    if (Number.isFinite(v) && v > 0) {
+      out[chain] = Math.min(10_000, Math.max(1, v));
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
 export function loadConfigFromEnv(env: Record<string, string | undefined> = process.env): {
   config: SolverConfig;
   secrets: SolverSecrets;
@@ -124,19 +157,30 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
   const heliusKey = env.HELIUS_API_KEY?.trim() || undefined;
   const solRpc1 = heliusKey ? `https://mainnet.helius-rpc.com/?api-key=${heliusKey}` : "https://api.mainnet-beta.solana.com";
   const inviteRaw = env.BLINDFILL_INVITE_CODES ?? "unrlzd-blindfill-2026";
+  const betaInviteRaw = env.BETA_INVITE_CODES ?? "";
+  const minSolverUsdcReserveUsd = parseBoundedPositiveNum(env.REBALANCE_MIN_SOLVER_USDC_RESERVE_USD, 12, 1, 10_000);
+  const perChainTargetsUsd = parsePerChainTargetsUsd(env);
+  const fees = loadFeeConfigFromEnv(env);
 
   const config: SolverConfig = {
     port: Number(env.PORT ?? "8080"),
     host: env.HOST ?? "0.0.0.0",
-    allowOrigins: (env.CORS_ORIGINS ?? "https://confidential.unrealized.trade,http://localhost:5173,http://127.0.0.1:5173")
+    allowOrigins: (
+      env.CORS_ORIGINS ??
+      "https://confidential.unrealized.trade,https://blindfill.unrealized.trade,https://bnb.unrealized.trade,https://alpha.unrealized.trade,http://localhost:5173,http://127.0.0.1:5173"
+    )
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean),
     farUsdcAssetId: env.FAR_USDC_ASSET ?? DEFAULT_FAR_USDC,
     solverSpreadBps: Number(env.SOLVER_SPREAD_BPS ?? "25"),
+    fees,
     demoMaxSessionUsd: Number(env.DEMO_MAX_SESSION_USD ?? "10"),
     demoMaxSwapUsd: Number(env.DEMO_MAX_SWAP_USD ?? "2"),
     demoMaxSwapsPerHour: Number(env.DEMO_MAX_SWAPS_PER_HOUR ?? "30"),
+    betaInviteCodes: betaInviteRaw.split(",").map((s) => s.trim()).filter(Boolean),
+    betaMaxSwapUsd: parseBoundedPositiveNum(env.BETA_MAX_SWAP_USD, 500, 1, 50_000),
+    betaMaxSwapsPerHour: Math.floor(parseBoundedPositiveNum(env.BETA_MAX_SWAPS_PER_HOUR, 120, 1, 10_000)),
     codexMaxCallsPerDay: Number(env.CODEX_MAX_CALLS_PER_DAY ?? "300"),
     inviteCodes: inviteRaw.split(",").map((s) => s.trim()).filter(Boolean),
     nearRpcs: [env.NEAR_RPC_1?.trim() || "https://free.rpc.fastnear.com", env.NEAR_RPC_2?.trim() || "https://near.drpc.org"],
@@ -152,9 +196,28 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
       targetUsd: parseBoundedPositiveNum(env.REBALANCE_TARGET_USD, 28, 1, 10_000),
       minChunkUsd: parseBoundedPositiveNum(env.REBALANCE_MIN_CHUNK_USD, 10, 1, 1_000),
       maxChunkUsd: parseBoundedPositiveNum(env.REBALANCE_MAX_CHUNK_USD, 25, 1, 2_000),
-      minSolverUsdcReserveUsd: parseBoundedPositiveNum(env.REBALANCE_MIN_SOLVER_USDC_RESERVE_USD, 12, 1, 10_000),
+      minSolverUsdcReserveUsd,
       cooldownMs: parseBoundedPositiveNum(env.REBALANCE_COOLDOWN_MS, 180_000, 10_000, 86_400_000),
       maxDailyUsd: parseBoundedPositiveNum(env.REBALANCE_MAX_DAILY_USD, 150, 1, 10_000),
+      ...(perChainTargetsUsd ? { perChainTargetsUsd } : {}),
+      ...(env.REBALANCE_HIGH_WATERMARK_RATIO?.trim()
+        ? { highWatermarkRatio: parseBoundedPositiveNum(env.REBALANCE_HIGH_WATERMARK_RATIO, 1.55, 1.1, 5.0) }
+        : {}),
+      ...(env.REBALANCE_LOW_WATERMARK_RATIO?.trim()
+        ? { lowWatermarkRatio: parseBoundedPositiveNum(env.REBALANCE_LOW_WATERMARK_RATIO, 0.55, 0.1, 0.95) }
+        : {}),
+      ...(env.REBALANCE_USDC_TARGET_RESERVE_USD?.trim()
+        ? { usdcTargetReserveUsd: parseBoundedPositiveNum(env.REBALANCE_USDC_TARGET_RESERVE_USD, minSolverUsdcReserveUsd * 2, 1, 50_000) }
+        : {}),
+      ...(env.REBALANCE_SUCCESS_COOLDOWN_MS?.trim()
+        ? { successCooldownMs: parseBoundedPositiveNum(env.REBALANCE_SUCCESS_COOLDOWN_MS, 15_000, 1_000, 3_600_000) }
+        : {}),
+      ...(env.REBALANCE_ADAPTIVE_ENABLED !== undefined
+        ? { adaptiveEnabled: env.REBALANCE_ADAPTIVE_ENABLED === "true" || env.REBALANCE_ADAPTIVE_ENABLED === "1" }
+        : {}),
+      ...(env.REBALANCE_REVERSE_ENABLED !== undefined
+        ? { reverseEnabled: env.REBALANCE_REVERSE_ENABLED === "true" || env.REBALANCE_REVERSE_ENABLED === "1" }
+        : {}),
     },
   };
 

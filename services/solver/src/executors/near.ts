@@ -6,8 +6,9 @@ import {
 } from "@unrlzd/blindfill";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { KeyPair, KeyPairSigner, PublicKey, Signature, actions as A, baseDecode, baseEncode, buildDelegateAction, createTransaction } from "near-api-js";
-import { EXPLORER_TX_URL } from "../config.js";
+import { CHAIN_DEFAULTS, EXPLORER_TX_URL } from "../config.js";
 import { AsyncKeyedMutex } from "../fs-atomic.js";
+import { RebalancePreSubmitError } from "../settlement/oneclick-far.js";
 import {
   BroadcastError,
   type BuyQuoteResult,
@@ -493,6 +494,91 @@ export class NearExecutor implements ChainExecutor {
         A.functionCall("near_withdraw", { amount: wnearBal.toString() }, 20n * TGAS, 1n),
       ]);
       return { unwrappedYocto: wnearBal, txHash };
+    });
+  }
+
+  /**
+   * Sends excess native NEAR float to a verified 1Click reverse-rebalance deposit address.
+   * Serializes inside `floatMutex` and strictly verifies `bal > minFloorRaw + amountRaw + gasReserve`
+   * BEFORE signing or broadcasting.
+   */
+  async sendNativeToDeposit(depositAddress: string, amountRaw: bigint): Promise<{ txHash: string }> {
+    if (amountRaw <= 0n) {
+      throw new RebalancePreSubmitError(`near reverse sweep amount must be > 0 (got ${amountRaw})`);
+    }
+    const trimmed = depositAddress.trim();
+    if (
+      !NEAR_ACCOUNT_RE.test(trimmed) ||
+      trimmed.startsWith(".") ||
+      trimmed.endsWith(".") ||
+      trimmed.startsWith("-") ||
+      trimmed.endsWith("-") ||
+      trimmed.includes("..")
+    ) {
+      throw new RebalancePreSubmitError(`Invalid near reverse sweep deposit address: ${depositAddress}`);
+    }
+    if (trimmed === this.floatId) {
+      throw new RebalancePreSubmitError("Refusing self-transfer reverse sweep on near");
+    }
+
+    const minFloorRaw = CHAIN_DEFAULTS.near.minFloorRaw;
+    const wnearStorageDeposit = 1_250_000_000_000_000_000_000n; // 0.00125 NEAR
+    const gasReserve = 50_000_000_000_000_000_000_000n; // 0.05 NEAR gas & storage reserve
+
+    return this.floatMutex.runExclusive("near", async () => {
+      let acct: { amount: string };
+      let destStorage: { total?: string } | null = null;
+      try {
+        [acct, destStorage] = await Promise.all([
+          this.rpc<{ amount: string }>("query", {
+            request_type: "view_account",
+            finality: "optimistic",
+            account_id: this.floatId,
+          }),
+          this.view<{ total?: string } | null>("wrap.near", "storage_balance_of", {
+            account_id: trimmed,
+          }, "optimistic").catch(() => null),
+        ]);
+      } catch (e) {
+        throw new RebalancePreSubmitError(`near reverse sweep pre-flight view_account RPC failed: ${(e as Error).message}`);
+      }
+      const bal = BigInt(acct.amount);
+      if (bal <= minFloorRaw + amountRaw + gasReserve) {
+        throw new RebalancePreSubmitError(
+          `near reverse sweep rejected: balance ${bal} <= floor ${minFloorRaw} + amount ${amountRaw} + gasReserve ${gasReserve}`,
+        );
+      }
+      // 1Click ORIGIN_CHAIN asset `nep141:wrap.near` expects NEP-141 wNEAR `ft_transfer` to depositAddress.
+      // Execute storage_deposit (if unregistered) + near_deposit + ft_transfer atomically on wrap.near in 1 tx.
+      const actions = [
+        ...(destStorage === null
+          ? [
+              A.functionCall(
+                "storage_deposit",
+                { account_id: trimmed, registration_only: true },
+                15n * 10n ** 12n,
+                wnearStorageDeposit,
+              ),
+            ]
+          : []),
+        A.functionCall("near_deposit", {}, 15n * 10n ** 12n, amountRaw),
+        A.functionCall(
+          "ft_transfer",
+          { receiver_id: trimmed, amount: amountRaw.toString() },
+          30n * 10n ** 12n,
+          1n,
+        ),
+      ];
+      try {
+        const { txHash } = await this.dispatchAndAwaitOptimistic("wrap.near", actions);
+        return { txHash };
+      } catch (e) {
+        const msg = (e as Error).message ?? String(e);
+        if (/NotEnoughBalance|InvalidNonce|Expired|InvalidTxError/i.test(msg)) {
+          throw new RebalancePreSubmitError(`near reverse sweep rejected pre-execution: ${msg}`);
+        }
+        throw e;
+      }
     });
   }
 

@@ -12,7 +12,8 @@ import {
 } from "@solana/web3.js";
 import { createAssociatedTokenAccountIdempotentInstruction, createCloseAccountInstruction, getAssociatedTokenAddressSync } from "@solana/spl-token";
 import bs58 from "bs58";
-import { EXPLORER_TX_URL } from "../config.js";
+import { CHAIN_DEFAULTS, EXPLORER_TX_URL } from "../config.js";
+import { RebalancePreSubmitError } from "../settlement/oneclick-far.js";
 import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type ExecutedBuyResult, type ExecutedSellResult } from "./interface.js";
 import { getLiveNativeUsdPrice } from "./price-cache.js";
 
@@ -228,6 +229,72 @@ export class SolanaExecutor implements ChainExecutor {
 
   async getFloatBalance(): Promise<bigint> {
     return BigInt(await this.conn.getBalance(this.floatKp.publicKey, "confirmed"));
+  }
+
+  /**
+   * Sends excess native SOL float to a verified 1Click reverse-rebalance deposit address.
+   * Strictly enforces `bal > minFloorRaw + amountRaw + 10_000n` BEFORE signing or broadcasting.
+   */
+  async sendNativeToDeposit(depositAddress: string, amountRaw: bigint): Promise<{ txHash: string }> {
+    if (amountRaw <= 0n || amountRaw > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new RebalancePreSubmitError(`solana reverse sweep amount out of range (got ${amountRaw})`);
+    }
+    const trimmed = depositAddress.trim();
+    let destPub: PublicKey;
+    try {
+      destPub = new PublicKey(trimmed);
+    } catch {
+      throw new RebalancePreSubmitError(`Invalid solana reverse sweep deposit address: ${depositAddress}`);
+    }
+    if (destPub.toBase58() !== trimmed || destPub.equals(SystemProgram.programId)) {
+      throw new RebalancePreSubmitError(`Invalid solana reverse sweep deposit address: ${depositAddress}`);
+    }
+    if (destPub.equals(this.floatKp.publicKey)) {
+      throw new RebalancePreSubmitError("Refusing self-transfer reverse sweep on solana");
+    }
+
+    let bal: bigint;
+    try {
+      bal = await this.getFloatBalance();
+    } catch (e) {
+      throw new RebalancePreSubmitError(`solana reverse sweep pre-flight balance RPC failed: ${(e as Error).message}`);
+    }
+    const minFloorRaw = CHAIN_DEFAULTS.solana.minFloorRaw;
+    const gasReserve = 10_000n;
+    if (bal <= minFloorRaw + amountRaw + gasReserve) {
+      throw new RebalancePreSubmitError(
+        `solana reverse sweep rejected: balance ${bal} <= floor ${minFloorRaw} + amount ${amountRaw} + gasReserve ${gasReserve}`,
+      );
+    }
+
+    let blockhash: string;
+    try {
+      blockhash = (await this.conn.getLatestBlockhash("confirmed")).blockhash;
+    } catch (e) {
+      throw new RebalancePreSubmitError(`solana reverse sweep pre-flight blockhash RPC failed: ${(e as Error).message}`);
+    }
+    const msg = new TransactionMessage({
+      payerKey: this.floatKp.publicKey,
+      recentBlockhash: blockhash,
+      instructions: [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 5_000 }),
+        ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 10_000 }),
+        SystemProgram.transfer({
+          fromPubkey: this.floatKp.publicKey,
+          toPubkey: destPub,
+          lamports: Number(amountRaw),
+        }),
+      ],
+    }).compileToV0Message();
+    const tx = new VersionedTransaction(msg);
+    tx.sign([this.floatKp]);
+    const rawSig = bs58.encode(tx.signatures[0]!);
+    try {
+      const { sig } = await this.sendAndConfirm(tx);
+      return { txHash: sig };
+    } catch (e) {
+      throw new BroadcastError((e as Error).message, rawSig);
+    }
   }
 
   private async jupGet<T>(path: string): Promise<T> {
@@ -632,7 +699,11 @@ export class SolanaExecutor implements ChainExecutor {
 
     const { built, tx: unsignedTx } = fitted;
     const labels = (built.routePlan ?? []).map((r) => r.swapInfo.label);
-    const rentLamports = isFullSell && !fitted.skippedOptionalPost ? ataLamports : 0n;
+    // Cap reclaimed ATA rent at standard SPL ATA rent exemption (2,039,280 lamports) so padded ATAs
+    // cannot convert arbitrary external SOL into untaxed private USDC.
+    const MAX_SPL_ATA_RENT_LAMPORTS = 2_039_280n;
+    const cappedAtaRent = ataLamports > MAX_SPL_ATA_RENT_LAMPORTS ? MAX_SPL_ATA_RENT_LAMPORTS : ataLamports;
+    const rentLamports = isFullSell && !fitted.skippedOptionalPost ? cappedAtaRent : 0n;
 
     // Pre-sign simulation safety gate: verify tx succeeds and fee-payer delta is strictly positive
     const preFloat = await this.conn.getBalance(this.floatKp.publicKey, "confirmed");

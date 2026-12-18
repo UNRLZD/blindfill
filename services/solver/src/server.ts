@@ -10,6 +10,7 @@ import {
   verifyTransferIntentPayload,
   type AttestationReport,
   type ChainId,
+  type FeeBreakdownSummary,
   type SignedFarIntent,
   type SolverFillRequest,
   type SolverFillResponse,
@@ -17,7 +18,8 @@ import {
   type SolverQuoteResponse,
   type TraceStep,
 } from "@unrlzd/blindfill";
-import type { SellPrepareRequest, SellSubmitRequest } from "@unrlzd/blindfill";
+import type { SellPrepareRequest, SellPrepareResponse, SellSubmitRequest } from "@unrlzd/blindfill";
+import { BetaAuthGuard, type BetaSession } from "./beta-auth.js";
 import {
   TF_SECONDS,
   fetchSpotTickers,
@@ -41,10 +43,16 @@ import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type PreparedB
 import { redactRpcUrl } from "./executors/near.js";
 import { AsyncKeyedMutex } from "./fs-atomic.js";
 import { FloatLedger } from "./ledger/float-ledger.js";
+import {
+  computeTradeFee,
+  type FeeLedger,
+  type TradeFeeBreakdown,
+  type TradeFeeMode,
+} from "./ledger/fee-ledger.js";
 import { fetchFreeLivePriceUsd, fetchTokenInsights } from "./insights.js";
 import { fetchProxiedLogo, validateLogoUrlSyntax } from "./logo-proxy.js";
 import { fetchRebalanceQuotes } from "./rebalancer/loop.js";
-import type { AutoRebalancerStatus } from "./rebalancer/auto-rebalancer.js";
+import type { AutoRebalancerStatus, InstantLimitsSnapshot } from "./rebalancer/auto-rebalancer.js";
 import {
   DEFAULT_HEALTH_SNAPSHOT,
   type SettlementHealthMonitor,
@@ -143,6 +151,11 @@ interface StoredBuyQuote {
   readonly expectedDepositAddress?: string;
   readonly expectedPayload?: string;
   readonly expectedUserFarId?: string;
+  readonly feeMode: TradeFeeMode;
+  readonly feeBreakdown: TradeFeeBreakdown;
+  readonly betaInviteId?: string;
+  readonly kolId?: string;
+  readonly builderCode?: string;
   readonly createdAtMs: number;
 }
 
@@ -152,7 +165,34 @@ interface StoredSellQuote {
   readonly amountIn: string;
   readonly walletAddressW: string;
   readonly userFarId: string;
+  readonly feeMode: TradeFeeMode;
+  readonly isDiscounted: boolean;
+  readonly kolId?: string;
   readonly expiresAtMs: number;
+}
+
+function toFeeBreakdownSummary(b: TradeFeeBreakdown): FeeBreakdownSummary {
+  return {
+    mode: b.mode,
+    isDiscounted: b.isDiscounted,
+    headlineFeeBps: b.headlineFeeBps,
+    totalFeeBps: b.totalFeeBps,
+    protocolFeeBps: b.protocolFeeBps,
+    terminalFeeBps: b.terminalFeeBps,
+    kolShareBps: b.kolShareBps,
+    partnerMarkupBps: b.partnerMarkupBps,
+    totalFeeUsd: b.totalFeeUsd,
+  };
+}
+
+function computeTaxableSellUsd(proceedsUsd: number, proceedsNative: string, rentReclaimedNative?: string): number {
+  if (!Number.isFinite(proceedsUsd) || proceedsUsd <= 0) return 0;
+  if (!rentReclaimedNative || !/^[1-9]\d*$/.test(rentReclaimedNative)) return proceedsUsd;
+  if (!/^[1-9]\d*$/.test(proceedsNative)) return proceedsUsd;
+  const totalRaw = BigInt(proceedsNative);
+  const reclaimedRaw = BigInt(rentReclaimedNative);
+  if (reclaimedRaw >= totalRaw) return 0;
+  return Number((proceedsUsd * (Number(totalRaw - reclaimedRaw) / Number(totalRaw))).toFixed(6));
 }
 
 export interface SolverDependencies {
@@ -173,11 +213,17 @@ export interface SolverDependencies {
   };
   readonly demoFaucetTransport?: OneClickFarTransport;
   readonly ledger: FloatLedger;
+  readonly feeLedger?: FeeLedger;
   readonly demoGuard: DemoGuard;
+  readonly betaAuth?: BetaAuthGuard;
   readonly executors: Partial<Record<ChainId, ChainExecutor>>;
   readonly chainMutex?: AsyncKeyedMutex;
   readonly autoRebalancer?: {
     triggerCheck(chain?: ChainId): Promise<void>;
+    notifyFill?(chain: ChainId, side: "buy" | "sell", usd: number): void;
+    computeInstantLimits?(betaPerTxCapUsd: number): Promise<InstantLimitsSnapshot>;
+    getCachedInstantLimits?(betaPerTxCapUsd: number): InstantLimitsSnapshot | null;
+    refreshInstantLimitsCache?(betaPerTxCapUsd: number): Promise<InstantLimitsSnapshot>;
     getStatus(): AutoRebalancerStatus;
   };
   readonly attestationProvider?: {
@@ -234,7 +280,7 @@ function sendJson(
   const varyParts: string[] = [];
   if (corsOrigin) {
     headers["access-control-allow-origin"] = corsOrigin;
-    headers["access-control-allow-headers"] = "content-type, authorization, x-demo-token, x-admin-token";
+    headers["access-control-allow-headers"] = "content-type, authorization, x-demo-token, x-beta-token, x-admin-token";
     headers["access-control-allow-methods"] = "GET, POST, OPTIONS";
     varyParts.push("Origin");
   }
@@ -303,15 +349,78 @@ function verifySignedFarPaymentIntent(
   }
 }
 
+type RailDepositOwner = { readonly kind: "solver" } | { readonly kind: "beta"; readonly farAccountId: string };
+
+const MAX_ALLOWED_RAIL_DEPOSITS = 10_000;
+const BETA_CHALLENGE_RATE_LIMIT_MAX = 20;
+const BETA_CHALLENGE_RATE_WINDOW_MS = 10 * 60_000;
+
 export function createSolverServer(deps: SolverDependencies): { server: Server; refreshFloats: () => Promise<void> } {
   const buyQuotes = new Map<string, StoredBuyQuote>();
   const sellQuotes = new Map<string, StoredSellQuote>();
-  const allowedRailDeposits = new Set<string>();
+  const allowedRailDeposits = new Map<string, RailDepositOwner>();
+  const betaChallengeHitsByIp = new Map<string, number[]>();
   const activeStreams = new Set<() => void>();
   const activeStreamsByIp = new Map<string, number>();
   const chainMutex = deps.chainMutex ?? new AsyncKeyedMutex();
   const attestationProvider = deps.attestationProvider ?? new DstackAttestationProvider();
   const { config, ledger, demoGuard, settlement, executors } = deps;
+
+  function checkBetaChallengeRateLimit(req: IncomingMessage): boolean {
+    const ip =
+      (typeof req.headers["x-forwarded-for"] === "string" ? req.headers["x-forwarded-for"].split(",")[0]?.trim() : undefined) ||
+      req.socket.remoteAddress ||
+      "unknown";
+    const nowMs = Date.now();
+    const recent = (betaChallengeHitsByIp.get(ip) ?? []).filter((t) => nowMs - t < BETA_CHALLENGE_RATE_WINDOW_MS);
+    if (recent.length >= BETA_CHALLENGE_RATE_LIMIT_MAX) {
+      betaChallengeHitsByIp.set(ip, recent);
+      return false;
+    }
+    recent.push(nowMs);
+    betaChallengeHitsByIp.set(ip, recent);
+    if (betaChallengeHitsByIp.size > 2_000) {
+      for (const [k, v] of betaChallengeHitsByIp.entries()) {
+        if (!v.some((t) => nowMs - t < BETA_CHALLENGE_RATE_WINDOW_MS)) betaChallengeHitsByIp.delete(k);
+      }
+    }
+    return true;
+  }
+
+  function registerRailDeposit(depositAddress: string, owner: RailDepositOwner): void {
+    allowedRailDeposits.set(depositAddress, owner);
+    while (allowedRailDeposits.size > MAX_ALLOWED_RAIL_DEPOSITS) {
+      const oldest = allowedRailDeposits.keys().next().value;
+      if (oldest === undefined) break;
+      allowedRailDeposits.delete(oldest);
+    }
+  }
+
+  function isRailDepositPermitted(depositAddress: string, betaSession: BetaSession | null): boolean {
+    const owner = allowedRailDeposits.get(depositAddress);
+    if (!owner) return false;
+    if (owner.kind === "solver") return true;
+    return Boolean(betaSession && owner.farAccountId === betaSession.farAccountId.toLowerCase());
+  }
+
+  function isGloballyPaused(): boolean {
+    return demoGuard.isPaused() || Boolean(deps.betaAuth?.isPaused());
+  }
+
+  function resolveSession(req: IncomingMessage): {
+    readonly betaSession: BetaSession | null;
+    readonly demoSession: ReturnType<DemoGuard["getSession"]>;
+    readonly invalidBetaToken: boolean;
+  } {
+    const betaTokenHeader = typeof req.headers["x-beta-token"] === "string" ? req.headers["x-beta-token"].trim() : "";
+    if (betaTokenHeader) {
+      const betaSession = deps.betaAuth?.getSession(betaTokenHeader) ?? null;
+      return { betaSession, demoSession: null, invalidBetaToken: !betaSession };
+    }
+    const demoToken = typeof req.headers["x-demo-token"] === "string" ? req.headers["x-demo-token"] : undefined;
+    const demoSession = demoGuard.getSession(demoToken);
+    return { betaSession: null, demoSession, invalidBetaToken: false };
+  }
 
   function getSanitizedSettlementHealth(): SettlementHealthSnapshot {
     const snap = deps.settlementHealthMonitor?.getSnapshot();
@@ -407,6 +516,10 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         logEvent(40, "float refresh failed", { chain, err: (e as Error).message });
       }
     }
+    // Warm /healthz instant limits cache in background so /healthz never blocks on upstream 1Click or price oracles.
+    if (deps.autoRebalancer?.refreshInstantLimitsCache) {
+      void deps.autoRebalancer.refreshInstantLimitsCache(config.betaMaxSwapUsd).catch(() => {});
+    }
   }
 
   function buildChainAddresses(): Record<ChainId, string> {
@@ -440,17 +553,20 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
     try {
       if (req.method === "GET" && path === "/healthz") {
         const chainAddrs = buildChainAddresses();
+        // Strictly synchronous cache read — NEVER await 1Click or price oracles inside /healthz (protects Docker healthcheck & dstack-ingress).
+        const limits = deps.autoRebalancer?.getCachedInstantLimits?.(config.betaMaxSwapUsd) ?? undefined;
         sendJson(
           res,
           200,
           {
-            ok: !demoGuard.isPaused(),
-            paused: demoGuard.isPaused(),
+            ok: !isGloballyPaused(),
+            paused: isGloballyPaused(),
             mode: settlement.mode,
             solverFarId: settlement.getSolverFarId(),
             chainAddresses: chainAddrs,
             floats: ledger.snapshot(),
             settlementHealth: getSanitizedSettlementHealth(),
+            ...(limits ? { limits } : {}),
             ...(deps.autoRebalancer ? { rebalancer: deps.autoRebalancer.getStatus() } : {}),
           },
           cors,
@@ -714,15 +830,81 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         return;
       }
 
+      if (req.method === "POST" && path === "/v1/beta/challenge") {
+        if (!deps.betaAuth) {
+          sendJson(res, 503, { error: "Private beta auth is not configured on this solver" }, cors);
+          return;
+        }
+        if (!checkBetaChallengeRateLimit(req)) {
+          sendJson(res, 429, { error: "Too many beta auth attempts — try again in a few minutes" }, cors);
+          return;
+        }
+        const body = await readBody<{ inviteCode?: string; farAccountId?: string; publicKey?: string }>(req);
+        const challenge = deps.betaAuth.issueChallenge(
+          body.inviteCode ?? "",
+          body.farAccountId ?? "",
+          body.publicKey ?? "",
+        );
+        sendJson(res, 200, challenge, cors);
+        return;
+      }
+
+      if (req.method === "POST" && path === "/v1/beta/verify") {
+        if (!deps.betaAuth) {
+          sendJson(res, 503, { error: "Private beta auth is not configured on this solver" }, cors);
+          return;
+        }
+        const body = await readBody<{ challengeId?: string; signature?: string }>(req);
+        const session = deps.betaAuth.verifyChallenge(body.challengeId ?? "", body.signature ?? "");
+        sendJson(res, 200, session, cors);
+        return;
+      }
+
       if (req.method === "POST" && path === "/v1/demo/pause") {
         if (!isValidAdminToken(req, deps.founderAdminToken)) {
           sendJson(res, 403, { error: "Forbidden" }, cors);
           return;
         }
         const body = await readBody<{ paused: boolean }>(req);
-        demoGuard.setPaused(Boolean(body.paused));
-        logEvent(30, "founder pause toggled", { paused: demoGuard.isPaused() });
-        sendJson(res, 200, { paused: demoGuard.isPaused() }, cors);
+        const nextPaused = Boolean(body.paused);
+        demoGuard.setPaused(nextPaused);
+        deps.betaAuth?.setPaused(nextPaused);
+        logEvent(30, "founder pause toggled", { paused: isGloballyPaused() });
+        sendJson(res, 200, { paused: isGloballyPaused() }, cors);
+        return;
+      }
+
+      if (req.method === "GET" && path === "/v1/admin/telemetry") {
+        if (!isValidAdminToken(req, deps.founderAdminToken)) {
+          sendJson(res, 403, { error: "Forbidden" }, cors);
+          return;
+        }
+        const demoInvites = demoGuard.getInviteTelemetry();
+        const demoOpened = demoInvites.filter((row) => row.status !== "NOT_OPENED").length;
+        const demoTraded = demoInvites.filter((row) => row.status === "TRADED").length;
+        const limits = deps.autoRebalancer?.computeInstantLimits
+          ? await deps.autoRebalancer.computeInstantLimits(config.betaMaxSwapUsd).catch(() => null)
+          : null;
+        sendJson(
+          res,
+          200,
+          {
+            asOf: new Date().toISOString(),
+            paused: isGloballyPaused(),
+            feeConfig: config.fees,
+            fees: deps.feeLedger?.getTelemetrySnapshot() ?? null,
+            beta: deps.betaAuth?.getFunnelTelemetry() ?? null,
+            demo: {
+              totalInvites: demoInvites.length,
+              openedCount: demoOpened,
+              tradedCount: demoTraded,
+            },
+            floats: ledger.snapshot(),
+            limits,
+            rebalancer: deps.autoRebalancer?.getStatus() ?? null,
+          },
+          cors,
+        );
         return;
       }
 
@@ -751,7 +933,8 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         return;
       }
 
-      // 1Click proxy keeping ONECLICK_API_KEY strictly server-side and locked in Demo Mode
+      // 1Click proxy keeping ONECLICK_API_KEY strictly server-side, locked in Demo Mode,
+      // and strictly session-scoped to self-funded deposits/withdrawals in Private Beta Mode.
       if (path.startsWith("/v1/rail/")) {
         const ocPath = path.replace(/^\/v1\/rail/, "");
         const allowed = ["/v0/auth/authenticate", "/v0/account/balances", "/v0/quote", "/v0/generate-intent", "/v0/submit-intent", "/v0/status"];
@@ -759,20 +942,65 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           sendJson(res, 404, { error: "Unsupported rail proxy path" }, cors);
           return;
         }
-        if (demoGuard.isPaused()) {
+        if (isGloballyPaused()) {
           sendJson(res, 503, { error: "Solver paused" }, cors);
           return;
         }
-        const sess = demoGuard.getSession(demoToken);
-        if (deps.demoModeOnly && req.method === "POST" && !sess) {
-          sendJson(res, 401, { error: "Valid demo session required" }, cors);
+        const { betaSession, demoSession: sess, invalidBetaToken } = resolveSession(req);
+        if (invalidBetaToken) {
+          sendJson(res, 401, { error: "Invalid or expired beta session" }, cors);
+          return;
+        }
+        if (deps.demoModeOnly && req.method === "POST" && !sess && !betaSession) {
+          sendJson(res, 401, { error: "Valid demo or beta session required" }, cors);
           return;
         }
 
         let rawBody: string | undefined;
         if (req.method === "POST") {
           const parsed = await readBody<Record<string, unknown>>(req);
-          if (deps.demoModeOnly || sess) {
+          if (betaSession) {
+            if (ocPath === "/v0/quote") {
+              try {
+                deps.betaAuth!.assertRailQuoteAllowed(betaSession, parsed, {
+                  solverFarId: settlement.getSolverFarId(),
+                });
+              } catch (e) {
+                sendJson(res, 403, { error: (e as Error).message }, cors);
+                return;
+              }
+            } else if (ocPath === "/v0/generate-intent") {
+              const dep = String(parsed.depositAddress ?? "");
+              const signerId = typeof parsed.signerId === "string" ? parsed.signerId.trim().toLowerCase() : "";
+              if (!isRailDepositPermitted(dep, betaSession)) {
+                sendJson(res, 403, { error: "Beta generate-intent permitted only for your session quotes" }, cors);
+                return;
+              }
+              if (signerId && signerId !== betaSession.farAccountId.toLowerCase()) {
+                sendJson(res, 403, { error: "Beta generate-intent signerId must match authenticated account" }, cors);
+                return;
+              }
+            } else if (ocPath === "/v0/submit-intent") {
+              const signed = parsed.signedData as { payload?: string } | undefined;
+              const p = JSON.parse(String(signed?.payload ?? "{}")) as {
+                verifying_contract?: string;
+                signer_id?: string;
+                intents?: Array<{ intent?: string; receiver_id?: string }>;
+              };
+              const valid =
+                p.verifying_contract === "intents.far" &&
+                typeof p.signer_id === "string" &&
+                p.signer_id.toLowerCase() === betaSession.farAccountId.toLowerCase() &&
+                (p.intents ?? []).length > 0 &&
+                (p.intents ?? []).every(
+                  (i) => i.intent === "transfer" && i.receiver_id && isRailDepositPermitted(i.receiver_id, betaSession),
+                );
+              if (!valid) {
+                sendJson(res, 403, { error: "Beta submit-intent permitted only for your session quotes" }, cors);
+                return;
+              }
+            }
+          } else if (deps.demoModeOnly || sess) {
             if (ocPath === "/v0/quote") {
               if (parsed.recipientType === "DESTINATION_CHAIN") {
                 demoGuard.assertWithdrawAllowed(demoToken, Boolean(deps.demoModeOnly));
@@ -789,7 +1017,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
               }
             } else if (ocPath === "/v0/generate-intent") {
               const dep = String(parsed.depositAddress ?? "");
-              if (!allowedRailDeposits.has(dep)) {
+              if (!isRailDepositPermitted(dep, null)) {
                 sendJson(res, 403, { error: "Demo generate-intent permitted only for Solver quote deposits" }, cors);
                 return;
               }
@@ -802,7 +1030,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
               const valid =
                 p.verifying_contract === "intents.far" &&
                 (p.intents ?? []).length > 0 &&
-                (p.intents ?? []).every((i) => i.intent === "transfer" && i.receiver_id && allowedRailDeposits.has(i.receiver_id));
+                (p.intents ?? []).every((i) => i.intent === "transfer" && i.receiver_id && isRailDepositPermitted(i.receiver_id, null));
               if (!valid) {
                 sendJson(res, 403, { error: "Demo submit-intent permitted only for Solver quote deposits" }, cors);
                 return;
@@ -841,7 +1069,12 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         if (ocPath === "/v0/quote" && r.ok) {
           try {
             const qj = JSON.parse(text) as { quote?: { depositAddress?: string } };
-            if (qj.quote?.depositAddress) allowedRailDeposits.add(qj.quote.depositAddress);
+            if (qj.quote?.depositAddress) {
+              registerRailDeposit(
+                qj.quote.depositAddress,
+                betaSession ? { kind: "beta", farAccountId: betaSession.farAccountId.toLowerCase() } : { kind: "solver" },
+              );
+            }
           } catch {}
         }
         res.writeHead(r.status, {
@@ -910,10 +1143,14 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       }
 
       if (req.method === "POST" && path === "/v1/quote") {
-        if (demoGuard.isPaused()) throw new Error("Solver paused");
-        const sess = demoGuard.getSession(demoToken);
-        if (deps.demoModeOnly && !sess) {
-          sendJson(res, 401, { error: "Valid demo session required" }, cors);
+        if (isGloballyPaused()) throw new Error("Solver paused");
+        const { betaSession, demoSession: sess, invalidBetaToken } = resolveSession(req);
+        if (invalidBetaToken) {
+          sendJson(res, 401, { error: "Invalid or expired beta session" }, cors);
+          return;
+        }
+        if (deps.demoModeOnly && !sess && !betaSession) {
+          sendJson(res, 401, { error: "Valid demo or beta session required" }, cors);
           return;
         }
         const body = await readBody<SolverQuoteRequest>(req);
@@ -923,7 +1160,9 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
 
         const usdAmount = Number(body.amountIn) / 1_000_000;
         if (!Number.isFinite(usdAmount) || usdAmount <= 0) throw new Error("Swap amount must be positive");
-        if (sess && usdAmount > sess.maxSwapUsd + 0.05) {
+        if (betaSession) {
+          deps.betaAuth!.assertSwapAllowed(betaSession, usdAmount);
+        } else if (sess && usdAmount > sess.maxSwapUsd + 0.05) {
           throw new Error(`Demo swap cap $${sess.maxSwapUsd.toFixed(2)} exceeded ($${usdAmount.toFixed(2)})`);
         }
 
@@ -935,14 +1174,27 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         const reserveAmt = BigInt(bq.amountInNative) + BigInt(bq.refundableOverhead.nativeAmount);
         ledger.reserve(quoteId, body.chain, reserveAmt, 15_000);
 
-        const builderFeeBps = Math.min(100, Math.max(0, body.builderFeeBps ?? 0));
-        const totalSpreadUsd = usdAmount * ((config.solverSpreadBps + builderFeeBps) / 10_000);
-        const payUsd = usdAmount + bq.refundableOverhead.usdEstimate + totalSpreadUsd;
-        const payUnits = BigInt(Math.round(payUsd * 1_000_000));
+        const feeMode: TradeFeeMode = betaSession ? "terminal" : sess ? "demo" : "partner_sdk";
+        const feeBreakdown = computeTradeFee(
+          {
+            mode: feeMode,
+            side: "buy",
+            usdAmount,
+            isDiscounted: betaSession ? betaSession.isFoundingBeta || Boolean(betaSession.kolId) : false,
+            kolId: betaSession?.kolId,
+            builderCode: body.builderCode,
+            builderFeeBps: body.builderFeeBps,
+            demoSpreadBps: config.solverSpreadBps,
+          },
+          config.fees,
+        );
+        const basePayUnits = BigInt(Math.round((usdAmount + bq.refundableOverhead.usdEstimate) * 1_000_000));
+        const payUnits = basePayUnits + feeBreakdown.totalFeeMicroUsdc;
+        const payUsd = Number(payUnits) / 1_000_000;
 
         let expectedDepositAddress: string | undefined;
         let expectedPayload: string | undefined;
-        const expectedUserFarId = sess?.farAccountId ?? body.userFarId;
+        const expectedUserFarId = betaSession?.farAccountId ?? sess?.farAccountId ?? body.userFarId;
         if (settlement.preparePaymentForQuote) {
           if (!expectedUserFarId) {
             ledger.release(quoteId);
@@ -957,7 +1209,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             deps.settlementHealthMonitor?.recordSuccess();
             expectedDepositAddress = prepPay.depositAddress;
             expectedPayload = prepPay.unsignedPayload;
-            allowedRailDeposits.add(prepPay.depositAddress);
+            registerRailDeposit(prepPay.depositAddress, { kind: "solver" });
           } catch (e) {
             deps.settlementHealthMonitor?.recordFailure(e);
             ledger.release(quoteId);
@@ -981,12 +1233,13 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           expectedOut: bq.expectedOut,
           minAmountOut: bq.minAmountOut,
           expectedOutUsd: bq.expectedOutUsd,
-          solverSpreadBps: config.solverSpreadBps,
-          builderFeeBps,
+          solverSpreadBps: feeMode === "terminal" ? feeBreakdown.totalFeeBps : feeBreakdown.protocolFeeBps,
+          builderFeeBps: feeBreakdown.builderFeeBps,
           refundableOverhead: bq.refundableOverhead,
           gasIncluded: true,
           expiresAtMs: Date.now() + 15_000,
           demoCapped: Boolean(sess),
+          feeBreakdown: toFeeBreakdownSummary(feeBreakdown),
         };
         buyQuotes.set(quoteId, {
           response,
@@ -995,6 +1248,11 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           expectedDepositAddress,
           expectedPayload,
           expectedUserFarId,
+          feeMode,
+          feeBreakdown,
+          ...(betaSession ? { betaInviteId: betaSession.inviteId } : {}),
+          ...(betaSession?.kolId ? { kolId: betaSession.kolId } : {}),
+          ...(body.builderCode?.trim() ? { builderCode: body.builderCode.trim() } : {}),
           createdAtMs: Date.now(),
         });
         sendJson(res, 200, response, cors);
@@ -1002,10 +1260,14 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       }
 
       if (req.method === "POST" && path === "/v1/fill") {
-        if (demoGuard.isPaused()) throw new Error("Solver paused");
-        const sess = demoGuard.getSession(demoToken);
-        if (deps.demoModeOnly && !sess) {
-          sendJson(res, 401, { error: "Valid demo session required" }, cors);
+        if (isGloballyPaused()) throw new Error("Solver paused");
+        const { betaSession, demoSession: sess, invalidBetaToken } = resolveSession(req);
+        if (invalidBetaToken) {
+          sendJson(res, 401, { error: "Invalid or expired beta session" }, cors);
+          return;
+        }
+        if (deps.demoModeOnly && !sess && !betaSession) {
+          sendJson(res, 401, { error: "Valid demo or beta session required" }, cors);
           return;
         }
 
@@ -1016,6 +1278,9 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           ledger.release(body.quoteId);
           buyQuotes.delete(body.quoteId);
           throw new Error("Quote expired");
+        }
+        if (stored.betaInviteId && (!betaSession || betaSession.inviteId !== stored.betaInviteId)) {
+          throw new Error("Quote belongs to a different beta session");
         }
         buyQuotes.delete(body.quoteId);
         ledger.pin(body.quoteId);
@@ -1036,6 +1301,9 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           if (!verifiedSignerId || !/^[0-9a-f]{64}$/i.test(verifiedSignerId)) {
             throw new Error("Payment intent missing valid signer_id");
           }
+          if (betaSession && verifiedSignerId.toLowerCase() !== betaSession.farAccountId.toLowerCase()) {
+            throw new Error("Payment intent signer does not match authenticated beta session");
+          }
           verifySignedFarPaymentIntent(
             body.signedPaymentIntent,
             verifiedSignerId,
@@ -1044,7 +1312,11 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             stored.response.payAmount,
           );
 
-          if (sess) demoGuard.assertSwapAllowed(sess.sessionToken, stored.buyQuote.amountInUsd);
+          if (betaSession) {
+            deps.betaAuth!.assertSwapAllowed(betaSession, stored.buyQuote.amountInUsd);
+          } else if (sess) {
+            demoGuard.assertSwapAllowed(sess.sessionToken, stored.buyQuote.amountInUsd);
+          }
           ledger.claimBuyDeposit(depositAddress);
 
           const tStart = performance.now();
@@ -1170,8 +1442,34 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           settlement.clearObligation?.(depositAddress);
           ledger.consume(body.quoteId, { chain: stored.response.chain, amountRaw: stored.reserveAmt });
           ledger.recordDelivery(stored.response.chain, body.recipientW, stored.response.tokenOut, BigInt(bought.deliveredAmount));
+          const fillId = `fill_${randomUUID().slice(0, 12)}`;
+          if (betaSession) {
+            try {
+              deps.betaAuth?.recordSwap(betaSession, stored.buyQuote.amountInUsd);
+            } catch (e) {
+              logEvent(40, "beta swap telemetry record failed", { err: redactErrorText(e) });
+            }
+          }
+          try {
+            deps.feeLedger?.recordFill({
+              fillId,
+              chain: stored.response.chain,
+              side: "buy",
+              mode: stored.feeMode,
+              volumeUsd: stored.buyQuote.amountInUsd,
+              fee: stored.feeBreakdown,
+              kolId: stored.kolId,
+              builderCode: stored.builderCode,
+            });
+          } catch (e) {
+            logEvent(40, "fee ledger buy record failed", { err: redactErrorText(e) });
+          }
           if (deps.autoRebalancer) {
-            void deps.autoRebalancer.triggerCheck(stored.response.chain).catch(() => {});
+            if (deps.autoRebalancer.notifyFill) {
+              deps.autoRebalancer.notifyFill(stored.response.chain, "buy", stored.buyQuote.amountInUsd);
+            } else {
+              void deps.autoRebalancer.triggerCheck(stored.response.chain).catch(() => {});
+            }
           }
           traceSteps.push({
             step: "dex-fill",
@@ -1184,7 +1482,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
 
           const totalMs = Math.round(performance.now() - tStart);
           const resp: SolverFillResponse = {
-            fillId: `fill_${randomUUID().slice(0, 12)}`,
+            fillId,
             status: "FILLED",
             chain: stored.response.chain,
             txHash: bought.txHash,
@@ -1206,10 +1504,14 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       }
 
       if (req.method === "POST" && path === "/v1/sell-prepare") {
-        if (demoGuard.isPaused()) throw new Error("Solver paused");
-        const sess = demoGuard.getSession(demoToken);
-        if (deps.demoModeOnly && !sess) {
-          sendJson(res, 401, { error: "Valid demo session required" }, cors);
+        if (isGloballyPaused()) throw new Error("Solver paused");
+        const { betaSession, demoSession: sess, invalidBetaToken } = resolveSession(req);
+        if (invalidBetaToken) {
+          sendJson(res, 401, { error: "Invalid or expired beta session" }, cors);
+          return;
+        }
+        if (deps.demoModeOnly && !sess && !betaSession) {
+          sendJson(res, 401, { error: "Valid demo or beta session required" }, cors);
           return;
         }
         const body = await readBody<SellPrepareRequest>(req);
@@ -1226,6 +1528,9 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           throw new Error("Closed-loop compliance guard: W position was not delivered by a BlindFill Solver fill");
         }
 
+        if (betaSession) {
+          deps.betaAuth!.assertRateLimitAllowed(betaSession);
+        }
         const sellQuoteId = `sq_${randomUUID().slice(0, 12)}`;
         const prep = await ex.prepareSell({ ...body, tokenAddress, quoteId: sellQuoteId });
         if (prep.expectedOutUsd < MIN_SELL_USD) {
@@ -1233,23 +1538,68 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             `Sell value ($${prep.expectedOutUsd.toFixed(4)}) is below minimum sell size ($${MIN_SELL_USD.toFixed(2)}). Choose a larger sell percentage.`,
           );
         }
+        // Solver USDC solvency guard: refuse on-chain sells larger than available instant USDC payout liquidity.
+        const cachedLimits = deps.autoRebalancer?.getCachedInstantLimits?.(config.betaMaxSwapUsd) ?? null;
+        if (cachedLimits && prep.expectedOutUsd > cachedLimits.maxInstantSellUsd) {
+          throw new Error(
+            `Sell size ($${prep.expectedOutUsd.toFixed(2)}) exceeds current instant USDC liquidity ($${cachedLimits.maxInstantSellUsd.toFixed(0)}). Sell in smaller tranches (25%/50%) while liquidity refills.`,
+          );
+        }
+        const sellFeeMode: TradeFeeMode = betaSession ? "terminal" : sess ? "demo" : "partner_sdk";
+        const sellIsDiscounted = betaSession ? betaSession.isFoundingBeta || Boolean(betaSession.kolId) : false;
+        const estSellFee =
+          sellFeeMode === "terminal"
+            ? computeTradeFee(
+                {
+                  mode: "terminal",
+                  side: "sell",
+                  usdAmount: prep.expectedOutUsd,
+                  isDiscounted: sellIsDiscounted,
+                  kolId: betaSession?.kolId,
+                },
+                config.fees,
+              )
+            : sellFeeMode === "partner_sdk"
+              ? computeTradeFee(
+                  {
+                    mode: "partner_sdk",
+                    side: "sell",
+                    usdAmount: prep.expectedOutUsd,
+                  },
+                  config.fees,
+                )
+              : undefined;
         sellQuotes.set(sellQuoteId, {
           chain: body.chain,
           tokenAddress,
           amountIn: body.amountIn,
           walletAddressW: body.walletAddressW,
-          userFarId: sess?.farAccountId ?? body.userFarId,
+          userFarId: betaSession?.farAccountId ?? sess?.farAccountId ?? body.userFarId,
+          feeMode: sellFeeMode,
+          isDiscounted: sellIsDiscounted,
+          ...(betaSession?.kolId ? { kolId: betaSession.kolId } : {}),
           expiresAtMs: prep.expiresAtMs,
         });
-        sendJson(res, 200, prep, cors);
+        const prepResp: SellPrepareResponse = estSellFee
+          ? {
+              ...prep,
+              expectedOutUsd: Number(Math.max(0, prep.expectedOutUsd - estSellFee.totalFeeUsd).toFixed(4)),
+              feeBreakdown: toFeeBreakdownSummary(estSellFee),
+            }
+          : prep;
+        sendJson(res, 200, prepResp, cors);
         return;
       }
 
       if (req.method === "POST" && path === "/v1/sell-submit") {
-        if (demoGuard.isPaused()) throw new Error("Solver paused");
-        const sess = demoGuard.getSession(demoToken);
-        if (deps.demoModeOnly && !sess) {
-          sendJson(res, 401, { error: "Valid demo session required" }, cors);
+        if (isGloballyPaused()) throw new Error("Solver paused");
+        const { betaSession, demoSession: sess, invalidBetaToken } = resolveSession(req);
+        if (invalidBetaToken) {
+          sendJson(res, 401, { error: "Invalid or expired beta session" }, cors);
+          return;
+        }
+        if (deps.demoModeOnly && !sess && !betaSession) {
+          sendJson(res, 401, { error: "Valid demo or beta session required" }, cors);
           return;
         }
         const body = await readBody<SellSubmitRequest>(req);
@@ -1259,10 +1609,13 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           sellQuotes.delete(body.quoteId);
           throw new Error(`Sell quote ${body.quoteId} expired`);
         }
+        const expectedSessionFarId = betaSession?.farAccountId ?? sess?.farAccountId;
         if (
           body.chain !== sq.chain ||
           body.walletAddressW.toLowerCase() !== sq.walletAddressW.toLowerCase() ||
-          (sess ? sq.userFarId !== sess.farAccountId : body.userFarId !== sq.userFarId)
+          (expectedSessionFarId
+            ? sq.userFarId.toLowerCase() !== expectedSessionFarId.toLowerCase()
+            : body.userFarId !== sq.userFarId)
         ) {
           throw new Error("Sell submit parameters do not match prepared sell quote");
         }
@@ -1291,7 +1644,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         traceSteps.push({
           step: "dex-sell",
           label: isFullClose
-            ? `Sold 100% from W -> Solver float${hasRentReclaimed ? " + ATA rent closed" : ""}`
+            ? `Sold 100% from W -> Solver float${hasRentReclaimed ? (sq.chain === "solana" ? " + ATA rent closed" : " + gas dust refunded") : ""}`
             : "Sold partial position from W -> Solver float",
           ms: sold.chainMs,
           txHash: sold.txHash,
@@ -1299,8 +1652,45 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           detail: `Proceeds $${sold.proceedsUsd.toFixed(3)} · Confirmed on-chain`,
         });
 
+        // 100% unused gas-dust / ATA rent refund on full exit: NEVER tax reclaimed rent/dust with sell fee.
+        const taxableProceedsUsd = computeTaxableSellUsd(sold.proceedsUsd, sold.proceedsNative, sold.rentReclaimedNative);
+        const sellFee =
+          sq.feeMode === "terminal"
+            ? computeTradeFee(
+                {
+                  mode: "terminal",
+                  side: "sell",
+                  usdAmount: taxableProceedsUsd,
+                  isDiscounted: sq.isDiscounted,
+                  kolId: sq.kolId,
+                },
+                config.fees,
+              )
+            : sq.feeMode === "partner_sdk"
+              ? computeTradeFee(
+                  {
+                    mode: "partner_sdk",
+                    side: "sell",
+                    usdAmount: taxableProceedsUsd,
+                  },
+                  config.fees,
+                )
+              : computeTradeFee(
+                  {
+                    mode: "demo",
+                    side: "sell",
+                    usdAmount: taxableProceedsUsd,
+                    demoSpreadBps: 0,
+                  },
+                  config.fees,
+                );
+        const grossCreditUnits = BigInt(Math.max(1, Math.round(sold.proceedsUsd * 1_000_000)));
+        const creditUnits =
+          sq.feeMode !== "demo" && grossCreditUnits > sellFee.totalFeeMicroUsdc
+            ? grossCreditUnits - sellFee.totalFeeMicroUsdc
+            : grossCreditUnits;
+
         // Journal atomic sell-credit obligation BEFORE crediting user's intents.far balance
-        const creditUnits = BigInt(Math.max(1, Math.round(sold.proceedsUsd * 1_000_000)));
         const obId = `sell_${body.quoteId}`;
         settlement.recordObligation?.({
           id: obId,
@@ -1331,6 +1721,34 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         }
         deps.settlementHealthMonitor?.recordSuccess();
         settlement.clearObligation?.(obId);
+        const sellFillId = `sell_${randomUUID().slice(0, 12)}`;
+        if (betaSession && taxableProceedsUsd > 0) {
+          try {
+            deps.betaAuth?.recordSwap(betaSession, taxableProceedsUsd);
+          } catch (e) {
+            logEvent(40, "beta sell telemetry record failed", { err: redactErrorText(e) });
+          }
+        }
+        try {
+          deps.feeLedger?.recordFill({
+            fillId: sellFillId,
+            chain: sq.chain,
+            side: "sell",
+            mode: sq.feeMode,
+            volumeUsd: taxableProceedsUsd,
+            fee: sellFee,
+            kolId: sq.kolId,
+          });
+        } catch (e) {
+          logEvent(40, "fee ledger sell record failed", { err: redactErrorText(e) });
+        }
+        if (deps.autoRebalancer) {
+          if (deps.autoRebalancer.notifyFill) {
+            deps.autoRebalancer.notifyFill(sq.chain, "sell", sold.proceedsUsd);
+          } else {
+            void deps.autoRebalancer.triggerCheck(sq.chain).catch(() => {});
+          }
+        }
         traceSteps.push({
           step: "far-credit",
           label: "Private intents.far balance credited",
@@ -1339,7 +1757,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         });
 
         const resp: SolverFillResponse = {
-          fillId: `sell_${randomUUID().slice(0, 12)}`,
+          fillId: sellFillId,
           status: "FILLED",
           chain: sq.chain,
           txHash: sold.txHash,

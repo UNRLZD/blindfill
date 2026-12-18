@@ -111,6 +111,23 @@ export interface SolverQuoteRequest {
   readonly builderFeeBps?: number;
 }
 
+export interface FeeBreakdownSummary {
+  readonly mode: "terminal" | "partner_sdk" | "demo";
+  readonly isDiscounted: boolean;
+  readonly headlineFeeBps: number;
+  readonly totalFeeBps: number;
+  readonly protocolFeeBps: number;
+  readonly terminalFeeBps: number;
+  readonly kolShareBps: number;
+  readonly partnerMarkupBps: number;
+  readonly totalFeeUsd: number;
+}
+
+export interface InstantLimits {
+  readonly maxInstantBuyUsd: Readonly<Record<ChainId, number>>;
+  readonly maxInstantSellUsd: number;
+}
+
 export interface SolverQuoteResponse {
   readonly quoteId: string;
   readonly chain: ChainId;
@@ -134,6 +151,7 @@ export interface SolverQuoteResponse {
   readonly expiresAtMs: number;
   readonly teeAttestationHash?: string;
   readonly demoCapped?: boolean;
+  readonly feeBreakdown?: FeeBreakdownSummary;
 }
 
 export interface SolverFillRequest {
