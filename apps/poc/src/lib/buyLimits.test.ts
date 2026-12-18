@@ -7,6 +7,7 @@ import {
   formatMaxUsd,
   formatSlippagePct,
   getChainLegOverheadUsd,
+  getMaxSafeQuoteOverheadUsd,
   validateBuyRequest,
 } from "./buyLimits.js";
 
@@ -24,6 +25,12 @@ describe("buyLimits", () => {
     expect(getChainLegOverheadUsd("base")).toBe(0.05);
     expect(getChainLegOverheadUsd("robinhood")).toBe(0.08);
     expect(getChainLegOverheadUsd("bnb")).toBe(0.16);
+    expect(getMaxSafeQuoteOverheadUsd("bnb")).toBe(0.28);
+    expect(getMaxSafeQuoteOverheadUsd("solana")).toBe(0.28);
+    expect(getMaxSafeQuoteOverheadUsd("base")).toBe(0.25);
+    // $1.00 BNB buy with $0.1547 refundable BNB dust + spread = $1.158 must pass safe cap
+    expect(1.158 <= 1 + getMaxSafeQuoteOverheadUsd("bnb")).toBe(true);
+    expect(1.35 <= 1 + getMaxSafeQuoteOverheadUsd("bnb")).toBe(false);
   });
 
   it("computes effective max buy USD for Direct and Stealth Split across balances", () => {

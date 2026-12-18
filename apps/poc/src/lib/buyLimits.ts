@@ -33,6 +33,14 @@ export function getChainLegOverheadUsd(chain: ChainId): number {
   return CHAIN_LEG_OVERHEAD_USD[chain] ?? 0.16;
 }
 
+/**
+ * Maximum safe quote overhead above requested trade USD (covers refundable per-chain
+ * gas/rent dust plus solver spread/builder fee while rejecting inflated quotes).
+ */
+export function getMaxSafeQuoteOverheadUsd(chain: ChainId): number {
+  return Number(Math.max(0.25, getChainLegOverheadUsd(chain) + 0.12).toFixed(2));
+}
+
 export function clampSlippageBps(bps: number, fallback = DEFAULT_BUY_SLIPPAGE_BPS): number {
   if (!Number.isFinite(bps)) return fallback;
   return Math.round(Math.min(MAX_SLIPPAGE_BPS, Math.max(MIN_SLIPPAGE_BPS, bps)));

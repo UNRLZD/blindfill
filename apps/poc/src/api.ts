@@ -21,6 +21,7 @@ import {
   DEFAULT_SELL_SLIPPAGE_BPS,
   clampSlippageBps,
   computeFittingStealthSplits,
+  getMaxSafeQuoteOverheadUsd,
 } from "./lib/buyLimits.js";
 import { formatUserError } from "./lib/formatError.js";
 
@@ -1076,7 +1077,8 @@ export async function executePrivateBuy(params: {
     builderCode: "unrlzd-poc",
     builderFeeBps: 10,
   });
-  if (quote.payAmountUsd > usdAmount + 0.15 || quote.payAmountUsd > session.maxSwapUsd + 0.15) {
+  const maxSafeOverhead = getMaxSafeQuoteOverheadUsd(token.chain);
+  if (quote.payAmountUsd > usdAmount + maxSafeOverhead || quote.payAmountUsd > session.maxSwapUsd + maxSafeOverhead) {
     throw new Error(`Quote payAmount $${quote.payAmountUsd.toFixed(3)} exceeds safe cap`);
   }
   steps.push({
