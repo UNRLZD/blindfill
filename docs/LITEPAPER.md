@@ -233,8 +233,8 @@ All source code, hardware attestations, tests, and mainnet proofs referenced in 
 - Live Reference Terminal & POC: `https://confidential.unrealized.trade`
 - Live Attested Intel TDX Enclave (Phala `dstack`): `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`
 - Live TDX Attestation Endpoint (`/v1/attestation`): `https://solver.unrealized.trade/v1/attestation`
-- Intel TDX Quote v4 `MRTD`: `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70` | `RTMR3`: `b4c30b37300d46b3b553dca1f77c285219b01e825caf3049add73c8b751c70a55b72f6e0a64ad673259793d91155d867`
-- Live `composeHash`: `ed08d2a22cd449df5bb64538bc71dc79022bae78f06f444ab4610f9ec08c0e44` | Pinned Reproducible Solver Image (GHCR): `ghcr.io/unrlzd/blindfill-solver@sha256:f038e29b27cbb01e53797426539cdee594dbe34374ee23f29ec0caa885a2d2a2`
+- Intel TDX Quote v4 `MRTD`: `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70` | `RTMR3`: `31bdc8227545b4f032798c80cb0c98f787898842985c11747eb985d1ab911364a61c92aa1b5d234199eab78aea2dd17f`
+- Live `composeHash`: `a1f7bf57e40eef20d15dfb9827c4f429b43a2536e78db070dc0d8b7b01068c6e` | Pinned Reproducible Solver Image (GHCR): `ghcr.io/unrlzd/blindfill-solver@sha256:b790547d0b0b9961b4a1bde47dca3272086a9a50a8fa92ca9b0cd3f6936b5903`
 - Independent Binary TDX Verifier & SDK (`@unrlzd/blindfill@0.1.1`): `npx -y @unrlzd/blindfill --code <INVITE_CODE> --dry --json` | Open-Source Repository (MIT / Apache-2.0): `https://github.com/UNRLZD/blindfill` | Production Terminal: `https://unrealized.trade`
 - Solana Buy (`slot 479304613`): `idu7nUoenKQFzTRwZooHJkVvQYZNv3oQdswRbohheQ1JjfwpTw5Tueiox3iMmY9oDc6EGvANb4t66WaZ1GdCxXc`
 - Solana Sell + ATA Close (`slot 479304805`): `2xqeRWt1hpdcEu2d8oPNN3ZRXTGTCRDcqwZxzZTSQXEK9dzVXeWe36hCUV3fmPPe399gqDuYsc8Q1dgCjEhvNjFa`
