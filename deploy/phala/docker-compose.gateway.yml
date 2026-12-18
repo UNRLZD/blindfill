@@ -53,9 +53,12 @@ services:
       BASE_RPC_2: ${BASE_RPC_2:-https://mainnet.base.org}
       HOOD_RPC_1: ${HOOD_RPC_1:-https://rpc.mainnet.chain.robinhood.com}
       HOOD_RPC_2: ${HOOD_RPC_2:-https://robinhood-rpc.publicnode.com}
+      BNB_RPC_1: ${BNB_RPC_1:-https://bsc-rpc.publicnode.com}
+      BNB_RPC_2: ${BNB_RPC_2:-https://bsc-dataseed.binance.org}
       SOL_FLOAT_JSON: ${SOL_FLOAT_JSON:-}
       BASE_FLOAT_HEX: ${BASE_FLOAT_HEX:-}
       HOOD_FLOAT_HEX: ${HOOD_FLOAT_HEX:-}
+      BNB_FLOAT_HEX: ${BNB_FLOAT_HEX:-}
       REBALANCE_ENABLED: ${REBALANCE_ENABLED:-false}
       REBALANCE_POLL_MS: ${REBALANCE_POLL_MS:-45000}
       REBALANCE_LOW_WATERMARK_USD: ${REBALANCE_LOW_WATERMARK_USD:-14}

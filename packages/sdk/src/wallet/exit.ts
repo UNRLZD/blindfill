@@ -1,4 +1,4 @@
-import type { ChainId } from "../types.js";
+import { SUPPORTED_CHAINS, type ChainId } from "../types.js";
 import { type DerivedFreshWallet, deriveFarAccount, deriveFreshWallet } from "./derive.js";
 
 export interface PublicRpcConfig {
@@ -6,6 +6,7 @@ export interface PublicRpcConfig {
   readonly solana?: string;
   readonly base?: string;
   readonly robinhood?: string;
+  readonly bnb?: string;
 }
 
 const DEFAULT_RPCS: Record<ChainId, string> = {
@@ -13,6 +14,7 @@ const DEFAULT_RPCS: Record<ChainId, string> = {
   solana: "https://solana-rpc.publicnode.com",
   base: "https://base-rpc.publicnode.com",
   robinhood: "https://rpc.mainnet.chain.robinhood.com",
+  bnb: "https://bsc-rpc.publicnode.com",
 };
 
 export interface SovereignWalletFinding {
@@ -71,11 +73,12 @@ const NATIVE_SYMBOL: Record<ChainId, string> = {
   solana: "SOL",
   base: "ETH",
   robinhood: "ETH",
+  bnb: "BNB",
 };
 
 /**
  * Pure zero-server Sovereign Exit scanner:
- * derives `intents.far` + `W_0..W_{maxIndex-1}` across all 4 chains from the user's device root
+ * derives `intents.far` + `W_0..W_{maxIndex-1}` across all supported chains from the user's device root
  * and reads balances directly from public chain RPCs with zero dependency on UNRLZD servers.
  */
 export async function scanDerivedWallets(
@@ -88,7 +91,7 @@ export async function scanDerivedWallets(
   } = {},
 ): Promise<SovereignScanReport> {
   const maxIndex = options.maxIndex ?? 5;
-  const chains = options.chains ?? (["near", "solana", "base", "robinhood"] as const);
+  const chains = options.chains ?? SUPPORTED_CHAINS;
   const fetchFn = options.fetchFn ?? fetch.bind(globalThis);
   const far = deriveFarAccount(deviceRoot);
 

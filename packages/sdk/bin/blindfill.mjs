@@ -23,14 +23,16 @@ const DEFAULT_PUBLIC_RPCS = {
   solana: ["https://api.mainnet-beta.solana.com", "https://solana-rpc.publicnode.com"],
   base: ["https://base-rpc.publicnode.com", "https://mainnet.base.org"],
   robinhood: ["https://rpc.mainnet.chain.robinhood.com", "https://robinhood-rpc.publicnode.com"],
+  bnb: ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.binance.org"],
   near: ["https://free.rpc.fastnear.com", "https://near.drpc.org"],
 };
 const FAR_USDC = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
-const SUPPORTED_CHAINS = new Set(["solana", "base", "robinhood", "near"]);
+const SUPPORTED_CHAINS = new Set(["solana", "base", "robinhood", "bnb", "near"]);
 const PREFERRED_SYMBOL = {
   solana: "JUP",
   base: "AERO",
   robinhood: "CASHCAT",
+  bnb: "CAKE",
   near: "RHEA",
 };
 const ALLOWED_EVM_ROUTERS = {
@@ -44,6 +46,13 @@ const ALLOWED_EVM_ROUTERS = {
     "0x5567954cd026cebfe486062cb75848e0f1c12e58", // Relay Router (Robinhood)
     "0xf5042e6ffac5a625d4e7848e0b01373d8eb9e222", // Relay Router v2
     "0x03ce954107b1a675826b33b310218913841d5052", // Synthra Router
+  ]),
+  bnb: new Set([
+    "0x5567954cd026cebfe486062cb75848e0f1c12e58", // Relay Router (BSC)
+    "0xf5042e6ffac5a625d4e7848e0b01373d8eb9e222", // Relay Router v2
+    "0x5c952063c7fc8610ffdb798152d69f0b9550762b", // Four.meme TokenManager2
+    "0x10ed43c718714eb63d5aa57b78b54704e256024e", // PancakeSwap V2 Router02
+    "0x13f4ea83d0bd40e75c8222255bc855a974568dd4", // PancakeSwap V3 SmartRouter
   ]),
 };
 const NEAR_DEX_ROUTER = "v2.ref-finance.near";
@@ -64,7 +73,7 @@ const USAGE = `Usage:
 
 Options:
   --code <INVITE_CODE>       Invite code (or set BLINDFILL_INVITE_CODE)
-  --chain <chain>            solana | base | robinhood | near (default: solana)
+  --chain <chain>            solana | base | robinhood | bnb | near (default: solana)
   --usd <amount>             Buy size in USD, 0.25 to 5 (default: 1)
   --solver <url>             Solver base URL (default: ${DEFAULT_SOLVER_URL})
   --mrtd <hex>               Override pinned 96-char Intel TDX MRTD hex
@@ -233,7 +242,7 @@ function parseArgs(argv, env) {
     throw new CliUsageError("Missing required --code <INVITE_CODE> (or BLINDFILL_INVITE_CODE env var)");
   }
   if (!SUPPORTED_CHAINS.has(opts.chain)) {
-    throw new CliUsageError(`Unsupported --chain "${opts.chain}". Expected: solana | base | robinhood | near`);
+    throw new CliUsageError(`Unsupported --chain "${opts.chain}". Expected: solana | base | robinhood | bnb | near`);
   }
   if (!Number.isFinite(opts.usd) || opts.usd < 0.25 || opts.usd > 5) {
     throw new CliUsageError(`Invalid --usd "${opts.usd}". Expected a number between 0.25 and 5`);
@@ -303,7 +312,7 @@ function sanitizeCliErrorMessage(raw) {
   const hasQuotingUnavailable = /quoting for this pair is not available/i.test(msg);
   const hasCloudflareDown = /\b(?:web server is down|origin is unreachable|cloudflare|bad gateway|service unavailable)\b/i.test(msg);
   const hasUpstream5xx = /\b(?:HTTP\s+|\()(?:502|503|504|520|521|522|524)\b/i.test(msg);
-  const isDexOrRpcContext = /\b(?:jupiter|relay|solana|base|robinhood|near|rhea|aerodrome|uniswap|rpc|dex)\b/i.test(msg);
+  const isDexOrRpcContext = /\b(?:jupiter|relay|solana|base|robinhood|bnb|bsc|near|rhea|aerodrome|uniswap|pancakeswap|four\.?meme|rpc|dex)\b/i.test(msg);
   const isOneClickOrPrePayQuoteContext =
     /1click|intents\.far|private payment|private credit|generate-intent|submit-intent|\/v1\/quote|\/v1\/rail/i.test(msg);
 
@@ -715,7 +724,7 @@ function computeExpectedReportDataHex(tlsSpkiSha256, solverFarId, chainAddresses
   ) {
     return null;
   }
-  const canonicalAddrs = ["near", "solana", "base", "robinhood"]
+  const canonicalAddrs = ["near", "solana", "base", "robinhood", "bnb"]
     .map((c) => `${c}:${chainAddresses[c] ?? ""}`)
     .join("|");
   const digest = createHash("sha256")
@@ -809,7 +818,7 @@ async function probeWalletIsFresh(chain, address, options = {}) {
         };
       }
 
-      if (chain === "base" || chain === "robinhood") {
+      if (chain === "base" || chain === "robinhood" || chain === "bnb") {
         const assetAddr = typeof options.assetAddr === "string" ? options.assetAddr.trim() : "";
         const checkErc20 = EVM_ADDR_RE.test(assetAddr);
         const evmCalls = [
@@ -1273,10 +1282,12 @@ function verifyAndSignSellPayload(params) {
   if (signingPayload.kind !== "evm-steps") {
     throw new Error(`Expected evm-steps signingPayload for ${chain}, got ${signingPayload.kind}`);
   }
-  const expectedChainId = chain === "base" ? 8453 : 4663;
+  const EVM_CHAIN_IDS = { base: 8453, robinhood: 4663, bnb: 56 };
+  const expectedChainId = EVM_CHAIN_IDS[chain];
   const allowedRouters = ALLOWED_EVM_ROUTERS[chain];
   const { chainId, steps } = signingPayload;
-  if (chainId !== expectedChainId || !Array.isArray(steps) || steps.length === 0 || steps.length > 3) {
+  const maxSteps = chain === "bnb" ? 5 : 3;
+  if (!expectedChainId || !allowedRouters || chainId !== expectedChainId || !Array.isArray(steps) || steps.length === 0 || steps.length > maxSteps) {
     throw new Error(`Refusing EVM sell with unexpected chainId ${chainId} or step count ${steps?.length ?? 0}`);
   }
   const maxApproveAmt = BigInt(deliveredAmount);
@@ -1284,11 +1295,22 @@ function verifyAndSignSellPayload(params) {
     if (typeof s.to !== "string" || !EVM_ADDR_RE.test(s.to)) {
       throw new Error(`Refusing EVM sell step with invalid target address "${s.to}"`);
     }
-    if (BigInt(s.value || "0") !== 0n) {
-      throw new Error(`Refusing EVM sell step with non-zero native ETH value ${s.value}`);
-    }
     const targetLower = s.to.toLowerCase();
     const dataLower = typeof s.data === "string" ? s.data.toLowerCase() : "";
+    const stepVal = BigInt(s.value || "0");
+    const isSolverSweep =
+      chain === "bnb" &&
+      (s.stepId === "sweep" || s.stepId === "sweep-bonus") &&
+      Boolean(expectedSolverChainAddr) &&
+      targetLower === expectedSolverChainAddr.toLowerCase() &&
+      (dataLower === "0x" || dataLower === "") &&
+      stepVal > 0n;
+    if (isSolverSweep) {
+      continue;
+    }
+    if (stepVal !== 0n) {
+      throw new Error(`Refusing EVM sell step with non-zero native value ${s.value}`);
+    }
     if (targetLower === tokenAddress.toLowerCase()) {
       if (!dataLower.startsWith("0x095ea7b3") || !/^0x[0-9a-f]{136}$/.test(dataLower)) {
         throw new Error("Refusing EVM token call that is not a standard ERC-20 approve(address,uint256)");

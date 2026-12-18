@@ -6,7 +6,7 @@ This directory contains the reproducible Phala Cloud (`dstack`) Intel TDX CVM st
 report_data[0..32] = SHA256(
   utf8(tlsPubkeySha256)
   || utf8(solverFarId)
-  || utf8("near:<near>|solana:<sol>|base:<base>|robinhood:<hood>")
+  || utf8("near:<near>|solana:<sol>|base:<base>|robinhood:<hood>|bnb:<bnb>")
 )
 ```
 
@@ -46,6 +46,7 @@ Provision all secrets via Phala Cloud's encrypted CVM env-var mechanism (never c
 | `SOL_FLOAT_JSON` | Per-chain | Solana float keypair JSON array |
 | `BASE_FLOAT_HEX` | Per-chain | Base float EVM private key hex |
 | `HOOD_FLOAT_HEX` | Per-chain | Robinhood Chain float EVM private key hex |
+| `BNB_FLOAT_HEX` | Per-chain | BNB Smart Chain (BSC) float EVM private key hex |
 | `DOMAIN` | For `dstack-ingress` | Custom domain (default `ct-api.unrealized.trade`) |
 | `CF_API_TOKEN` | For `dstack-ingress` | Cloudflare API token (`Zone -> DNS -> Edit`) |
 | `CF_ZONE_ID` | For `dstack-ingress` | Cloudflare Zone ID for DNS-01 challenge |

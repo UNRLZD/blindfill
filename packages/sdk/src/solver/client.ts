@@ -1,12 +1,13 @@
 import { sha256, bytesToHex, concatBytes, utf8ToBytes } from "../encoding.js";
-import type {
-  AttestationReport,
-  BuilderConfig,
-  ChainId,
-  SolverFillRequest,
-  SolverFillResponse,
-  SolverQuoteRequest,
-  SolverQuoteResponse,
+import {
+  SUPPORTED_CHAINS,
+  type AttestationReport,
+  type BuilderConfig,
+  type ChainId,
+  type SolverFillRequest,
+  type SolverFillResponse,
+  type SolverQuoteRequest,
+  type SolverQuoteResponse,
 } from "../types.js";
 import type {
   BlindFillSolverTransport,
@@ -53,8 +54,8 @@ export function verifyTdxAttestation(
   if (!report.tlsPubkeySha256 || !report.reportDataHex) {
     return { ok: false, reason: "Missing TLS pubkey binding or report_data" };
   }
-  const canonicalAddrs = (["near", "solana", "base", "robinhood"] as const)
-    .map((c) => `${c}:${report.chainAddresses[c]}`)
+  const canonicalAddrs = SUPPORTED_CHAINS
+    .map((c) => `${c}:${report.chainAddresses[c] ?? ""}`)
     .join("|");
   const expected = bytesToHex(
     sha256(concatBytes(utf8ToBytes(report.tlsPubkeySha256), utf8ToBytes(report.solverFarId), utf8ToBytes(canonicalAddrs))),
@@ -190,7 +191,7 @@ export class BlindFillClient implements BlindFillSolverTransport {
         throw new Error("Price oracle unavailable — refusing unverified Solver quote");
       }
       // Subtract only bounded protocol overhead (ATA rent / NEAR init / EVM sell dust) so tiny swaps verify fairly
-      const maxKnownOverheadUsd: Record<ChainId, number> = { solana: 0.25, near: 0.12, base: 0.05, robinhood: 0.08 };
+      const maxKnownOverheadUsd: Record<ChainId, number> = { solana: 0.25, near: 0.12, base: 0.05, robinhood: 0.08, bnb: 0.25 };
       const trustedOverheadUsd = Math.min(Math.max(0, q.refundableOverhead?.usdEstimate ?? 0), maxKnownOverheadUsd[req.chain]);
       const netPayUsd = Math.max(1e-6, refPayUsd - trustedOverheadUsd);
       const devBps = Math.round(((netPayUsd - refOutUsd) / netPayUsd) * 10_000);

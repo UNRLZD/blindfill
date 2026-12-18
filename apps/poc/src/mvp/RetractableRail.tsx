@@ -19,6 +19,7 @@ const CHAIN_FILTERS: readonly { id: "all" | ChainId; label: string; icon?: strin
   { id: "solana", label: "SOL", icon: "/chains/sol.png" },
   { id: "base", label: "BASE", icon: "/chains/base.svg" },
   { id: "robinhood", label: "HOOD", icon: "/chains/hood.svg" },
+  { id: "bnb", label: "BNB", icon: "/chains/bnb.svg" },
   { id: "near", label: "NEAR", icon: "/chains/near.svg" },
 ];
 

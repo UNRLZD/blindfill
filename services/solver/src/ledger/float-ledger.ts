@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { ChainId } from "@unrlzd/blindfill";
+import { SUPPORTED_CHAINS, type ChainId } from "@unrlzd/blindfill";
 import { atomicWriteJson, readJsonSafe } from "../fs-atomic.js";
 
 export interface FloatState {
@@ -109,7 +109,7 @@ export class FloatLedger {
   snapshot(): Readonly<Record<ChainId, { availableRaw: string; reservedRaw: string; paused: boolean }>> {
     this.pruneExpired();
     const out = {} as Record<ChainId, { availableRaw: string; reservedRaw: string; paused: boolean }>;
-    for (const chain of ["near", "solana", "base", "robinhood"] as const) {
+    for (const chain of SUPPORTED_CHAINS) {
       const s = this.floats.get(chain);
       out[chain] = s
         ? { availableRaw: s.availableRaw.toString(), reservedRaw: s.reservedRaw.toString(), paused: s.paused }

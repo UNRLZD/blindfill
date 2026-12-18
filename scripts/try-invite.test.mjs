@@ -37,6 +37,7 @@ const MOCK_CHAIN_ADDRS = {
   solana: "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
   base: "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
   robinhood: "0x9D5c87e2Ea18F5F2C7Cf509FDced53DE5536AD77",
+  bnb: "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
 };
 
 const INVITE_CODE = "test-invite-secret-9942";
@@ -44,6 +45,8 @@ const SESSION_TOKEN = "sess_secret_token_a1b2c3d4e5f60718293a";
 const LEGACY_ROOT_HEX = "9f".repeat(32);
 const JUP_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const AERO_ADDR = "0x940181a94a35a4569e4529a3cdfb74e38fd98631";
+const CAKE_ADDR = "0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82";
+const FOURMEME_TM2 = "0x5c952063c7fc8610ffdb798152d69f0b9550762b";
 const RELAY_ROUTER = "0x5567954cd026cebfe486062cb75848e0f1c12e58";
 const ROGUE_ADDR = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
 const RHEA_ADDR = "token.rhealab.near";
@@ -150,7 +153,7 @@ function buildTdxAttestation({
   solverFarId = SOLVER_FAR_ID,
   tamperQuote = false,
 }) {
-  const canonicalAddrs = `near:${chainAddresses.near ?? ""}|solana:${chainAddresses.solana ?? ""}|base:${chainAddresses.base ?? ""}|robinhood:${chainAddresses.robinhood ?? ""}`;
+  const canonicalAddrs = `near:${chainAddresses.near ?? ""}|solana:${chainAddresses.solana ?? ""}|base:${chainAddresses.base ?? ""}|robinhood:${chainAddresses.robinhood ?? ""}|bnb:${chainAddresses.bnb ?? ""}`;
   const digest = createHash("sha256")
     .update(tlsPubkeySha256, "utf8")
     .update(solverFarId, "utf8")
@@ -411,6 +414,17 @@ function createMockHandler(sdk, state, certSpkiSha256, dcapChain) {
               venue: "Rhea",
               verifiedPool: true,
             },
+            {
+              chain: "bnb",
+              address: CAKE_ADDR,
+              symbol: "CAKE",
+              name: "PancakeSwap",
+              decimals: 18,
+              priceUsd: 2.5,
+              liquidityUsd: 15_000_000,
+              venue: "PancakeSwap",
+              verifiedPool: true,
+            },
           ],
         });
         return;
@@ -612,6 +626,60 @@ function createMockHandler(sdk, state, certSpkiSha256, dcapChain) {
               ],
             };
           }
+        } else if (body.chain === "bnb") {
+          const sellRouter = state.maliciousSellMode === "evm-rogue-to" ? ROGUE_ADDR : FOURMEME_TM2;
+          const approveAmt =
+            state.maliciousSellMode === "evm-excess-approve"
+              ? BigInt(body.amountIn) + 1n
+              : BigInt(body.amountIn);
+          const sweepTo = state.maliciousSellMode === "bnb-rogue-sweep-to" ? ROGUE_ADDR : MOCK_CHAIN_ADDRS.bnb;
+          const sweepData = state.maliciousSellMode === "bnb-sweep-calldata" ? "0xdeadbeef" : "0x";
+          signingPayload = {
+            kind: "evm-steps",
+            chainId: 56,
+            steps: [
+              {
+                stepId: "approve",
+                to: CAKE_ADDR,
+                value: "0",
+                data: encodeApproveCalldata(FOURMEME_TM2, approveAmt),
+                nonce: 0,
+                gasLimit: "65000",
+                maxFeePerGas: "50000000",
+                maxPriorityFeePerGas: "50000000",
+              },
+              {
+                stepId: "sell",
+                to: sellRouter,
+                value: "0",
+                data: "0x3e11741f00000000",
+                nonce: 1,
+                gasLimit: "320000",
+                maxFeePerGas: "50000000",
+                maxPriorityFeePerGas: "50000000",
+              },
+              {
+                stepId: "sweep",
+                to: sweepTo,
+                value: "1800000000000000",
+                data: sweepData,
+                nonce: 2,
+                gasLimit: "25000",
+                maxFeePerGas: "50000000",
+                maxPriorityFeePerGas: "50000000",
+              },
+              {
+                stepId: "sweep-bonus",
+                to: MOCK_CHAIN_ADDRS.bnb,
+                value: "50000000000000",
+                data: "0x",
+                nonce: 3,
+                gasLimit: "25000",
+                maxFeePerGas: "50000000",
+                maxPriorityFeePerGas: "50000000",
+              },
+            ],
+          };
         } else {
           const swapTo = state.maliciousSellMode === "evm-rogue-to" ? ROGUE_ADDR : RELAY_ROUTER;
           const swapVal = state.maliciousSellMode === "evm-nonzero-value" ? "1000000000000000" : "0";
@@ -693,10 +761,11 @@ function createMockHandler(sdk, state, certSpkiSha256, dcapChain) {
             return;
           }
         } else {
+          const expectedSteps = body.chain === "bnb" ? 4 : 2;
           if (
             body.signedPayload?.kind !== "evm-steps" ||
             !Array.isArray(body.signedPayload.signedTxsHex) ||
-            body.signedPayload.signedTxsHex.length !== 2 ||
+            body.signedPayload.signedTxsHex.length !== expectedSteps ||
             !body.signedPayload.signedTxsHex.every((h) => h.startsWith("0x02"))
           ) {
             send(400, { error: "Invalid evm-steps signedPayload" });
@@ -1157,7 +1226,7 @@ describe("scripts/try-invite.mjs CLI", () => {
       { chain: "solana", mode: "sol-rogue-payer", match: /fee payer.*does not match/i },
       { chain: "solana", mode: "sol-drain-w", match: /SystemProgram instruction/i },
       { chain: "base", mode: "evm-rogue-to", match: /unallowlisted contract/i },
-      { chain: "base", mode: "evm-nonzero-value", match: /non-zero native ETH value/i },
+      { chain: "base", mode: "evm-nonzero-value", match: /non-zero native value/i },
       { chain: "base", mode: "evm-excess-approve", match: /ERC-20 approve amount.*exceeding/i },
       { chain: "near", mode: "near-bad-amount", match: /ft_transfer_call with amount/i },
       { chain: "near", mode: "near-bad-router", match: /unexpected router/i },
@@ -1570,8 +1639,8 @@ describe("scripts/try-invite.mjs CLI", () => {
     assert.equal(solSelected.wallet.address, cleanSol);
     assert.deepEqual(solSelected.skippedIndices, [1000, 1001, 1002, 1003]);
 
-    // 2. EVM probe (Base & Robinhood: eth_getTransactionCount + eth_getBalance + ERC-20 balanceOf)
-    for (const evmChain of ["base", "robinhood"]) {
+    // 2. EVM probe (Base, Robinhood, BNB: eth_getTransactionCount + eth_getBalance + ERC-20 balanceOf)
+    for (const evmChain of ["base", "robinhood", "bnb"]) {
       const dirtyNonceAddr = sdk.deriveFreshWallet(demoRootBytes, evmChain, 1000).address;
       const dirtyBalAddr = sdk.deriveFreshWallet(demoRootBytes, evmChain, 1001).address;
       const dirtyErc20Addr = sdk.deriveFreshWallet(demoRootBytes, evmChain, 1002).address;
@@ -2021,6 +2090,55 @@ describe("scripts/try-invite.mjs CLI", () => {
       assert.equal(parsed.error.includes("correlationId"), false);
       assert.equal(parsed.error.includes("{"), false);
       assert.equal(parsed.error.toLowerCase().includes("1click is down"), false);
+    }
+  });
+
+  it("(v) supports --chain bnb buy + 4-step Four.meme sweep signing (solver-bound only) and rejects rogue sweep destination or calldata", async () => {
+    mock.reset();
+    const okRes = await runCli([
+      "--code",
+      INVITE_CODE,
+      "--solver",
+      mock.httpUrl,
+      "--key-dir",
+      join(tmpRoot, "bnb-ok"),
+      "--chain",
+      "bnb",
+      "--usd",
+      "1",
+      "--json",
+      "--allow-non-tee",
+    ]);
+    assert.equal(okRes.code, 0, `bnb buy+sell stderr=${okRes.stderr}\nstdout=${okRes.stdout}`);
+    const okJson = JSON.parse(okRes.stdout);
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.token.symbol, "CAKE");
+    assert.equal(okJson.buy.status, "FILLED");
+    assert.equal(okJson.sell.status, "FILLED");
+    assert.equal(mock.state.calls.includes("POST /v1/sell-submit"), true);
+
+    for (const rogueMode of ["bnb-rogue-sweep-to", "bnb-sweep-calldata"]) {
+      mock.reset();
+      mock.state.maliciousSellMode = rogueMode;
+      const badRes = await runCli([
+        "--code",
+        INVITE_CODE,
+        "--solver",
+        mock.httpUrl,
+        "--key-dir",
+        join(tmpRoot, `bnb-${rogueMode}`),
+        "--chain",
+        "bnb",
+        "--usd",
+        "1",
+        "--json",
+        "--allow-non-tee",
+      ]);
+      assert.notEqual(badRes.code, 0, `expected failure for ${rogueMode}`);
+      const badJson = JSON.parse(badRes.stdout);
+      assert.equal(badJson.ok, false);
+      assert.match(badJson.error, /non-zero native value/i);
+      assert.equal(mock.state.calls.includes("POST /v1/sell-submit"), false);
     }
   });
 });

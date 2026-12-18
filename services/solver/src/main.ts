@@ -100,6 +100,18 @@ async function main() {
           }),
         }
       : {}),
+    ...(secrets.bnbFloatHex
+      ? {
+          bnb: new EvmExecutor({
+            chain: "bnb",
+            chainId: 56,
+            privateKeyHex: secrets.bnbFloatHex,
+            rpcs: config.bnbRpcs,
+            dustWei: CHAIN_DEFAULTS.bnb.gasDustWei!,
+            relayApiKey: secrets.relayApiKey,
+          }),
+        }
+      : {}),
   };
 
   initCodexBudgetPersistence(config.journalDir);

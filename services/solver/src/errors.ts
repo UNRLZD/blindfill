@@ -210,7 +210,7 @@ export function classifySolverError(err: unknown, targetUrl?: string): Classifie
   }
 
   // 3. Insufficient on-chain token balance in fresh wallet W
-  if (/insufficient\s+(?:solana|base|robinhood|near)\s+on-chain\s+token\s+balance/i.test(trimmed)) {
+  if (/insufficient\s+(?:solana|base|robinhood|bnb|near)\s+on-chain\s+token\s+balance/i.test(trimmed)) {
     return {
       message: "Insufficient token balance in your fresh wallet for this sell. Refresh and try a smaller amount.",
       code: "INSUFFICIENT_TOKEN_BALANCE",

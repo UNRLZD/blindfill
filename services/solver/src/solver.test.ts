@@ -5,12 +5,33 @@ import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { Keypair, TransactionInstruction, TransactionMessage, VersionedTransaction } from "@solana/web3.js";
 import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from "@solana/spl-token";
-import { keccak256, parseTransaction } from "viem";
+import { encodeFunctionResult, keccak256, parseEther, parseTransaction } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { KeyPair, KeyPairSigner, actions as nearActions, buildDelegateAction, encodeDelegateAction } from "near-api-js";
 import { describe, expect, it, vi } from "vitest";
 import { DemoGuard } from "./demo-guard.js";
 import { EvmExecutor } from "./executors/evm.js";
+import {
+  BSC_MULTICALL3,
+  FOURMEME_HELPER_ABI,
+  FOURMEME_HELPER_3,
+  FOURMEME_TM2_ABI,
+  FOURMEME_MANAGER_V2,
+  PCS_V2_ROUTER,
+  PCS_V2_ROUTER_ABI,
+  PCS_V3_QUOTER_ABI,
+  PCS_V3_QUOTER_V2,
+  PCS_V3_SMART_ROUTER,
+  WBNB_ADDRESS,
+  batchGetFourMemeInfo,
+  getFourMemeTokenInfo,
+  quoteFourMemeBuy,
+  quoteFourMemeSell,
+  quotePancakeSwapBuy,
+  quotePancakeSwapSell,
+  resetFourMemeInfoCache,
+} from "./executors/fourmeme.js";
+import { getLiveNativeUsdPrice, resetNativePriceCacheForTests } from "./executors/price-cache.js";
 import { BroadcastError } from "./executors/interface.js";
 import {
   SOLANA_MAX_TX_BYTES,
@@ -605,6 +626,7 @@ describe("@unrlzd/blindfill-solver", () => {
                 { symbol: "NEAR", usd: 2.8, change24hPct: -5.5 },
                 { symbol: "BTC", usd: 48600, change24hPct: 1.5 },
                 { symbol: "ETH", usd: 1445, change24hPct: -0.8 },
+                { symbol: "BNB", usd: 620.5, change24hPct: 2.1 },
               ],
               strip: {
                 majors: [{ symbol: "SOL", usd: 60.7, change24hPct: 0.7 }],
@@ -628,13 +650,14 @@ describe("@unrlzd/blindfill-solver", () => {
       { symbol: "NEAR", priceUsd: 2.8, change24hPct: -5.5 },
       { symbol: "SOL", priceUsd: 60.7, change24hPct: 0.7 },
       { symbol: "ETH", priceUsd: 1445, change24hPct: -0.8 },
+      { symbol: "BNB", priceUsd: 620.5, change24hPct: 2.1 },
       { symbol: "BTC", priceUsd: 48600, change24hPct: 1.5 },
     ]);
 
     // Subsequent call within 30s serves from cache (including via HTTP route GET /v1/tickers)
     const t3 = await fetchSpotTickers({ fetchFn: mockFetch });
     expect(healthzCalls).toBe(1);
-    expect(t3.tickers).toHaveLength(4);
+    expect(t3.tickers).toHaveLength(5);
 
     const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: "demo-123" });
     const { server } = createSolverServer({
@@ -668,12 +691,13 @@ describe("@unrlzd/blindfill-solver", () => {
     const downFetch: typeof fetch = async () => new Response("error", { status: 503 });
     const fb = await fetchSpotTickers({
       fetchFn: downFetch,
-      getNativePriceFn: async (a) => (a === "NEAR" ? 2.79 : a === "SOL" ? 60.5 : 1440),
+      getNativePriceFn: async (a) => (a === "NEAR" ? 2.79 : a === "SOL" ? 60.5 : a === "BNB" ? 615 : 1440),
     });
     expect(fb.tickers).toEqual([
       { symbol: "NEAR", priceUsd: 2.79, change24hPct: 0 },
       { symbol: "SOL", priceUsd: 60.5, change24hPct: 0 },
       { symbol: "ETH", priceUsd: 1440, change24hPct: 0 },
+      { symbol: "BNB", priceUsd: 615, change24hPct: 0 },
     ]);
     resetMarketDataCaches();
   });
@@ -9793,6 +9817,812 @@ describe("@unrlzd/blindfill-solver", () => {
       expect(fillErr.error.toLowerCase()).not.toContain("no funds were moved");
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("encodes/decodes Four.meme Helper3 & TokenManager2 ABIs, batches Multicall3 curve info, rejects ERC-20 quotes, and routes PancakeSwap V3/V2 fallbacks", async () => {
+    resetFourMemeInfoCache();
+    const zeroAddr = "0x0000000000000000000000000000000000000000" as const;
+    const memeToken = "0x1111111111111111111111111111111111114444" as const;
+    const usdtPaired = "0x2222222222222222222222222222222222224444" as const;
+    const recipientW = "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52" as const;
+    const solverAddr = "0x9D5c87e2Ea18F5F2C7Cf509FDced53DE5536AD77" as const;
+    const seenSelectors: string[] = [];
+
+    const mockRpc = async <T>(method: string, params: unknown[]): Promise<T> => {
+      if (method !== "eth_call") throw new Error(`Unexpected method ${method}`);
+      const call = params[0] as { to: string; data: string };
+      const to = call.to.toLowerCase();
+      const selector = call.data.slice(0, 10).toLowerCase();
+      seenSelectors.push(selector);
+
+      if (to === FOURMEME_HELPER_3.toLowerCase()) {
+        // getTokenInfo (0x14f18e12 or decoded by input tail)
+        if (call.data.toLowerCase().includes(memeToken.slice(2).toLowerCase()) && call.data.length === 74) {
+          return encodeFunctionResult({
+            abi: FOURMEME_HELPER_ABI,
+            functionName: "getTokenInfo",
+            result: [2n, FOURMEME_MANAGER_V2, zeroAddr, 100n, 100n, 0n, 1n, 500n, 1000n, parseEther("12"), parseEther("24"), false],
+          }) as T;
+        }
+        // tryBuy (3 args)
+        if (call.data.length > 74 + 64) {
+          const isUsdt = call.data.toLowerCase().includes(usdtPaired.slice(2).toLowerCase());
+          return encodeFunctionResult({
+            abi: FOURMEME_HELPER_ABI,
+            functionName: "tryBuy",
+            result: [
+              FOURMEME_MANAGER_V2,
+              isUsdt ? usdtPaired : zeroAddr,
+              parseEther("2500"),
+              parseEther("0.0495"),
+              parseEther("0.0005"),
+              parseEther("0.05"),
+              0n,
+              parseEther("0.05"),
+            ],
+          }) as T;
+        }
+        // trySell (2 args)
+        return encodeFunctionResult({
+          abi: FOURMEME_HELPER_ABI,
+          functionName: "trySell",
+          result: [FOURMEME_MANAGER_V2, zeroAddr, parseEther("0.048"), parseEther("0.0005")],
+        }) as T;
+      }
+
+      if (to === FOURMEME_MANAGER_V2.toLowerCase()) {
+        return encodeFunctionResult({
+          abi: FOURMEME_TM2_ABI,
+          functionName: "_tokenInfos",
+          result: [memeToken, zeroAddr, 0n, 1000n, 1000n, parseEther("24"), 1n, 500n, parseEther("12"), 100n, 1n, 1n, 0n],
+        }) as T;
+      }
+
+      if (to === PCS_V3_QUOTER_V2.toLowerCase()) {
+        // V3 succeeds for buy & sell with strong output
+        return encodeFunctionResult({
+          abi: PCS_V3_QUOTER_ABI,
+          functionName: "quoteExactInputSingle",
+          result: [parseEther("120"), 0n, 1, 110_000n],
+        }) as T;
+      }
+
+      if (to === PCS_V2_ROUTER.toLowerCase()) {
+        return encodeFunctionResult({
+          abi: PCS_V2_ROUTER_ABI,
+          functionName: "getAmountsOut",
+          result: [parseEther("0.05"), parseEther("100")],
+        }) as T;
+      }
+
+      throw new Error(`Unexpected eth_call target ${to}`);
+    };
+
+    const info = await getFourMemeTokenInfo(memeToken, mockRpc);
+    expect(info.isFourMeme).toBe(true);
+    expect(info.isActiveCurve).toBe(true);
+    expect(info.isBnbPaired).toBe(true);
+    expect(info.bondingProgressPct).toBe(50);
+
+    const fmBuy = await quoteFourMemeBuy(memeToken, parseEther("0.05"), recipientW, 300, mockRpc);
+    expect(fmBuy.to).toBe(FOURMEME_MANAGER_V2);
+    expect(fmBuy.expectedOut).toBe(parseEther("2500"));
+    expect(fmBuy.minAmountOut).toBe((parseEther("2500") * 9700n) / 10000n);
+    expect(fmBuy.data.slice(0, 10).toLowerCase()).toBe("0x7f79f6df"); // buyTokenAMAP
+
+    await expect(quoteFourMemeBuy(usdtPaired, parseEther("0.05"), recipientW, 300, mockRpc)).rejects.toThrow(
+      /ERC-20 quote/i,
+    );
+
+    const fmSell = await quoteFourMemeSell(memeToken, parseEther("1000"), 300, mockRpc);
+    expect(fmSell.to).toBe(FOURMEME_MANAGER_V2);
+    expect(fmSell.spender).toBe(FOURMEME_MANAGER_V2);
+    expect(fmSell.expectedOutWei).toBe(parseEther("0.048"));
+    expect(fmSell.minFundsOutWei).toBe((parseEther("0.048") * 9700n) / 10000n);
+    expect(fmSell.data.slice(0, 10).toLowerCase()).toBe("0x3e11741f"); // sellToken
+
+    // PancakeSwap V3 preferred when quote >= V2, and fallback to V2 when V3 reverts
+    const pcsV3Buy = await quotePancakeSwapBuy(memeToken, parseEther("0.05"), recipientW, 300, mockRpc);
+    expect(pcsV3Buy.venue).toBe("PancakeSwap v3");
+    expect(pcsV3Buy.to).toBe(PCS_V3_SMART_ROUTER);
+
+    const pcsV3Sell = await quotePancakeSwapSell(memeToken, parseEther("1000"), solverAddr, 300, mockRpc);
+    expect(pcsV3Sell.venue).toBe("PancakeSwap v3");
+    expect(pcsV3Sell.to).toBe(PCS_V3_SMART_ROUTER);
+
+    const v2OnlyRpc = async <T>(method: string, params: unknown[]): Promise<T> => {
+      const call = params[0] as { to: string };
+      if (call.to.toLowerCase() === PCS_V3_QUOTER_V2.toLowerCase()) {
+        throw new Error("no V3 pool");
+      }
+      return mockRpc(method, params);
+    };
+    const pcsV2Buy = await quotePancakeSwapBuy(memeToken, parseEther("0.05"), recipientW, 300, v2OnlyRpc);
+    expect(pcsV2Buy.venue).toBe("PancakeSwap v2");
+    expect(pcsV2Buy.to).toBe(PCS_V2_ROUTER);
+    const pcsV2Sell = await quotePancakeSwapSell(memeToken, parseEther("1000"), solverAddr, 300, v2OnlyRpc);
+    expect(pcsV2Sell.venue).toBe("PancakeSwap v2");
+    expect(pcsV2Sell.to).toBe(PCS_V2_ROUTER);
+
+    // batchGetFourMemeInfo uses Multicall3 aggregate3 against Helper3
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      expect(String(input)).toBe("https://bsc-mc.invalid");
+      const rpcBody = JSON.parse(String(init?.body ?? "{}")) as { params: Array<{ to: string }> };
+      expect(rpcBody.params[0]?.to.toLowerCase()).toBe(BSC_MULTICALL3.toLowerCase());
+      const itemData = encodeFunctionResult({
+        abi: FOURMEME_HELPER_ABI,
+        functionName: "getTokenInfo",
+        result: [2n, FOURMEME_MANAGER_V2, zeroAddr, 100n, 100n, 0n, 1n, 800n, 1000n, parseEther("18"), parseEther("24"), false],
+      });
+      const encodedAgg = encodeFunctionResult({
+        abi: [
+          {
+            type: "function",
+            name: "aggregate3",
+            stateMutability: "view",
+            inputs: [],
+            outputs: [
+              {
+                name: "returnData",
+                type: "tuple[]",
+                components: [
+                  { name: "success", type: "bool" },
+                  { name: "returnData", type: "bytes" },
+                ],
+              },
+            ],
+          },
+        ] as const,
+        functionName: "aggregate3",
+        result: [{ success: true, returnData: itemData }],
+      });
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: encodedAgg }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const batch = await batchGetFourMemeInfo([memeToken], globalThis.fetch, "https://bsc-mc.invalid");
+      expect(batch.get(memeToken.toLowerCase())?.bondingProgressPct).toBe(75);
+    } finally {
+      globalThis.fetch = origFetch;
+      expect(seenSelectors.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("executes active Four.meme bonding-curve buys (direct TM2 + post-buy dust resilience) and 4-step sells (sweep + full-exit dust refund + skip bonus + topUpBlk guard)", async () => {
+    resetFourMemeInfoCache();
+    resetNativePriceCacheForTests();
+    const origFetch = globalThis.fetch;
+    const solverPriv = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    const wPriv = "0x4444444444444444444444444444444444444444444444444444444444444444";
+    const solverAcct = privateKeyToAccount(solverPriv);
+    const wAcct = privateKeyToAccount(wPriv);
+    const memeToken = "0x5555555555555555555555555555555555554444";
+    const zeroAddr = "0x0000000000000000000000000000000000000000";
+
+    let wTokBal = 0n;
+    let wBnbBal = 0n;
+    let solverBnbBal = parseEther("2");
+    let solverNonce = 1;
+    let dustShouldFail = false;
+    const sentBuyTos: string[] = [];
+
+    const signStep = async (step: {
+      to: string;
+      value: string;
+      data: string;
+      nonce: number;
+      gasLimit: string;
+      maxFeePerGas: string;
+      maxPriorityFeePerGas: string;
+    }) =>
+      wAcct.signTransaction({
+        type: "eip1559",
+        chainId: 56,
+        nonce: step.nonce,
+        to: step.to as `0x${string}`,
+        value: BigInt(step.value),
+        data: step.data as `0x${string}`,
+        gas: BigInt(step.gasLimit),
+        maxFeePerGas: BigInt(step.maxFeePerGas),
+        maxPriorityFeePerGas: BigInt(step.maxPriorityFeePerGas),
+      });
+
+    globalThis.fetch = (async (input, init) => {
+      const u = String(input);
+      if (u.startsWith("https://api.binance.com/api/v3/ticker/price?symbol=BNBUSDT")) {
+        return new Response(JSON.stringify({ symbol: "BNBUSDT", price: "500.00" }), { status: 200 });
+      }
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: unknown[] };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+
+      if (rpc.method === "eth_call") {
+        const call = rpc.params[0] as { to: string; data: string };
+        const to = call.to.toLowerCase();
+        if (to === memeToken.toLowerCase()) {
+          // allowance() returns 0x0, balanceOf() returns wTokBal
+          if (call.data.toLowerCase().startsWith("0xdd62ed3e")) {
+            return ok(`0x${0n.toString(16).padStart(64, "0")}`);
+          }
+          return ok(`0x${wTokBal.toString(16).padStart(64, "0")}`);
+        }
+        if (to === FOURMEME_HELPER_3.toLowerCase()) {
+          if (call.data.length === 74) {
+            return ok(
+              encodeFunctionResult({
+                abi: FOURMEME_HELPER_ABI,
+                functionName: "getTokenInfo",
+                result: [2n, FOURMEME_MANAGER_V2, zeroAddr, 100n, 100n, 0n, 1n, 500n, 1000n, parseEther("10"), parseEther("24"), false],
+              }),
+            );
+          }
+          if (call.data.length > 138) {
+            return ok(
+              encodeFunctionResult({
+                abi: FOURMEME_HELPER_ABI,
+                functionName: "tryBuy",
+                result: [FOURMEME_MANAGER_V2, zeroAddr, parseEther("500"), parseEther("0.049"), parseEther("0.001"), parseEther("0.05"), 0n, parseEther("0.05")],
+              }),
+            );
+          }
+          return ok(
+            encodeFunctionResult({
+              abi: FOURMEME_HELPER_ABI,
+              functionName: "trySell",
+              result: [FOURMEME_MANAGER_V2, zeroAddr, parseEther("0.048"), parseEther("0.0005")],
+            }),
+          );
+        }
+        if (to === FOURMEME_MANAGER_V2.toLowerCase()) {
+          return ok(
+            encodeFunctionResult({
+              abi: FOURMEME_TM2_ABI,
+              functionName: "_tokenInfos",
+              result: [memeToken, zeroAddr, 0n, 1000n, 1000n, parseEther("24"), 1n, 500n, parseEther("10"), 100n, 1n, 1n, 0n],
+            }),
+          );
+        }
+      }
+
+      if (rpc.method === "eth_getBlockByNumber") {
+        // Live BSC behavior: baseFeePerGas == 0x0!
+        return ok({ baseFeePerGas: "0x0" });
+      }
+      if (rpc.method === "eth_gasPrice") return ok("0x1");
+      if (rpc.method === "eth_maxPriorityFeePerGas") return ok("0x1");
+      if (rpc.method === "eth_estimateGas") return ok("0x30d40");
+      if (rpc.method === "eth_getTransactionCount") {
+        const who = String(rpc.params[0]).toLowerCase();
+        return ok(`0x${(who === solverAcct.address.toLowerCase() ? solverNonce : 0).toString(16)}`);
+      }
+      if (rpc.method === "eth_getBalance") {
+        const who = String(rpc.params[0]).toLowerCase();
+        return ok(`0x${(who === wAcct.address.toLowerCase() ? wBnbBal : solverBnbBal).toString(16)}`);
+      }
+      if (rpc.method === "eth_sendRawTransaction") {
+        const raw = String(rpc.params[0]) as `0x${string}`;
+        const parsed = parseTransaction(raw);
+        const toLower = (parsed.to ?? "").toLowerCase();
+        if (toLower === FOURMEME_MANAGER_V2.toLowerCase() && (parsed.value ?? 0n) > 0n) {
+          // Buy tx! Direct to TM2 (NOT Multicall3!)
+          sentBuyTos.push(toLower);
+          solverNonce += 1;
+          wTokBal += parseEther("500");
+          return ok(keccak256(raw));
+        }
+        if (toLower === wAcct.address.toLowerCase()) {
+          if (dustShouldFail) {
+            return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "execution reverted: dust blocked" } }), {
+              status: 200,
+            });
+          }
+          solverNonce += 1;
+          wBnbBal += parsed.value ?? 0n;
+          solverBnbBal -= parsed.value ?? 0n;
+          return ok(keccak256(raw));
+        }
+        if (toLower === FOURMEME_MANAGER_V2.toLowerCase()) {
+          // sellToken: test unrelated concurrent 10 BNB float delivery on full exit + exact/half/min curve outcomes
+          const outWei =
+            sellCurveOutcome === "min"
+              ? parseEther("0.04656")
+              : sellCurveOutcome === "half"
+                ? parseEther("0.04656") + parseEther("0.0009")
+                : parseEther("0.048");
+          wBnbBal += outWei;
+          if (simulateUnrelatedFloatInflow) solverBnbBal += parseEther("10");
+          return ok(keccak256(raw));
+        }
+        if (toLower === solverAcct.address.toLowerCase()) {
+          const val = parsed.value ?? 0n;
+          wBnbBal -= val;
+          solverBnbBal += val;
+          return ok(keccak256(raw));
+        }
+        // approve tx
+        return ok(keccak256(raw));
+      }
+      if (rpc.method === "eth_getTransactionReceipt") {
+        return ok({ status: "0x1", blockNumber: "0x50" }); // same block tests topUpBlk === minBlk fallback too!
+      }
+      throw new Error(`Unexpected BNB RPC: ${rpc.method}`);
+    }) as typeof fetch;
+
+    let sellCurveOutcome: "full" | "half" | "min" = "full";
+    let simulateUnrelatedFloatInflow = false;
+    try {
+      const bnbExec = new EvmExecutor({
+        chain: "bnb",
+        chainId: 56,
+        privateKeyHex: solverPriv,
+        rpcs: ["https://bsc-a.invalid", "https://bsc-b.invalid"],
+        dustWei: 350_000_000_000_000n,
+      });
+
+      // 1) Active Four.meme buy -> direct TM2 (NOT Multicall3) + gas dust transfer
+      const buyQ = await bnbExec.quoteBuy(memeToken, 25, 300, 0);
+      expect((buyQ.rawContext as { routeKind: string }).routeKind).toBe("fourmeme");
+      const buyRes = await bnbExec.executeBuy(buyQ, wAcct.address);
+      expect(sentBuyTos).toEqual([FOURMEME_MANAGER_V2.toLowerCase()]);
+      expect(sentBuyTos[0]).not.toBe(BSC_MULTICALL3.toLowerCase());
+      expect(buyRes.deliveredAmount).toBe(parseEther("500").toString());
+      expect(buyRes.gasDustWei).toBe("350000000000000");
+      expect(buyRes.additionalTxHashes).toHaveLength(1);
+      expect(buyRes.explorerUrl).toContain("https://bscscan.com/tx/");
+
+      // 1b) Post-buy dust transfer failure MUST NOT fail a confirmed token buy!
+      dustShouldFail = true;
+      const buyResNoDust = await bnbExec.executeBuy(buyQ, wAcct.address);
+      expect(buyResNoDust.deliveredAmount).toBe(parseEther("500").toString());
+      expect(buyResNoDust.gasDustWei).toBe("0");
+      expect(buyResNoDust.additionalTxHashes).toBeUndefined();
+      dustShouldFail = false;
+
+      // 2) Full-exit with 50 BNB external deposit + unrelated 10 BNB float inflow:
+      //    reclaim MUST be capped at dustWei (0.00035 BNB) & proceeds MUST ignore unrelated 10 BNB inflow!
+      wBnbBal = parseEther("50");
+      wTokBal = parseEther("500");
+      simulateUnrelatedFloatInflow = true;
+      const prepFull = await bnbExec.prepareSell({
+        quoteId: "fm_sell_full",
+        tokenAddress: memeToken,
+        amountIn: parseEther("500").toString(),
+        walletAddressW: wAcct.address,
+        slippageBps: 300,
+      });
+      if (prepFull.signingPayload.kind !== "evm-steps") throw new Error("expected evm-steps");
+      expect(prepFull.signingPayload.chainId).toBe(56);
+      // Verify 0.05 gwei floor even when RPC returns 1 wei (0x1) & baseFee == 0x0
+      expect(BigInt(prepFull.signingPayload.steps[0]!.maxFeePerGas)).toBeGreaterThanOrEqual(50_000_000n);
+      // 5 steps: approve -> sell -> sweep (minOut + capped dust) -> sweep-bonus (half 1) -> sweep-bonus (half 2)
+      expect(prepFull.signingPayload.steps.map((s) => s.stepId)).toEqual([
+        "approve",
+        "sell",
+        "sweep",
+        "sweep-bonus",
+        "sweep-bonus",
+      ]);
+      // Sweep MUST cap dust reclaim at dustWei (350e12), NOT 50 BNB!
+      expect(BigInt(prepFull.signingPayload.steps[2]!.value)).toBe(
+        BigInt(prepFull.minAmountOut) + 350_000_000_000_000n,
+      );
+
+      const signedFull = await Promise.all(prepFull.signingPayload.steps.map(signStep));
+      const fullRes = await bnbExec.submitSell({
+        quoteId: "fm_sell_full",
+        chain: "bnb",
+        walletAddressW: wAcct.address,
+        userFarId: "a".repeat(64),
+        signedPayload: { kind: "evm-steps", signedTxsHex: signedFull },
+      });
+      expect(fullRes.additionalTxHashes).toHaveLength(4);
+      // Proceeds strictly equal curve out + capped 0.00035 BNB dust (NEVER 50 BNB or unrelated 10 BNB inflow!)
+      expect(BigInt(fullRes.proceedsNative)).toBe(parseEther("0.048") + 350_000_000_000_000n);
+      simulateUnrelatedFloatInflow = false;
+
+      // 2b) Modest slippage leaves ~55% of bonus: executes sweep-bonus #1 (half) and cleanly skips #2!
+      sellCurveOutcome = "half";
+      wBnbBal = parseEther("0.00035");
+      const prepHalf = await bnbExec.prepareSell({
+        quoteId: "fm_sell_half",
+        tokenAddress: memeToken,
+        amountIn: parseEther("100").toString(), // partial exit
+        walletAddressW: wAcct.address,
+        slippageBps: 300,
+      });
+      if (prepHalf.signingPayload.kind !== "evm-steps") throw new Error("expected evm-steps");
+      const signedHalf = await Promise.all(prepHalf.signingPayload.steps.map(signStep));
+      const halfRes = await bnbExec.submitSell({
+        quoteId: "fm_sell_half",
+        chain: "bnb",
+        walletAddressW: wAcct.address,
+        userFarId: "a".repeat(64),
+        signedPayload: { kind: "evm-steps", signedTxsHex: signedHalf },
+      });
+      // approve (already approved -> wait: allowance mock returns 0 -> approve + sell + sweep + 1 bonus = 4 txs -> additionalTxHashes 3!)
+      expect(halfRes.additionalTxHashes).toHaveLength(3);
+      expect(BigInt(halfRes.proceedsNative)).toBe(parseEther("0.04656") + parseEther("0.00072"));
+
+      // 3) Slippage drops curve proceeds down to minOutWei + solver tops up W on-chain in SAME block as sweep -> skips both sweep-bonus & avoids double-deduction!
+      sellCurveOutcome = "min";
+      wBnbBal = 1_000n; // nearly empty so Solver tops up W (testing <= 0.0015 BNB cap AND topUpBlk === minBlk fallback!)
+      const prepSlipped = await bnbExec.prepareSell({
+        quoteId: "fm_sell_slip",
+        tokenAddress: memeToken,
+        amountIn: parseEther("250").toString(), // partial exit
+        walletAddressW: wAcct.address,
+        slippageBps: 300,
+      });
+      if (prepSlipped.signingPayload.kind !== "evm-steps") throw new Error("expected evm-steps");
+      const signedSlipped = await Promise.all(prepSlipped.signingPayload.steps.map(signStep));
+      const slippedRes = await bnbExec.submitSell({
+        quoteId: "fm_sell_slip",
+        chain: "bnb",
+        walletAddressW: wAcct.address,
+        userFarId: "a".repeat(64),
+        signedPayload: { kind: "evm-steps", signedTxsHex: signedSlipped },
+      });
+      // Both sweep-bonus steps skipped -> only [approve, sell, sweep] broadcast (additionalTxHashes length = 2)!
+      expect(slippedRes.additionalTxHashes).toHaveLength(2);
+      expect(BigInt(slippedRes.proceedsNative)).toBeGreaterThan(0n);
+      expect(BigInt(slippedRes.proceedsNative)).toBeLessThanOrEqual(parseEther("0.04656"));
+    } finally {
+      globalThis.fetch = origFetch;
+      resetNativePriceCacheForTests();
+    }
+  });
+
+  it("handles graduated BEP-20 PancakeSwap fallback when Relay 400s, separates BNB vs L2 MAX_GAS_TOPUP_WEI caps, and tests BNB oracle + Codex 56 + Four.meme catalog/insights", async () => {
+    resetFourMemeInfoCache();
+    resetNativePriceCacheForTests();
+    resetTokenCatalogCaches();
+    resetMarketDataCaches();
+    resetInsightsCaches();
+    resetCodexCaches();
+    const origFetch = globalThis.fetch;
+    const solverPriv = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    const wPriv = "0x4444444444444444444444444444444444444444444444444444444444444444";
+    const solverAcct = privateKeyToAccount(solverPriv);
+    const wAcct = privateKeyToAccount(wPriv);
+    const cakeAddr = "0x0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82";
+    const curveAddr = "0x7777777777777777777777777777777777774444";
+    const seenCodexBodies: string[] = [];
+    const zeroAddr = "0x0000000000000000000000000000000000000000";
+
+    globalThis.fetch = (async (input, init) => {
+      const u = String(input);
+      if (u.startsWith("https://api.binance.com/api/v3/ticker/price?symbol=BNBUSDT") || u.startsWith("https://api.coingecko.com/api/v3/simple/price")) {
+        return new Response("down", { status: 503 });
+      }
+      if (u === "https://1click.chaindefuser.com/v0/tokens") {
+        return new Response(
+          JSON.stringify([
+            { assetId: "nep141:bnb.omdep.near", price: 500 },
+            { assetId: "nep141:base.omft.near", price: 2500 },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (u === "https://api.relay.link/quote/v3") {
+        return new Response(JSON.stringify({ message: "No routes found" }), { status: 400 });
+      }
+      if (u === "https://graph.codex.io/graphql") {
+        const body = String(init?.body ?? "");
+        seenCodexBodies.push(body);
+        if (body.includes("getTokenEvents")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                getTokenEvents: {
+                  items: [
+                    {
+                      transactionHash: `0x${"12".repeat(32)}`,
+                      timestamp: Math.floor(Date.now() / 1000) - 5,
+                      eventDisplayType: "Buy",
+                      quoteToken: "token0",
+                      token0Address: cakeAddr,
+                      token0SwapValueUsd: "25.5",
+                      maker: wAcct.address,
+                      data: { amountNonLiquidityToken: "100", priceUsdTotal: "25.5" },
+                    },
+                  ],
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: { getBars: { t: [1700000000], o: [1.5], h: [1.6], l: [1.4], c: [1.55], v: [5000] } },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/networks/bsc/dexes/four-meme/pools")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                attributes: {
+                  address: "0xfourmemepool1",
+                  base_token_price_usd: "0.0025",
+                  fdv_usd: "2500000",
+                  market_cap_usd: "2500000",
+                  reserve_in_usd: "45000",
+                  price_change_percentage: { m5: "3.2", h24: "42.0" },
+                  volume_usd: { h24: "180000" },
+                },
+                relationships: {
+                  base_token: { data: { id: `bsc_${curveAddr.toLowerCase()}` } },
+                  quote_token: { data: { id: "bsc_0x0000000000000000000000000000000000000000" } },
+                  dex: { data: { id: "four-meme" } },
+                },
+              },
+              {
+                attributes: {
+                  address: "0xfourmeme_usdt_pair",
+                  base_token_price_usd: "0.005",
+                  volume_usd: { h24: "50000" },
+                },
+                relationships: {
+                  base_token: { data: { id: "bsc_0x9999999999999999999999999999999999999999" } },
+                  quote_token: { data: { id: "bsc_0x55d398326f99059ff775485246999027b3197955" } },
+                  dex: { data: { id: "four-meme" } },
+                },
+              },
+            ],
+            included: [
+              {
+                id: `bsc_${curveAddr.toLowerCase()}`,
+                attributes: { address: curveAddr, symbol: "FOURTEST", name: "Four Test", decimals: 18 },
+              },
+              {
+                id: "bsc_0x9999999999999999999999999999999999999999",
+                attributes: { address: "0x9999999999999999999999999999999999999999", symbol: "USDTONLY", name: "USDT Only", decimals: 18 },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/networks/bsc/tokens/")) {
+        return new Response(
+          JSON.stringify({
+            data: { attributes: { symbol: "FOURTEST", name: "Four Test", price_usd: "0.0025", fdv_usd: "2500000", market_cap_usd: "2500000" } },
+            included: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/networks/bsc/") || u.includes("api.dexscreener.com")) {
+        return new Response(JSON.stringify({ data: [], pairs: [] }), { status: 200 });
+      }
+      if (u.includes("api.geckoterminal.com/") || u.includes("jup.ag") || u.includes("api.unrealized.trade")) {
+        return new Response(JSON.stringify({ data: [], tokens: [] }), { status: 200 });
+      }
+
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: unknown[] };
+      const ok = (result: unknown) => new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), { status: 200 });
+      if (rpc.method === "eth_call") {
+        const call = rpc.params[0] as { to: string; data: string };
+        const to = call.to.toLowerCase();
+        if (to === BSC_MULTICALL3.toLowerCase()) {
+          const itemData = encodeFunctionResult({
+            abi: FOURMEME_HELPER_ABI,
+            functionName: "getTokenInfo",
+            result: [2n, FOURMEME_MANAGER_V2, zeroAddr, 100n, 100n, 0n, 1n, 800n, 1000n, parseEther("15"), parseEther("24"), false],
+          });
+          const agg = encodeFunctionResult({
+            abi: [
+              {
+                type: "function",
+                name: "aggregate3",
+                stateMutability: "view",
+                inputs: [],
+                outputs: [
+                  {
+                    name: "returnData",
+                    type: "tuple[]",
+                    components: [
+                      { name: "success", type: "bool" },
+                      { name: "returnData", type: "bytes" },
+                    ],
+                  },
+                ],
+              },
+            ] as const,
+            functionName: "aggregate3",
+            result: [{ success: true, returnData: itemData }],
+          });
+          return ok(agg);
+        }
+        if (to === FOURMEME_HELPER_3.toLowerCase()) {
+          // CAKE has version === 0 (non-Four.meme); curveAddr is active Four.meme
+          const isCurve = call.data.toLowerCase().includes(curveAddr.slice(2).toLowerCase());
+          return ok(
+            encodeFunctionResult({
+              abi: FOURMEME_HELPER_ABI,
+              functionName: "getTokenInfo",
+              result: isCurve
+                ? [2n, FOURMEME_MANAGER_V2, zeroAddr, 100n, 100n, 0n, 1n, 800n, 1000n, parseEther("15"), parseEther("24"), false]
+                : [0n, zeroAddr, zeroAddr, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, false],
+            }),
+          );
+        }
+        if (to === FOURMEME_MANAGER_V2.toLowerCase()) {
+          return ok(
+            encodeFunctionResult({
+              abi: FOURMEME_TM2_ABI,
+              functionName: "_tokenInfos",
+              result: [curveAddr, zeroAddr, 0n, 1000n, 1000n, parseEther("24"), 1n, 500n, parseEther("15"), 100n, 1n, 1n, 0n],
+            }),
+          );
+        }
+        if (to === PCS_V3_QUOTER_V2.toLowerCase()) {
+          return ok(encodeFunctionResult({ abi: PCS_V3_QUOTER_ABI, functionName: "quoteExactInputSingle", result: [parseEther("10"), 0n, 1, 90_000n] }));
+        }
+        if (to === PCS_V2_ROUTER.toLowerCase()) {
+          return ok(encodeFunctionResult({ abi: PCS_V2_ROUTER_ABI, functionName: "getAmountsOut", result: [parseEther("0.05"), parseEther("9")] }));
+        }
+        if (to === cakeAddr.toLowerCase()) {
+          return ok(`0x${(call.data.toLowerCase().startsWith("0xdd62ed3e") ? 0n : parseEther("10")).toString(16).padStart(64, "0")}`);
+        }
+      }
+      if (rpc.method === "eth_getBlockByNumber") return ok({ baseFeePerGas: "0x0" });
+      if (rpc.method === "eth_gasPrice") return ok(`0x${(1_000_000_000n).toString(16)}`); // 1 gwei for top-up cap test
+      if (rpc.method === "eth_maxPriorityFeePerGas") return ok(`0x${(1_000_000_000n).toString(16)}`);
+      if (rpc.method === "eth_estimateGas") return ok("0x3d090"); // 250_000 gas -> ~0.001 BNB 2-step top-up (<=0.0015 BNB cap) vs ~0.00049 ETH 1-step Base (>0.00025 ETH cap!)
+      if (rpc.method === "eth_getTransactionCount") return ok("0x0");
+      if (rpc.method === "eth_getBalance") return ok("0x0");
+      if (rpc.method === "eth_sendRawTransaction") {
+        const raw = String(rpc.params[0]) as `0x${string}`;
+        return ok(keccak256(raw));
+      }
+      if (rpc.method === "eth_getTransactionReceipt") return ok({ status: "0x1", blockNumber: "0x60" });
+      throw new Error(`Unexpected RPC: ${rpc.method}`);
+    }) as typeof fetch;
+
+    try {
+      // 1) 1Click fallback works when Binance BNBUSDT fails
+      const bnbUsd = await getLiveNativeUsdPrice("BNB");
+      expect(bnbUsd).toBe(500);
+
+      // 2) Graduated BEP-20 automatically falls back from Relay 400 to PancakeSwap V3
+      const bnbExec = new EvmExecutor({
+        chain: "bnb",
+        chainId: 56,
+        privateKeyHex: solverPriv,
+        rpcs: ["https://bsc-a.invalid", "https://bsc-b.invalid"],
+        dustWei: 350_000_000_000_000n,
+      });
+      const cakeQuote = await bnbExec.quoteBuy(cakeAddr, 25, 300, 0);
+      expect((cakeQuote.rawContext as { routeKind: string }).routeKind).toBe("pancakeswap");
+      expect(cakeQuote.expectedOut).toBe(parseEther("10").toString());
+
+      // 3) BNB allows >0.00025 BNB top-up (up to 0.0015 BNB), while Base/Robinhood reject >0.00025 ETH!
+      const bnbPrep = await bnbExec.prepareSell({
+        quoteId: "bnb_high_gas_ok",
+        tokenAddress: cakeAddr,
+        amountIn: parseEther("5").toString(),
+        walletAddressW: wAcct.address,
+        slippageBps: 300,
+      });
+      if (bnbPrep.signingPayload.kind !== "evm-steps") throw new Error("expected evm-steps");
+      const signedBnbHighGas = await Promise.all(
+        bnbPrep.signingPayload.steps.map((s) =>
+          wAcct.signTransaction({
+            type: "eip1559",
+            chainId: 56,
+            nonce: s.nonce,
+            to: s.to as `0x${string}`,
+            value: BigInt(s.value),
+            data: s.data as `0x${string}`,
+            gas: BigInt(s.gasLimit),
+            maxFeePerGas: BigInt(s.maxFeePerGas),
+            maxPriorityFeePerGas: BigInt(s.maxPriorityFeePerGas),
+          }),
+        ),
+      );
+      // Fails at post-sell delta check against mock Solver balance 0, NOT at top-up safety cap!
+      await expect(
+        bnbExec.submitSell({
+          quoteId: "bnb_high_gas_ok",
+          chain: "bnb",
+          walletAddressW: wAcct.address,
+          userFarId: "a".repeat(64),
+          signedPayload: { kind: "evm-steps", signedTxsHex: signedBnbHighGas },
+        }),
+      ).rejects.toThrow(/below minOut/i);
+
+      const baseExec = new EvmExecutor({
+        chain: "base",
+        chainId: 8453,
+        privateKeyHex: solverPriv,
+        rpcs: ["https://base-a.invalid", "https://base-b.invalid"],
+        dustWei: 22_000_000_000_000n,
+      });
+      // Give Base relay a valid mock by calling prepareSell against a Base mock fetch
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = (async (input, init) => {
+        if (String(input) === "https://api.relay.link/quote/v3") {
+          return new Response(
+            JSON.stringify({
+              steps: [{ id: "swap", data: { to: PCS_V3_SMART_ROUTER, value: "0", data: "0xdeadbeef", gas: "500000" } }],
+              details: { currencyOut: { amount: parseEther("0.1").toString(), minimumAmount: parseEther("0.09").toString() } },
+            }),
+            { status: 200 },
+          );
+        }
+        return prevFetch(input, init);
+      }) as typeof fetch;
+      const basePrep = await baseExec.prepareSell({
+        quoteId: "base_cap_check",
+        tokenAddress: cakeAddr,
+        amountIn: parseEther("5").toString(),
+        walletAddressW: wAcct.address,
+        slippageBps: 300,
+      });
+      if (basePrep.signingPayload.kind !== "evm-steps") throw new Error("expected evm-steps");
+      const signedBaseCap = await Promise.all(
+        basePrep.signingPayload.steps.map((s) =>
+          wAcct.signTransaction({
+            type: "eip1559",
+            chainId: 8453,
+            nonce: s.nonce,
+            to: s.to as `0x${string}`,
+            value: BigInt(s.value),
+            data: s.data as `0x${string}`,
+            gas: BigInt(s.gasLimit),
+            maxFeePerGas: BigInt(s.maxFeePerGas),
+            maxPriorityFeePerGas: BigInt(s.maxPriorityFeePerGas),
+          }),
+        ),
+      );
+      await expect(
+        baseExec.submitSell({
+          quoteId: "base_cap_check",
+          chain: "base",
+          walletAddressW: wAcct.address,
+          userFarId: "a".repeat(64),
+          signedPayload: { kind: "evm-steps", signedTxsHex: signedBaseCap },
+        }),
+      ).rejects.toThrow(/exceeds safety cap \(250000000000000 wei\)/i);
+      globalThis.fetch = prevFetch;
+
+      // 4) Codex networkId 56 for bnb candles + trades
+      const codexBars = await fetchCodexCandles("bnb", cakeAddr, "5m", { codexApiKey: "test-key" });
+      const codexTrades = await fetchCodexTokenTrades("bnb", cakeAddr, 2.5, { codexApiKey: "test-key" });
+      expect(codexBars).toHaveLength(1);
+      expect(codexTrades).toHaveLength(1);
+      expect(codexTrades?.[0]?.txUrl).toContain("https://bscscan.com/tx/");
+      expect(seenCodexBodies.every((b) => b.includes(":56") || b.includes("\"networkId\":56"))).toBe(true);
+
+      // 5) Curated CAKE + Four.meme catalog & active bonding-curve insights
+      const catalog = await getLiveTokenCatalog(undefined, globalThis.fetch);
+      const bnbCuratedCake = catalog.find((t) => t.chain === "bnb" && t.symbol === "CAKE");
+      const fourTrending = catalog.find((t) => t.chain === "bnb" && t.address.toLowerCase() === curveAddr.toLowerCase());
+      expect(bnbCuratedCake?.decimals).toBe(18);
+      expect(fourTrending?.venue).toBe("Four.meme");
+      expect(fourTrending?.bondingProgressPct).toBe(62.5);
+      expect(catalog.find((t) => t.symbol === "USDTONLY")).toBeUndefined();
+
+      const insights = await fetchTokenInsights(fourTrending!, { fetchFn: globalThis.fetch });
+      expect(insights.chain).toBe("bnb");
+      expect(insights.socials.explorerUrl).toBe(`https://bscscan.com/token/${curveAddr.toLowerCase()}`);
+      expect(insights.security.checks.some((s) => s.label === "Four.meme Bonding Curve" && s.detail.includes("62.5% bonded"))).toBe(true);
+
+      // 6) Verify Solver address + FloatLedger + validation helpers handle "bnb"
+      expect(solverAcct.address.startsWith("0x")).toBe(true);
+      expect(validateChainTokenAddress("bnb", WBNB_ADDRESS)).toBe(WBNB_ADDRESS);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetFourMemeInfoCache();
+      resetNativePriceCacheForTests();
+      resetTokenCatalogCaches();
+      resetMarketDataCaches();
+      resetInsightsCaches();
+      resetCodexCaches();
     }
   });
 });

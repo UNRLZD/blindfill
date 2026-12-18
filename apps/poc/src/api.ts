@@ -789,6 +789,7 @@ const DEXSCREENER_CHAIN_ID: Record<ChainId, string> = {
   base: "base",
   robinhood: "robinhood",
   near: "near",
+  bnb: "bsc",
 };
 
 function createTimedFetchSignal(
@@ -1356,14 +1357,47 @@ export async function executePrivateSell(params: {
     );
     signedPayload = { kind: "near-delegate", ...da };
   } else {
+    if (
+      position.solverChainAddress &&
+      (!prep.solverChainAddress ||
+        prep.solverChainAddress.toLowerCase() !== position.solverChainAddress.toLowerCase())
+    ) {
+      throw new Error(
+        `Refusing EVM sell with solverChainAddress "${prep.solverChainAddress}" != attested position solver "${position.solverChainAddress}"`,
+      );
+    }
     const { chainId, steps: evmSteps } = prep.signingPayload;
-    const expectedChainId = position.chain === "base" ? 8453 : 4663;
-    if (chainId !== expectedChainId || evmSteps.length === 0 || evmSteps.length > 3) {
+    const expectedChainId = position.chain === "base" ? 8453 : position.chain === "bnb" ? 56 : 4663;
+    const maxSteps = position.chain === "bnb" ? 5 : 3;
+    if (chainId !== expectedChainId || evmSteps.length === 0 || evmSteps.length > maxSteps) {
       throw new Error(`Refusing EVM sell with unexpected chainId ${chainId} or step count ${evmSteps.length}`);
     }
+    const allowedBnbRouters = new Set([
+      "0x5567954cd026cebfe486062cb75848e0f1c12e58",
+      "0xf5042e6ffac5a625d4e7848e0b01373d8eb9e222",
+      "0x5c952063c7fc8610ffdb798152d69f0b9550762b",
+      "0x10ed43c718714eb63d5aa57b78b54704e256024e",
+      "0x13f4ea83d0bd40e75c8222255bc855a974568dd4",
+    ]);
+    const maxStepValueWei = position.chain === "bnb" ? 5_000_000_000_000_000_000n : 100_000_000_000_000n;
+    const solverSweepTo = position.chain === "bnb" ? prep.solverChainAddress?.trim().toLowerCase() : undefined;
     for (const s of evmSteps) {
-      if (BigInt(s.value) > 100_000_000_000_000n) {
-        throw new Error(`Refusing EVM sell step with unexpectedly large ETH value ${s.value}`);
+      const val = BigInt(s.value);
+      const targetLower = s.to.trim().toLowerCase();
+      const dataLower = (s.data ?? "0x").toLowerCase();
+      if (val > 0n) {
+        if (solverSweepTo && (s.stepId === "sweep" || s.stepId === "sweep-bonus")) {
+          if (targetLower !== solverSweepTo || (dataLower !== "0x" && dataLower !== "") || val > maxStepValueWei) {
+            throw new Error(`Refusing unverified BNB sweep step to ${s.to}`);
+          }
+          continue;
+        }
+        if (val > 100_000_000_000_000n) {
+          throw new Error(`Refusing EVM sell step with unexpectedly large ETH value ${s.value}`);
+        }
+      }
+      if (position.chain === "bnb" && targetLower !== position.tokenAddress.toLowerCase() && !allowedBnbRouters.has(targetLower)) {
+        throw new Error(`Refusing BNB sell step targeting unallowlisted contract ${s.to}`);
       }
     }
     signedPayload = {

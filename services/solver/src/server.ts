@@ -4,6 +4,7 @@ import { gzipSync } from "node:zlib";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { PublicKey } from "@solana/web3.js";
 import {
+  SUPPORTED_CHAINS,
   b58Decode,
   encodePayloadBytes,
   verifyTransferIntentPayload,
@@ -95,7 +96,7 @@ export function validateChainTokenAddress(chain: ChainId, rawAddress: unknown): 
     }
     return addr;
   }
-  if (chain === "base" || chain === "robinhood") {
+  if (chain === "base" || chain === "robinhood" || chain === "bnb") {
     if (!EVM_ADDR_RE.test(addr)) {
       throw new Error(`Invalid ${chain} ERC-20 token address: ${addr}`);
     }
@@ -396,7 +397,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
   }
 
   async function refreshFloats(): Promise<void> {
-    for (const chain of ["near", "solana", "base", "robinhood"] as const) {
+    for (const chain of SUPPORTED_CHAINS) {
       const ex = executors[chain];
       if (!ex) continue;
       try {
@@ -406,6 +407,14 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         logEvent(40, "float refresh failed", { chain, err: (e as Error).message });
       }
     }
+  }
+
+  function buildChainAddresses(): Record<ChainId, string> {
+    const out = {} as Record<ChainId, string>;
+    for (const chain of SUPPORTED_CHAINS) {
+      out[chain] = executors[chain]?.getSolverAddress() ?? "";
+    }
+    return out;
   }
 
   function resolveCors(req: IncomingMessage): string | undefined {
@@ -430,12 +439,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
 
     try {
       if (req.method === "GET" && path === "/healthz") {
-        const chainAddrs = {
-          near: executors.near?.getSolverAddress() ?? "",
-          solana: executors.solana?.getSolverAddress() ?? "",
-          base: executors.base?.getSolverAddress() ?? "",
-          robinhood: executors.robinhood?.getSolverAddress() ?? "",
-        };
+        const chainAddrs = buildChainAddresses();
         sendJson(
           res,
           200,
@@ -455,12 +459,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       }
 
       if (req.method === "GET" && path === "/v1/attestation") {
-        const chainAddrs = {
-          near: executors.near?.getSolverAddress() ?? "",
-          solana: executors.solana?.getSolverAddress() ?? "",
-          base: executors.base?.getSolverAddress() ?? "",
-          robinhood: executors.robinhood?.getSolverAddress() ?? "",
-        };
+        const chainAddrs = buildChainAddresses();
         try {
           const report = await attestationProvider.getAttestation({
             solverFarId: settlement.getSolverFarId(),
@@ -662,6 +661,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           relayApiKey: deps.relayApiKey,
           hoodAddr: executors.robinhood?.getSolverAddress() ?? "0x9D5c87e2Ea18F5F2C7Cf509FDced53DE5536AD77",
           baseAddr: executors.base?.getSolverAddress() ?? "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
+          bnbAddr: executors.bnb?.getSolverAddress() ?? executors.base?.getSolverAddress() ?? "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
           solAddr: executors.solana?.getSolverAddress() ?? "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
           nearId: executors.near?.getSolverAddress() ?? "87ea8fb0343f98d7ef9bd08bcd4e241c8b15821b46a91788b24c5f3ea12a6b6c",
         });
@@ -860,6 +860,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           solana: config.solRpcs[0],
           base: config.baseRpcs[0],
           robinhood: config.hoodRpcs[0],
+          bnb: config.bnbRpcs[0],
         };
         const target = rpcMap[chain];
         if (!target) {

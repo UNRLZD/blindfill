@@ -1,8 +1,8 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { ChainId } from "@unrlzd/blindfill";
+import { SUPPORTED_CHAINS, type ChainId } from "@unrlzd/blindfill";
 import { CHAIN_DEFAULTS, type RebalanceConfig } from "../config.js";
-import { getLiveNativeUsdPrice } from "../executors/price-cache.js";
+import { getLiveNativeUsdPrice, type NativeAsset } from "../executors/price-cache.js";
 import { atomicWriteJson, readJsonSafe, type AsyncKeyedMutex } from "../fs-atomic.js";
 import type { FloatLedger } from "../ledger/float-ledger.js";
 import {
@@ -13,7 +13,7 @@ import {
   type RebalanceToChainResult,
 } from "../settlement/oneclick-far.js";
 
-const ALL_CHAINS: readonly ChainId[] = ["near", "solana", "base", "robinhood"];
+const ALL_CHAINS: readonly ChainId[] = SUPPORTED_CHAINS;
 const MAX_EVENTS = 10;
 const EXTENDED_FLOAT_UNCHANGED_COOLDOWN_MS = 15 * 60_000;
 
@@ -69,7 +69,7 @@ export interface AutoRebalancerOptions {
   readonly isPaused: () => boolean;
   readonly journalDir?: string;
   readonly jupiterApiKey?: string;
-  readonly getNativeUsdPrice?: (symbol: "NEAR" | "SOL" | "ETH") => Promise<number>;
+  readonly getNativeUsdPrice?: (symbol: NativeAsset) => Promise<number>;
   readonly chainMutex?: AsyncKeyedMutex;
   readonly now?: () => number;
   readonly log?: (level: number, msg: string, fields?: Record<string, unknown>) => void;
@@ -154,7 +154,7 @@ export class AutoRebalancer {
   private readonly ledger: FloatLedger;
   private readonly executors: Partial<Record<ChainId, RebalanceExecutor>>;
   private readonly isPaused: () => boolean;
-  private readonly getNativeUsdPrice: (symbol: "NEAR" | "SOL" | "ETH") => Promise<number>;
+  private readonly getNativeUsdPrice: (symbol: NativeAsset) => Promise<number>;
   private readonly chainMutex?: AsyncKeyedMutex;
   private readonly now: () => number;
   private readonly log: (level: number, msg: string, fields?: Record<string, unknown>) => void;
@@ -548,7 +548,7 @@ export class AutoRebalancer {
     }
 
     const defaults = CHAIN_DEFAULTS[chain];
-    const nativeSymbol = defaults.nativeSymbol as "NEAR" | "SOL" | "ETH";
+    const nativeSymbol = defaults.nativeSymbol as NativeAsset;
     let nativeUsdPrice: number;
     try {
       nativeUsdPrice = await this.getNativeUsdPrice(nativeSymbol);

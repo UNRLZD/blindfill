@@ -1,6 +1,7 @@
 import type { ChainId } from "@unrlzd/blindfill";
 import { EXPLORER_TX_URL } from "./config.js";
 import {
+  GECKO_NETWORK_ID,
   isGeckoBackedOff,
   noteGecko429,
   parseCandleAddress,
@@ -11,7 +12,8 @@ import {
   type MarketDataOptions,
 } from "./candles.js";
 import { fetchCodexTokenTrades, resetCodexCaches } from "./codex.js";
-import { getLiveNativeUsdPrice } from "./executors/price-cache.js";
+import { getFourMemeTokenInfo } from "./executors/fourmeme.js";
+import { getLiveNativeUsdPrice, type NativeAsset } from "./executors/price-cache.js";
 import type { CatalogToken } from "./tokens.js";
 
 export interface TokenSecurityCheck {
@@ -213,6 +215,7 @@ function tokenExplorerUrl(chain: ChainId, address: string): string {
   if (chain === "near") return `https://nearblocks.io/token/${enc}`;
   if (chain === "solana") return `https://solscan.io/token/${enc}`;
   if (chain === "base") return `https://basescan.org/token/${enc}`;
+  if (chain === "bnb") return `https://bscscan.com/token/${enc}`;
   return `https://explorer.robinhood.com/token/${enc}`;
 }
 
@@ -308,7 +311,7 @@ interface UnrlzdTradeRow {
 async function fetchNearInsights(
   token: CatalogToken,
   fetchFn: typeof fetch,
-  getNativePriceFn: (asset: "NEAR" | "SOL" | "ETH") => Promise<number>,
+  getNativePriceFn: (asset: NativeAsset) => Promise<number>,
 ): Promise<{ data: TokenInsightsResponse; hasUpstream: boolean }> {
   const enc = encodeURIComponent(token.address);
   // Primary: UNRLZD production NEAR engine (zero rate limits, real-time NEAR token stats + trades)
@@ -479,7 +482,7 @@ interface GeckoTradeItem {
 }
 
 function parseGeckoTrades(
-  chain: "solana" | "base" | "robinhood",
+  chain: Exclude<ChainId, "near">,
   tokenAddress: string,
   items: readonly GeckoTradeItem[],
   fallbackPriceUsd: number,
@@ -529,7 +532,7 @@ function parseGeckoTrades(
   return out;
 }
 
-const TRUSTED_QUOTE_ADDRESSES: Readonly<Record<"solana" | "base" | "robinhood", ReadonlySet<string>>> = {
+const TRUSTED_QUOTE_ADDRESSES: Readonly<Record<Exclude<ChainId, "near">, ReadonlySet<string>>> = {
   solana: new Set([
     "So11111111111111111111111111111111111111112", // WSOL
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
@@ -544,6 +547,14 @@ const TRUSTED_QUOTE_ADDRESSES: Readonly<Record<"solana" | "base" | "robinhood", 
   robinhood: new Set([
     "0x4200000000000000000000000000000000000006", // WETH
   ]),
+  bnb: new Set([
+    "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c", // WBNB
+    "0x0000000000000000000000000000000000000000", // Native BNB (Four.meme)
+    "0x55d398326f99059ff775485246999027b3197955", // USDT
+    "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d", // USDC
+    "0x8d0d000ee44948fc98c9b98a4fa4921476f08b0d", // USD1
+    "0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82", // CAKE
+  ]),
 };
 
 const TRUSTED_QUOTE_SYMBOLS = new Set([
@@ -553,6 +564,11 @@ const TRUSTED_QUOTE_SYMBOLS = new Set([
   "USDT",
   "ETH",
   "WETH",
+  "BNB",
+  "WBNB",
+  "BUSD",
+  "USD1",
+  "FDUSD",
   "WNEAR",
   "NEAR",
   "USDBC",
@@ -561,11 +577,12 @@ const TRUSTED_QUOTE_SYMBOLS = new Set([
 ]);
 
 async function fetchDexScreenerPair(
-  chain: "solana" | "base" | "robinhood",
+  chain: Exclude<ChainId, "near">,
   tokenAddress: string,
   fetchFn: typeof fetch,
 ): Promise<DexScreenerPair | null> {
   const addrKey = chain === "solana" ? tokenAddress : tokenAddress.toLowerCase();
+  const dexChainId = chain === "bnb" ? "bsc" : chain;
   const key = `${chain}:${addrKey}`;
   const cached = dexScreenerCache.get(key);
   if (cached !== undefined && cached !== null && Date.now() - cached.at < DEXSCREENER_TTL_MS) {
@@ -603,7 +620,7 @@ async function fetchDexScreenerPair(
       };
       const addrLower = tokenAddress.toLowerCase();
       const matching = (j.pairs ?? []).filter((p) => {
-        if ((p.chainId ?? "").toLowerCase() !== chain) return false;
+        if ((p.chainId ?? "").toLowerCase() !== dexChainId) return false;
         const baseAddr = p.baseToken?.address;
         if (!baseAddr) return false;
         return chain === "solana" ? baseAddr === tokenAddress : baseAddr.toLowerCase() === addrLower;
@@ -670,7 +687,7 @@ async function fetchDexScreenerPair(
  * so real-time candle updates never consume Codex compute units.
  */
 export async function fetchFreeLivePriceUsd(
-  chain: "solana" | "base" | "robinhood",
+  chain: Exclude<ChainId, "near">,
   tokenAddress: string,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<number> {
@@ -679,7 +696,7 @@ export async function fetchFreeLivePriceUsd(
 }
 
 async function fetchGeckoPoolTrades(
-  chain: "solana" | "base" | "robinhood",
+  chain: Exclude<ChainId, "near">,
   poolAddress: string,
   tokenAddress: string,
   fallbackPriceUsd: number,
@@ -699,7 +716,8 @@ async function fetchGeckoPoolTrades(
   if (existing) return existing;
 
   const qs = minVolUsd ? `?trade_volume_in_usd_greater_than=${minVolUsd}` : "";
-  const url = `https://api.geckoterminal.com/api/v2/networks/${chain}/pools/${encodeURIComponent(poolAddress)}/trades${qs}`;
+  const geckoNet = GECKO_NETWORK_ID[chain];
+  const url = `https://api.geckoterminal.com/api/v2/networks/${geckoNet}/pools/${encodeURIComponent(poolAddress)}/trades${qs}`;
   const work = (async (): Promise<{ trades: readonly TokenRecentTrade[]; ok: boolean }> => {
     try {
       const resp = await fetchFn(url, {
@@ -935,7 +953,7 @@ interface GeckoPoolAttrs {
 }
 
 async function fetchGeckoTokenInfoCached(
-  chain: "base" | "robinhood",
+  chain: "base" | "robinhood" | "bnb",
   addrLower: string,
   fetchFn: typeof fetch,
 ): Promise<{ info: GeckoTokenInfo | null; fresh: boolean }> {
@@ -944,8 +962,9 @@ async function fetchGeckoTokenInfoCached(
   if (cached && Date.now() - cached.at < GECKO_INFO_TTL_MS) return { info: cached, fresh: false };
   if (isGeckoBackedOff()) return { info: cached ?? null, fresh: false };
 
+  const geckoNet = GECKO_NETWORK_ID[chain];
   try {
-    const resp = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${chain}/tokens/${encodeURIComponent(addrLower)}/info`, {
+    const resp = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${geckoNet}/tokens/${encodeURIComponent(addrLower)}/info`, {
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(5_000),
     });
@@ -986,22 +1005,38 @@ async function fetchGeckoTokenInfoCached(
 }
 
 async function fetchEvmInsights(
-  chain: "base" | "robinhood",
+  chain: "base" | "robinhood" | "bnb",
   token: CatalogToken,
   fetchFn: typeof fetch,
   opts: MarketDataOptions,
 ): Promise<{ data: TokenInsightsResponse; hasUpstream: boolean }> {
   const addrLower = token.address.toLowerCase();
+  const geckoNet = GECKO_NETWORK_ID[chain];
   const tokFetchPromise = isGeckoBackedOff()
     ? Promise.resolve(null)
-    : fetchFn(`https://api.geckoterminal.com/api/v2/networks/${chain}/tokens/${encodeURIComponent(addrLower)}?include=top_pools`, {
+    : fetchFn(`https://api.geckoterminal.com/api/v2/networks/${geckoNet}/tokens/${encodeURIComponent(addrLower)}?include=top_pools`, {
         headers: { accept: "application/json" },
         signal: AbortSignal.timeout(5_500),
       }).catch(() => null);
 
-  const [tokRes, infoRes] = await Promise.all([
+  const fmPromise =
+    chain === "bnb"
+      ? getFourMemeTokenInfo(addrLower, async <T>(method: string, params: unknown[]) => {
+          const r = await fetchFn("https://bsc-rpc.publicnode.com", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+            signal: AbortSignal.timeout(3_500),
+          });
+          const j = (await r.json()) as { result?: T };
+          return j.result as T;
+        }).catch(() => null)
+      : Promise.resolve(null);
+
+  const [tokRes, infoRes, fmInfo] = await Promise.all([
     tokFetchPromise,
     fetchGeckoTokenInfoCached(chain, addrLower, fetchFn),
+    fmPromise,
   ]);
 
   if (tokRes?.status === 429) noteGecko429();
@@ -1043,7 +1078,7 @@ async function fetchEvmInsights(
   // Fetch pool details if we had a pool address without pool attributes
   if (poolAddr && !poolAttrs && !isGeckoBackedOff()) {
     try {
-      const pr = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${chain}/pools/${encodeURIComponent(poolAddr)}`, {
+      const pr = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${geckoNet}/pools/${encodeURIComponent(poolAddr)}`, {
         headers: { accept: "application/json" },
         signal: AbortSignal.timeout(5_000),
       });
@@ -1119,6 +1154,25 @@ async function fetchEvmInsights(
   const sellVolUsd = totalTx > 0 ? vol24hUsd * (sells / totalTx) : 0;
 
   const extraChecks: TokenSecurityCheck[] = [];
+  if (fmInfo?.isFourMeme) {
+    if (!fmInfo.liquidityAdded) {
+      const fundsBnb = (Number(fmInfo.funds) / 1e18).toFixed(2);
+      const maxBnb = (Number(fmInfo.maxFunds) / 1e18).toFixed(1);
+      extraChecks.push({
+        label: "Four.meme Bonding Curve",
+        status: fmInfo.isBnbPaired ? "pass" : "warn",
+        detail: fmInfo.isBnbPaired
+          ? `${fmInfo.bondingProgressPct.toFixed(1)}% bonded (${fundsBnb}/${maxBnb} BNB)`
+          : "Non-BNB paired Four.meme bonding curve",
+      });
+    } else {
+      extraChecks.push({
+        label: "Four.meme Graduation",
+        status: "pass",
+        detail: "100% bonded · Migrated to PancakeSwap",
+      });
+    }
+  }
   if (info?.gtVerified === true) {
     extraChecks.push({
       label: "Token Metadata",

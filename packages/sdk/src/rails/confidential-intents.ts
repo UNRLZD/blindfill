@@ -1,6 +1,7 @@
 import { b58Decode, b58Encode, buildVersionedNonce, utf8ToBytes } from "../encoding.js";
-import type {
-  ChainId,
+import {
+  SUPPORTED_CHAINS,
+  type ChainId,
   DepositInstructions,
   DepositRequest,
   PrivatePaymentRequest,
@@ -51,7 +52,7 @@ interface QuoteApiResult {
  */
 export class ConfidentialIntentsRail implements PrivacyRail {
   readonly id = "confidential-intents" as const;
-  readonly supportedChains: readonly ChainId[] = ["near", "solana", "base", "robinhood"];
+  readonly supportedChains: readonly ChainId[] = SUPPORTED_CHAINS;
 
   private readonly baseUrl: string;
   private readonly apiKey?: string;

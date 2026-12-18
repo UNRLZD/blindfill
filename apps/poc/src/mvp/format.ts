@@ -17,6 +17,7 @@ export const CHAIN_META: Record<
   base: { label: "Base", short: "BASE", icon: "/chains/base.svg", color: "#5b8cff", dexName: "Aerodrome" },
   robinhood: { label: "Robinhood", short: "HOOD", icon: "/chains/hood.svg", color: "#f2b543", dexName: "Uniswap" },
   near: { label: "NEAR", short: "NEAR", icon: "/chains/near.svg", color: "#f4f4f2", dexName: "Rhea" },
+  bnb: { label: "BNB Chain", short: "BNB", icon: "/chains/bnb.svg", color: "#f3ba2f", dexName: "Four.meme / PCS" },
 };
 
 export const MINUS = "\u2212";
@@ -167,6 +168,7 @@ export function defaultExplorerUrl(chain: ChainId, address: string): string {
   if (chain === "solana") return `https://solscan.io/token/${encodeURIComponent(address)}`;
   if (chain === "base") return `https://basescan.org/token/${encodeURIComponent(address)}`;
   if (chain === "near") return `https://nearblocks.io/token/${encodeURIComponent(address)}`;
+  if (chain === "bnb") return `https://bscscan.com/token/${encodeURIComponent(address)}`;
   return `https://explorer.testnet.chain.robinhood.com/token/${encodeURIComponent(address)}`;
 }
 

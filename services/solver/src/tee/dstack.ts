@@ -1,7 +1,7 @@
 import { createHash, X509Certificate } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { DstackClientV0 } from "@phala/dstack-sdk";
-import type { AttestationReport, ChainId } from "@unrlzd/blindfill";
+import { SUPPORTED_CHAINS, type AttestationReport, type ChainId } from "@unrlzd/blindfill";
 import { buildAttestationReport } from "./attestation.js";
 
 const DEFAULT_DSTACK_SOCKET = "/var/run/dstack.sock";
@@ -95,8 +95,8 @@ function parseTcbInfo(raw: string | DstackTcbInfoLike | null | undefined): Dstac
 }
 
 function canonicalChainAddresses(chainAddresses: Readonly<Record<ChainId, string>>): string {
-  return (["near", "solana", "base", "robinhood"] as const)
-    .map((c) => `${c}:${chainAddresses[c]}`)
+  return SUPPORTED_CHAINS
+    .map((c) => `${c}:${chainAddresses[c] ?? ""}`)
     .join("|");
 }
 
@@ -119,7 +119,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
 
 /**
  * Computes the 32-byte SHA-256 report_data digest matching `@unrlzd/blindfill`'s `verifyTdxAttestation`:
- * `SHA256(utf8(tlsPubkeySha256) || utf8(solverFarId) || utf8("near:<near>|solana:<sol>|base:<base>|robinhood:<hood>"))`.
+ * `SHA256(utf8(tlsPubkeySha256) || utf8(solverFarId) || utf8("near:<near>|solana:<sol>|base:<base>|robinhood:<hood>|bnb:<bnb>"))`.
  */
 export function computeReportDataHex(
   tlsPubkeySha256: string,

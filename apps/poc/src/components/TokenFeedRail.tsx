@@ -9,6 +9,7 @@ export const CHAIN_META: Record<ChainId, { label: string; short: string; icon: s
   base: { label: "Base", short: "BASE", icon: "/chains/base.svg", dexName: "Aerodrome" },
   robinhood: { label: "Robinhood", short: "HOOD", icon: "/chains/hood.svg", dexName: "Uniswap" },
   near: { label: "NEAR", short: "NEAR", icon: "/chains/near.svg", dexName: "Rhea" },
+  bnb: { label: "BNB Chain", short: "BNB", icon: "/chains/bnb.svg", dexName: "Four.meme / PCS" },
 };
 
 const GENERIC_DEX_PLACEHOLDER_RE = /\b(?:SOL|BASE|HOOD|NEAR|Robinhood|Base|Solana)\s+DEX\b/i;
@@ -38,6 +39,7 @@ const FILTER_OPTIONS: readonly { id: "all" | ChainId; label: string; icon?: stri
   { id: "solana", label: "SOL", icon: "/chains/sol.png" },
   { id: "base", label: "BASE", icon: "/chains/base.svg" },
   { id: "robinhood", label: "HOOD", icon: "/chains/hood.svg" },
+  { id: "bnb", label: "BNB", icon: "/chains/bnb.svg" },
   { id: "near", label: "NEAR", icon: "/chains/near.svg" },
 ];
 

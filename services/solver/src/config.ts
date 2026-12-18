@@ -43,6 +43,15 @@ export const CHAIN_DEFAULTS: Readonly<Record<ChainId, {
     minFloorRaw: 500_000_000_000_000n, // 0.0005 ETH
     explorerTxPrefix: "https://explorer.robinhood.com/tx/",
   },
+  bnb: {
+    chainId: 56,
+    nativeSymbol: "BNB",
+    nativeDecimals: 18,
+    oneClickAssetId: "nep141:bnb.omdep.near",
+    gasDustWei: 350_000_000_000_000n, // 0.00035 BNB (~$0.15, covers 5+ BSC approve+sell+sweep txs at 0.05-1 gwei)
+    minFloorRaw: 25_000_000_000_000_000n, // 0.025 BNB (~$10.90 safety floor)
+    explorerTxPrefix: "https://bscscan.com/tx/",
+  },
 };
 
 export const EXPLORER_TX_URL: Readonly<Record<ChainId, string>> = {
@@ -50,6 +59,7 @@ export const EXPLORER_TX_URL: Readonly<Record<ChainId, string>> = {
   solana: "https://solscan.io/tx/",
   base: "https://basescan.org/tx/",
   robinhood: "https://explorer.robinhood.com/tx/",
+  bnb: "https://bscscan.com/tx/",
 };
 
 export interface SolverSecrets {
@@ -65,6 +75,7 @@ export interface SolverSecrets {
   readonly solFloatSecret?: number[];
   readonly baseFloatHex?: string;
   readonly hoodFloatHex?: string;
+  readonly bnbFloatHex?: string;
 }
 
 export interface RebalanceConfig {
@@ -94,6 +105,7 @@ export interface SolverConfig {
   readonly solRpcs: readonly [string, string];
   readonly baseRpcs: readonly [string, string];
   readonly hoodRpcs: readonly [string, string];
+  readonly bnbRpcs: readonly [string, string];
   readonly journalDir?: string;
   readonly rebalance: RebalanceConfig;
 }
@@ -131,6 +143,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     solRpcs: [env.SOL_RPC_1?.trim() || solRpc1, env.SOL_RPC_2?.trim() || "https://solana-rpc.publicnode.com"],
     baseRpcs: [env.BASE_RPC_1?.trim() || "https://base-rpc.publicnode.com", env.BASE_RPC_2?.trim() || "https://mainnet.base.org"],
     hoodRpcs: [env.HOOD_RPC_1?.trim() || "https://rpc.mainnet.chain.robinhood.com", env.HOOD_RPC_2?.trim() || "https://robinhood-rpc.publicnode.com"],
+    bnbRpcs: [env.BNB_RPC_1?.trim() || "https://bsc-rpc.publicnode.com", env.BNB_RPC_2?.trim() || "https://bsc-dataseed.binance.org"],
     journalDir: env.JOURNAL_DIR,
     rebalance: {
       enabled: env.REBALANCE_ENABLED === "true" || env.REBALANCE_ENABLED === "1",
@@ -160,6 +173,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     solFloatSecret: env.SOL_FLOAT_JSON ? (JSON.parse(env.SOL_FLOAT_JSON) as number[]) : undefined,
     baseFloatHex: env.BASE_FLOAT_HEX,
     hoodFloatHex: env.HOOD_FLOAT_HEX,
+    bnbFloatHex: env.BNB_FLOAT_HEX,
   };
 
   return { config, secrets };

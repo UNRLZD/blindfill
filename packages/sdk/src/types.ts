@@ -1,4 +1,6 @@
-export type ChainId = "near" | "solana" | "base" | "robinhood";
+export const SUPPORTED_CHAINS = ["near", "solana", "base", "robinhood", "bnb"] as const;
+
+export type ChainId = (typeof SUPPORTED_CHAINS)[number];
 
 export type RailId = "confidential-intents" | "solana-privacy-rings" | "privacy-pools-v2";
 

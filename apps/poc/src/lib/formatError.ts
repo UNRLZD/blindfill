@@ -74,7 +74,7 @@ const HTML_DOC_RE = /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<\/title>
 const CLOUDFLARE_DOWN_RE = /\b(?:cloudflare|web server is down|origin is unreachable|bad gateway|service unavailable|gateway time-?out)\b/i;
 const QUOTING_UNAVAILABLE_RE = /quoting for this pair is not available/i;
 const ONECLICK_CONTEXT_RE = /1click|intents\.far|private payment|private credit|generate-intent|submit-intent|deposit quote|withdraw quote|balance query/i;
-const DEX_OR_RPC_CONTEXT_RE = /\b(?:jupiter|relay|solana|base|robinhood|near|rhea|aerodrome|uniswap|rpc|dex|eth_|getBalance|getAccountInfo)\b/i;
+const DEX_OR_RPC_CONTEXT_RE = /\b(?:jupiter|relay|solana|base|robinhood|bnb|bsc|near|rhea|aerodrome|uniswap|pancakeswap|four\.?meme|rpc|dex|eth_|getBalance|getAccountInfo)\b/i;
 
 /**
  * Formats any client, SDK (`SolverApiError`), fetch, or legacy upstream error into
@@ -211,7 +211,7 @@ export function formatUserError(err: unknown): FormattedUserError {
   }
 
   // 4. Insufficient on-chain token balance in fresh wallet W
-  if (/insufficient\s+(?:solana|base|robinhood|near)\s+on-chain\s+token\s+balance/i.test(rawText)) {
+  if (/insufficient\s+(?:solana|base|robinhood|bnb|near)\s+on-chain\s+token\s+balance/i.test(rawText)) {
     return {
       message: "Insufficient token balance in your fresh wallet for this sell. Refresh and try a smaller amount.",
       code: incomingCode ?? "INSUFFICIENT_TOKEN_BALANCE",

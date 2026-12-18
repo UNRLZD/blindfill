@@ -22,6 +22,8 @@ function explorerName(chain: PositionRecord["chain"]): string {
       return "Basescan";
     case "near":
       return "Nearblocks";
+    case "bnb":
+      return "BscScan";
     case "robinhood":
       return "Explorer";
   }

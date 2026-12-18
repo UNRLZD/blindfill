@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CHAIN_DEFAULTS, DEFAULT_FAR_USDC, loadConfigFromEnv, type RebalanceConfig } from "../config.js";
 import { DemoGuard } from "../demo-guard.js";
 import { NearExecutor } from "../executors/near.js";
+import type { NativeAsset } from "../executors/price-cache.js";
 import { AsyncKeyedMutex } from "../fs-atomic.js";
 import { FloatLedger } from "../ledger/float-ledger.js";
 import { createSolverServer } from "../server.js";
@@ -37,10 +38,11 @@ const DEFAULT_TEST_CONFIG: RebalanceConfig = {
   maxDailyUsd: 150,
 };
 
-function makePrices(): (sym: "NEAR" | "SOL" | "ETH") => Promise<number> {
+function makePrices(): (sym: NativeAsset) => Promise<number> {
   return async (sym) => {
     if (sym === "SOL") return 100; // 1 SOL = $100
     if (sym === "ETH") return 2000; // 1 ETH = $2000
+    if (sym === "BNB") return 500; // 1 BNB = $500
     return 2; // 1 NEAR = $2
   };
 }

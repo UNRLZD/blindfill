@@ -19,6 +19,7 @@ export async function fetchRebalanceQuotes(opts: {
   readonly relayApiKey?: string;
   readonly hoodAddr: string;
   readonly baseAddr: string;
+  readonly bnbAddr?: string;
   readonly solAddr: string;
   readonly nearId: string;
 }): Promise<readonly RebalanceRouteQuote[]> {
@@ -84,6 +85,9 @@ export async function fetchRebalanceQuotes(opts: {
       ["Robinhood -> Base (1Click)", "nep141:hood.omft.near", "nep141:base.omft.near", opts.hoodAddr, opts.baseAddr, "DESTINATION_CHAIN"],
       ["Robinhood -> Solana (1Click)", "nep141:hood.omft.near", "nep141:sol.omft.near", opts.hoodAddr, opts.solAddr, "DESTINATION_CHAIN"],
       ["Robinhood -> NEAR USDC (1Click)", "nep141:hood.omft.near", "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1", opts.hoodAddr, opts.nearId, "INTENTS"],
+      ...(opts.bnbAddr
+        ? [["BNB -> NEAR USDC (1Click)", "nep141:bnb.omdep.near", "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1", opts.bnbAddr, opts.nearId, "INTENTS"] as [string, string, string, string, string, "DESTINATION_CHAIN" | "INTENTS"]]
+        : []),
     ];
     for (const [label, o, d, ref, rec, rType] of ocRoutes) {
       tasks.push(

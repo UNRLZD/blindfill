@@ -1,9 +1,17 @@
-import type { ChainId } from "@unrlzd/blindfill";
+import { SUPPORTED_CHAINS, type ChainId } from "@unrlzd/blindfill";
 import { CODEX_BARS_TTL_MS, fetchCodexCandles, resetCodexCaches } from "./codex.js";
-import { getLiveNativeUsdPrice } from "./executors/price-cache.js";
+import { getLiveNativeUsdPrice, type NativeAsset } from "./executors/price-cache.js";
 
 export type CandleTf = "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
-export type TickerSymbol = "NEAR" | "SOL" | "ETH" | "BTC";
+export type TickerSymbol = "NEAR" | "SOL" | "ETH" | "BNB" | "BTC";
+
+export const GECKO_NETWORK_ID: Readonly<Record<ChainId, string>> = {
+  near: "near",
+  solana: "solana",
+  base: "base",
+  robinhood: "robinhood",
+  bnb: "bsc",
+};
 
 export interface OhlcvCandle {
   readonly t: number;
@@ -33,7 +41,7 @@ export interface TickersResponse {
 
 export interface MarketDataOptions {
   readonly fetchFn?: typeof fetch;
-  readonly getNativePriceFn?: (asset: "NEAR" | "SOL" | "ETH") => Promise<number>;
+  readonly getNativePriceFn?: (asset: NativeAsset) => Promise<number>;
   readonly jupiterApiKey?: string;
   readonly codexApiKey?: string;
   readonly codexMaxCallsPerDay?: number;
@@ -41,11 +49,11 @@ export interface MarketDataOptions {
   readonly allowCodex?: boolean;
 }
 
-const VALID_CHAINS = new Set<ChainId>(["near", "solana", "base", "robinhood"]);
+const VALID_CHAINS = new Set<ChainId>(SUPPORTED_CHAINS);
 const VALID_TFS = new Set<CandleTf>(["1m", "5m", "15m", "1h", "4h", "1d"]);
 const SAFE_ADDRESS_RE = /^[a-zA-Z0-9._-]{4,128}$/;
 const SAFE_POOL_RE = /^[a-zA-Z0-9_-]{8,128}$/;
-const TICKER_ORDER: readonly TickerSymbol[] = ["NEAR", "SOL", "ETH", "BTC"];
+const TICKER_ORDER: readonly TickerSymbol[] = ["NEAR", "SOL", "ETH", "BNB", "BTC"];
 
 const CANDLE_CACHE_TTL_MS = 120_000;
 const CANDLE_EMPTY_TTL_MS = 5_000;
@@ -100,9 +108,9 @@ export function resetGeckoBackoff(): void {
   geckoBackoffUntil = 0;
 }
 
-/** Seeds the 10-min GeckoTerminal pool cache from already-fetched catalog responses to halve upstream calls. */
+/** Seeds the GeckoTerminal pool cache from already-fetched catalog responses to halve upstream calls. */
 export function seedGeckoPoolCache(
-  chain: "solana" | "base" | "robinhood",
+  chain: Exclude<ChainId, "near">,
   tokenAddress: string,
   poolAddress: string,
   tokenSide: "base" | "quote" = "base",
@@ -140,7 +148,7 @@ export function expireCandleCacheForTests(): void {
 export function parseCandleChain(raw: string | null | undefined): ChainId {
   const v = (raw ?? "").trim().toLowerCase() as ChainId;
   if (!VALID_CHAINS.has(v)) {
-    throw new Error(`Invalid chain "${raw ?? ""}" (expected near|solana|base|robinhood)`);
+    throw new Error(`Invalid chain "${raw ?? ""}" (expected ${SUPPORTED_CHAINS.join("|")})`);
   }
   return v;
 }
@@ -234,7 +242,7 @@ async function fetchNearCandles(
   address: string,
   tf: CandleTf,
   fetchFn: typeof fetch,
-  getNativePriceFn: (asset: "NEAR" | "SOL" | "ETH") => Promise<number>,
+  getNativePriceFn: (asset: NativeAsset) => Promise<number>,
 ): Promise<OhlcvCandle[] | null> {
   try {
     // Primary: UNRLZD production NEAR engine (zero rate limits, real-time NEAR candles)
@@ -295,7 +303,7 @@ interface GeckoTokenPoolsResponse {
 }
 
 export async function resolveGeckoPool(
-  chain: "near" | "solana" | "base" | "robinhood",
+  chain: ChainId,
   address: string,
   fetchFn: typeof fetch = globalThis.fetch,
 ): Promise<PoolLookup | null> {
@@ -308,9 +316,10 @@ export async function resolveGeckoPool(
   if (existing) return existing;
   if (isGeckoBackedOff()) return null;
 
+  const geckoNetwork = GECKO_NETWORK_ID[chain];
   const work = (async (): Promise<PoolLookup | null> => {
     try {
-      const url = `https://api.geckoterminal.com/api/v2/networks/${chain}/tokens/${encodeURIComponent(addrKey)}/pools?page=1`;
+      const url = `https://api.geckoterminal.com/api/v2/networks/${geckoNetwork}/tokens/${encodeURIComponent(addrKey)}/pools?page=1`;
       const resp = await fetchFn(url, {
         headers: { accept: "application/json" },
         signal: AbortSignal.timeout(6_000),
@@ -363,7 +372,7 @@ const GECKO_TF_PARAMS: Readonly<Record<CandleTf, { readonly unit: "minute" | "ho
 };
 
 async function fetchGeckoCandles(
-  chain: "near" | "solana" | "base" | "robinhood",
+  chain: ChainId,
   address: string,
   tf: CandleTf,
   fetchFn: typeof fetch,
@@ -371,9 +380,10 @@ async function fetchGeckoCandles(
   const pool = await resolveGeckoPool(chain, address, fetchFn);
   if (!pool || isGeckoBackedOff()) return null;
 
+  const geckoNetwork = GECKO_NETWORK_ID[chain];
   const { unit, aggregate } = GECKO_TF_PARAMS[tf];
   const url =
-    `https://api.geckoterminal.com/api/v2/networks/${chain}/pools/${encodeURIComponent(pool.poolAddress)}` +
+    `https://api.geckoterminal.com/api/v2/networks/${geckoNetwork}/pools/${encodeURIComponent(pool.poolAddress)}` +
     `/ohlcv/${unit}?aggregate=${aggregate}&limit=200&currency=usd&token=${pool.tokenSide}`;
 
   try {
@@ -484,6 +494,7 @@ const BINANCE_PAIR_MAP: Readonly<Record<string, TickerSymbol>> = {
   NEARUSDT: "NEAR",
   SOLUSDT: "SOL",
   ETHUSDT: "ETH",
+  BNBUSDT: "BNB",
   BTCUSDT: "BTC",
 };
 
@@ -491,6 +502,7 @@ const COINGECKO_ID_MAP: Readonly<Record<string, TickerSymbol>> = {
   near: "NEAR",
   solana: "SOL",
   ethereum: "ETH",
+  binancecoin: "BNB",
   bitcoin: "BTC",
 };
 
@@ -507,7 +519,7 @@ function recordTicker(map: Map<TickerSymbol, SpotTicker>, symbol: TickerSymbol, 
 async function fillFromBinance(map: Map<TickerSymbol, SpotTicker>, fetchFn: typeof fetch): Promise<void> {
   if (Date.now() < binanceBlockedUntil) return;
   try {
-    const url = "https://api.binance.com/api/v3/ticker/24hr?symbols=%5B%22NEARUSDT%22,%22SOLUSDT%22,%22ETHUSDT%22,%22BTCUSDT%22%5D";
+    const url = "https://api.binance.com/api/v3/ticker/24hr?symbols=%5B%22NEARUSDT%22,%22SOLUSDT%22,%22ETHUSDT%22,%22BNBUSDT%22,%22BTCUSDT%22%5D";
     const resp = await fetchFn(url, { signal: AbortSignal.timeout(4_000) });
     if (resp.status === 451) {
       binanceBlockedUntil = Date.now() + 3_600_000;
@@ -549,7 +561,7 @@ async function fillFromUnrlzdHealthz(map: Map<TickerSymbol, SpotTicker>, fetchFn
 
 async function fillFromCoinGecko(map: Map<TickerSymbol, SpotTicker>, fetchFn: typeof fetch): Promise<void> {
   try {
-    const url = "https://api.coingecko.com/api/v3/simple/price?ids=near,solana,ethereum,bitcoin&vs_currencies=usd&include_24hr_change=true";
+    const url = "https://api.coingecko.com/api/v3/simple/price?ids=near,solana,ethereum,binancecoin,bitcoin&vs_currencies=usd&include_24hr_change=true";
     const resp = await fetchFn(url, { signal: AbortSignal.timeout(4_500) });
     if (!resp.ok) return;
     const j = (await resp.json()) as Record<string, { usd?: number; usd_24h_change?: number }>;
@@ -581,7 +593,7 @@ export async function fetchSpotTickers(opts: MarketDataOptions = {}): Promise<Ti
     }
 
     // Final fallback per native asset via getLiveNativeUsdPrice so endpoint never 500s
-    const missingNatives = (["NEAR", "SOL", "ETH"] as const).filter((sym) => !found.has(sym));
+    const missingNatives = (["NEAR", "SOL", "ETH", "BNB"] as const).filter((sym) => !found.has(sym));
     if (missingNatives.length > 0) {
       await Promise.all(
         missingNatives.map(async (sym) => {

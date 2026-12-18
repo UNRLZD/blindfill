@@ -23,6 +23,7 @@ const SAMPLE_CHAIN_ADDRESSES: Readonly<Record<ChainId, string>> = {
   solana: "GLWAiWU726MQPCFGwZjFFGT2qADL39Wj2LJh6sSyBt6u",
   base: "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
   robinhood: "0x9D5c87e2Ea18F5F2C7Cf509FDced53DE5536AD77",
+  bnb: "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
 };
 
 function generateSelfSignedCertPem(dir: string, cn: string): { certPem: string; expectedSpkiSha256: string } {

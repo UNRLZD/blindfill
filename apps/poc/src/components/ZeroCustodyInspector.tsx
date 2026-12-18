@@ -14,7 +14,7 @@ import { CHAIN_META } from "./TokenFeedRail.js";
 import { DotLinkBreaker, HalftoneDotField } from "./UnrlzdDotArt.js";
 import "../styles/poc.css";
 
-const CHAINS: readonly ChainId[] = ["solana", "base", "robinhood", "near"];
+const CHAINS: readonly ChainId[] = ["solana", "base", "robinhood", "bnb", "near"];
 
 function shortHex(val: string, head = 14, tail = 10): string {
   if (val.length <= head + tail + 1) return val;
@@ -56,6 +56,7 @@ export function ZeroCustodyInspector(props: {
           solana: `${SOLVER_URL}/v1/rpc-proxy/solana`,
           base: `${SOLVER_URL}/v1/rpc-proxy/base`,
           robinhood: `${SOLVER_URL}/v1/rpc-proxy/robinhood`,
+          bnb: `${SOLVER_URL}/v1/rpc-proxy/bnb`,
         },
       });
       setScan(report);
@@ -150,12 +151,13 @@ export function ZeroCustodyInspector(props: {
                 <span className="ep-state-text num">03</span>
               </div>
               <div className="ep-custody-col-copy">
-                Filled assets settle on-chain into client-owned addresses across 4 chains (up to every chain Intents reach).
+                Filled assets settle on-chain into client-owned addresses across 5 chains (up to every chain Intents reach).
               </div>
               <div className="ep-custody-marks">
                 <img src="/chains/sol.png" alt="Solana" width={15} height={15} className="ep-sol-ring" />
                 <img src="/chains/base.svg" alt="Base" width={15} height={15} />
                 <img src="/chains/hood.svg" alt="Robinhood" width={15} height={15} />
+                <img src="/chains/bnb.svg" alt="BNB Chain" width={15} height={15} />
                 <img src="/chains/near.svg" alt="NEAR" width={15} height={15} />
               </div>
             </div>

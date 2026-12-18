@@ -134,7 +134,7 @@ export interface DerivedFreshWallet {
 
 /**
  * Deterministically derives a brand-new, zero-history per-trade wallet `W_i`
- * on NEAR (`m/44'/397'/1'/0'/i'`), Solana (`m/44'/501'/i'/0'`), or Base/Robinhood (`m/44'/60'/0'/0/i`).
+ * on NEAR (`m/44'/397'/1'/0'/i'`), Solana (`m/44'/501'/i'/0'`), or Base/Robinhood/BNB (`m/44'/60'/0'/0/i`).
  */
 export function deriveFreshWallet(deviceRoot: Uint8Array, chain: ChainId, index: number): DerivedFreshWallet {
   if (!Number.isInteger(index) || index < 0) throw new Error(`Invalid wallet index: ${index}`);
@@ -167,7 +167,7 @@ export function deriveFreshWallet(deviceRoot: Uint8Array, chain: ChainId, index:
     };
   }
 
-  // Base & Robinhood share EVM secp256k1 BIP-44 derivation (m/44'/60'/0'/0/i)
+  // Base, Robinhood, and BNB Chain share EVM secp256k1 BIP-44 derivation (m/44'/60'/0'/0/i)
   const priv = deriveBip32Secp256k1(seed, [
     { index: 44, hardened: true },
     { index: 60, hardened: true },

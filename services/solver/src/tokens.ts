@@ -1,5 +1,6 @@
 import type { ChainId } from "@unrlzd/blindfill";
-import { isGeckoBackedOff, noteGecko429, resetGeckoBackoff, seedGeckoPoolCache } from "./candles.js";
+import { GECKO_NETWORK_ID, isGeckoBackedOff, noteGecko429, resetGeckoBackoff, seedGeckoPoolCache } from "./candles.js";
+import { batchGetFourMemeInfo } from "./executors/fourmeme.js";
 
 export interface CatalogToken {
   readonly chain: ChainId;
@@ -16,6 +17,7 @@ export interface CatalogToken {
   readonly icon?: string;
   readonly venue: string;
   readonly verifiedPool: boolean;
+  readonly bondingProgressPct?: number;
 }
 
 type CuratedSeed = Omit<
@@ -26,6 +28,8 @@ type CuratedSeed = Omit<
 const CURATED_TOKENS: readonly CuratedSeed[] = [
   { chain: "solana", address: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", symbol: "JUP", name: "Jupiter", decimals: 6, venue: "Jupiter", verifiedPool: true },
   { chain: "solana", address: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", symbol: "BONK", name: "Bonk", decimals: 5, venue: "Jupiter", verifiedPool: true },
+  { chain: "bnb", address: "0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82", symbol: "CAKE", name: "PancakeSwap", decimals: 18, venue: "PancakeSwap", verifiedPool: true },
+  { chain: "bnb", address: "0x000ae314e2a2172a039b26378814c252734f556a", symbol: "ASTER", name: "Aster", decimals: 18, venue: "PancakeSwap", verifiedPool: true },
   { chain: "base", address: "0x940181a94a35a4569e4529a3cdfb74e38fd98631", symbol: "AERO", name: "Aerodrome", decimals: 18, venue: "Aerodrome", verifiedPool: true },
   { chain: "base", address: "0x9cb41fd9dc6891bae8187029461bfaadf6cc0c69", symbol: "NOICE", name: "noice", decimals: 18, venue: "Uniswap v3", verifiedPool: true },
   { chain: "robinhood", address: "0x020bfc650a365f8bb26819deaabf3e21291018b4", symbol: "CASHCAT", name: "CASHCAT", decimals: 18, venue: "Uniswap v3", verifiedPool: true },
@@ -36,8 +40,8 @@ const CURATED_TOKENS: readonly CuratedSeed[] = [
 ];
 
 const EXCLUDED_SYMBOLS = new Set([
-  "SOL", "WSOL", "ETH", "WETH", "NEAR", "WNEAR",
-  "USDC", "USDT", "DAI", "USDBC", "USDE", "CBBTC", "CBETH", "WBTC",
+  "SOL", "WSOL", "ETH", "WETH", "NEAR", "WNEAR", "BNB", "WBNB",
+  "USDC", "USDT", "DAI", "BUSD", "USD1", "FDUSD", "USDBC", "USDE", "CBBTC", "CBETH", "WBTC",
 ]);
 
 const EXCLUDED_ADDRESSES = new Set([
@@ -69,16 +73,17 @@ const VERIFIED_MEMORY_TTL_MS = 2 * 60 * 60 * 1_000;
 const VERIFIED_MEMORY_MAX_ENTRIES = 500;
 const EVM_DECIMALS_MAX_ENTRIES = 512;
 
-const EVM_DECIMALS_RPCS: Readonly<Record<"base" | "robinhood", string>> = {
+const EVM_DECIMALS_RPCS: Readonly<Record<"base" | "robinhood" | "bnb", string>> = {
   base: "https://base-rpc.publicnode.com",
   robinhood: "https://rpc.mainnet.chain.robinhood.com",
+  bnb: "https://bsc-rpc.publicnode.com",
 };
 
 let cache: { at: number; list: CatalogToken[] } | null = null;
 let inFlightCatalog: Promise<readonly CatalogToken[]> | null = null;
 let cacheGeneration = 0;
 const lastGoodStats = new Map<string, MarketStats>();
-const lastGoodGeckoTrending = new Map<"base" | "robinhood", CatalogToken[]>();
+const lastGoodGeckoTrending = new Map<string, CatalogToken[]>();
 const verifiedCatalogMemory = new Map<string, { token: CatalogToken; seenAt: number }>();
 const evmDecimalsCache = new Map<string, number>();
 
@@ -102,7 +107,7 @@ function rememberVerifiedCatalogToken(token: CatalogToken, seenAt: number): void
 }
 
 async function resolveEvmTokenDecimals(
-  network: "base" | "robinhood",
+  network: "base" | "robinhood" | "bnb",
   address: string,
   fetchFn: typeof fetch,
 ): Promise<number | null> {
@@ -351,6 +356,7 @@ interface GeckoPoolResponse {
     };
     relationships?: {
       base_token?: { data?: { id?: string } };
+      quote_token?: { data?: { id?: string } };
       dex?: { data?: { id?: string } };
     };
   }>;
@@ -366,18 +372,29 @@ interface GeckoPoolResponse {
   }>;
 }
 
+function resolveEvmDexVenue(network: "base" | "robinhood" | "bnb", dexId: string): string {
+  if (dexId.includes("four")) return "Four.meme";
+  if (dexId.includes("pancake")) return "PancakeSwap";
+  if (dexId.includes("aero")) return "Aerodrome";
+  if (dexId.includes("uni")) return "Uniswap";
+  if (network === "base") return "Base DEX";
+  if (network === "bnb") return "PancakeSwap";
+  return "Robinhood DEX";
+}
+
 async function fetchGeckoTrending(
-  network: "base" | "robinhood",
+  network: "base" | "robinhood" | "bnb",
   minLiqUsd: number,
   fetchFn: typeof fetch,
 ): Promise<{ byAddr: Map<string, MarketStats>; trending: CatalogToken[] }> {
   const byAddr = new Map<string, MarketStats>();
   const trending: CatalogToken[] = [];
+  const geckoNet = GECKO_NETWORK_ID[network];
   if (isGeckoBackedOff()) {
     return { byAddr, trending: lastGoodGeckoTrending.get(network) ?? trending };
   }
   try {
-    const r = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${network}/trending_pools?include=base_token&page=1`, {
+    const r = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${geckoNet}/trending_pools?include=base_token&page=1`, {
       signal: AbortSignal.timeout(5_500),
     });
     if (r.status === 429) {
@@ -401,7 +418,7 @@ async function fetchGeckoTrending(
     }
     const seen = new Set<string>();
     const pendingTrending: Array<Omit<CatalogToken, "decimals"> & { decimals?: number }> = [];
-    for (const pool of j.data ?? []) {
+    for (const pool of Array.isArray(j.data) ? j.data : []) {
       const baseId = pool.relationships?.base_token?.data?.id;
       const meta = baseId ? tokMeta.get(baseId) : undefined;
       if (!meta || seen.has(meta.address)) continue;
@@ -429,7 +446,7 @@ async function fetchGeckoTrending(
       ) {
         seen.add(meta.address);
         const dexId = pool.relationships?.dex?.data?.id ?? "";
-        const venue = dexId.includes("aero") ? "Aerodrome" : dexId.includes("uni") ? "Uniswap" : network === "base" ? "Base DEX" : "Robinhood DEX";
+        const venue = resolveEvmDexVenue(network, dexId);
         pendingTrending.push({
           chain: network,
           address: meta.address,
@@ -464,10 +481,124 @@ async function fetchGeckoTrending(
   return { byAddr, trending: trending.length > 0 ? trending : (lastGoodGeckoTrending.get(network) ?? trending) };
 }
 
-async function fetchGeckoSingle(network: "base" | "robinhood", addr: string, fetchFn: typeof fetch): Promise<MarketStats> {
-  if (isGeckoBackedOff()) return ZERO_STATS;
+/**
+ * Fetches live BNB-paired Four.meme bonding-curve pools on BSC and enriches them in 1 batched
+ * Multicall3 -> TokenManagerHelper3.getTokenInfo RPC call with live bondingProgressPct and venue.
+ */
+async function fetchFourMemeCatalog(
+  fetchFn: typeof fetch,
+): Promise<{ byAddr: Map<string, MarketStats>; trending: CatalogToken[] }> {
+  const byAddr = new Map<string, MarketStats>();
+  const trending: CatalogToken[] = [];
+  const cacheKey = "bnb:four-meme";
+  if (isGeckoBackedOff()) {
+    return { byAddr, trending: lastGoodGeckoTrending.get(cacheKey) ?? trending };
+  }
   try {
-    const r = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${network}/tokens/${addr}`, {
+    const r = await fetchFn(
+      "https://api.geckoterminal.com/api/v2/networks/bsc/dexes/four-meme/pools?include=base_token&page=1",
+      { signal: AbortSignal.timeout(5_500) },
+    );
+    if (r.status === 429) {
+      noteGecko429();
+      return { byAddr, trending: lastGoodGeckoTrending.get(cacheKey) ?? trending };
+    }
+    if (!r.ok) return { byAddr, trending: lastGoodGeckoTrending.get(cacheKey) ?? trending };
+    const j = (await r.json()) as GeckoPoolResponse;
+    if (!Array.isArray(j.data)) {
+      return { byAddr, trending: lastGoodGeckoTrending.get(cacheKey) ?? trending };
+    }
+
+    const tokMeta = new Map<string, { address: string; symbol: string; name: string; decimals?: number; icon?: string }>();
+    for (const inc of j.included ?? []) {
+      const a = inc.attributes;
+      if (inc.id && a?.address) {
+        tokMeta.set(inc.id, {
+          address: a.address.toLowerCase(),
+          symbol: a.symbol ?? "TOKEN",
+          name: a.name ?? a.symbol ?? "Token",
+          decimals: typeof a.decimals === "number" && Number.isInteger(a.decimals) && a.decimals >= 0 ? a.decimals : 18,
+          icon: a.image_url && !a.image_url.includes("missing") ? a.image_url : undefined,
+        });
+      }
+    }
+
+    const candidates: Array<CatalogToken> = [];
+    const seen = new Set<string>();
+    for (const pool of j.data) {
+      // Strictly native BNB-paired Four.meme curves (quote = address(0))
+      if (pool.relationships?.quote_token?.data?.id !== "bsc_0x0000000000000000000000000000000000000000") continue;
+      const baseId = pool.relationships?.base_token?.data?.id;
+      const meta = baseId ? tokMeta.get(baseId) : undefined;
+      if (!meta || seen.has(meta.address)) continue;
+      const a = pool.attributes;
+      if (a?.address) {
+        seedGeckoPoolCache("bnb", meta.address, a.address, "base");
+      }
+      const stats: MarketStats = {
+        priceUsd: Number(a?.base_token_price_usd ?? 0),
+        liquidityUsd: Number(a?.reserve_in_usd ?? 0),
+        vol24hUsd: Number(a?.volume_usd?.h24 ?? 0),
+        mcapUsd: Number(a?.market_cap_usd ?? a?.fdv_usd ?? 0),
+        change5mPct: Number(a?.price_change_percentage?.m5 ?? 0),
+        change24hPct: Number(a?.price_change_percentage?.h24 ?? 0),
+        icon: meta.icon,
+      };
+      byAddr.set(meta.address, stats);
+      const sym = meta.symbol.toUpperCase();
+      if (
+        candidates.length < 6 &&
+        !EXCLUDED_SYMBOLS.has(sym) &&
+        !EXCLUDED_ADDRESSES.has(meta.address) &&
+        stats.priceUsd > 0 &&
+        stats.vol24hUsd >= 500
+      ) {
+        seen.add(meta.address);
+        candidates.push({
+          chain: "bnb",
+          address: meta.address,
+          symbol: meta.symbol,
+          name: meta.name,
+          decimals: meta.decimals ?? 18,
+          ...stats,
+          venue: "Four.meme",
+          verifiedPool: true,
+        });
+      }
+    }
+
+    if (candidates.length > 0) {
+      const fmMap = await batchGetFourMemeInfo(
+        candidates.map((c) => c.address),
+        fetchFn,
+        EVM_DECIMALS_RPCS.bnb,
+      );
+      for (const c of candidates) {
+        const info = fmMap.get(c.address);
+        if (info && info.isFourMeme) {
+          if (!info.isBnbPaired) continue;
+          trending.push({
+            ...c,
+            venue: info.liquidityAdded ? "PancakeSwap" : "Four.meme",
+            bondingProgressPct: Number(info.bondingProgressPct.toFixed(1)),
+          });
+        } else {
+          trending.push(c);
+        }
+      }
+      if (trending.length > 0) {
+        lastGoodGeckoTrending.set(cacheKey, trending);
+      }
+    }
+  } catch {}
+  return { byAddr, trending: trending.length > 0 ? trending : (lastGoodGeckoTrending.get(cacheKey) ?? trending) };
+}
+
+async function fetchGeckoSingle(network: "base" | "robinhood" | "bnb", addr: string, fetchFn: typeof fetch): Promise<MarketStats> {
+  if (isGeckoBackedOff()) return ZERO_STATS;
+  const geckoNet = GECKO_NETWORK_ID[network];
+  try {
+    const r = await fetchFn(`https://api.geckoterminal.com/api/v2/networks/${geckoNet}/tokens/${addr}`, {
       signal: AbortSignal.timeout(4_500),
     });
     if (r.status === 429) {
@@ -510,11 +641,13 @@ function refreshTokenCatalog(jupKey?: string, fetchFn: typeof fetch = globalThis
 
   const promise = (async () => {
     const solMints = CURATED_TOKENS.filter((t) => t.chain === "solana").map((t) => t.address);
-    const [nearFeed, solFeed, baseFeed, hoodFeed] = await Promise.all([
+    const [nearFeed, solFeed, baseFeed, hoodFeed, bnbFeed, fourMemeFeed] = await Promise.all([
       fetchNearTrending(fetchFn),
       fetchSolanaFeed(solMints, fetchFn, jupKey),
       fetchGeckoTrending("base", 50_000, fetchFn),
       fetchGeckoTrending("robinhood", 25_000, fetchFn),
+      fetchGeckoTrending("bnb", 25_000, fetchFn),
+      fetchFourMemeCatalog(fetchFn),
     ]);
 
     const curatedResolved = await Promise.all(
@@ -528,8 +661,13 @@ function refreshTokenCatalog(jupKey?: string, fetchFn: typeof fetch = globalThis
           return { ...t, ...rememberOrFallbackStats(t.chain, t.address, fresh) };
         }
         const addrLower = t.address.toLowerCase();
-        const map = t.chain === "base" ? baseFeed.byAddr : hoodFeed.byAddr;
-        const fresh = map.get(addrLower) ?? (await fetchGeckoSingle(t.chain, addrLower, fetchFn));
+        const map =
+          t.chain === "base"
+            ? baseFeed.byAddr
+            : t.chain === "bnb"
+              ? bnbFeed.byAddr
+              : hoodFeed.byAddr;
+        const fresh = map.get(addrLower) ?? (t.chain === "bnb" ? fourMemeFeed.byAddr.get(addrLower) : undefined) ?? (await fetchGeckoSingle(t.chain as "base" | "robinhood" | "bnb", addrLower, fetchFn));
         return { ...t, ...rememberOrFallbackStats(t.chain, addrLower, fresh) };
       }),
     );
@@ -537,12 +675,19 @@ function refreshTokenCatalog(jupKey?: string, fetchFn: typeof fetch = globalThis
     const seenKeys = new Set(curatedResolved.map((t) => `${t.chain}:${t.address.toLowerCase()}`));
     const seenCuratedSymbols = new Set(curatedResolved.map((t) => `${t.chain}:${t.symbol.toUpperCase()}`));
     const dynamicExtras: CatalogToken[] = [];
-    for (const extra of [...solFeed.trending, ...baseFeed.trending, ...hoodFeed.trending, ...nearFeed.trending]) {
+    for (const extra of [
+      ...solFeed.trending,
+      ...bnbFeed.trending,
+      ...fourMemeFeed.trending,
+      ...baseFeed.trending,
+      ...hoodFeed.trending,
+      ...nearFeed.trending,
+    ]) {
       const key = `${extra.chain}:${extra.address.toLowerCase()}`;
       const symKey = `${extra.chain}:${extra.symbol.toUpperCase()}`;
       // Reject address duplicates and copycat symbols matching curated tokens
       if (seenKeys.has(key) || seenCuratedSymbols.has(symKey)) continue;
-      if (extra.vol24hUsd < 10_000 && extra.liquidityUsd < 50_000) continue;
+      if (extra.venue !== "Four.meme" && extra.vol24hUsd < 10_000 && extra.liquidityUsd < 50_000) continue;
       seenKeys.add(key);
       dynamicExtras.push(extra);
     }

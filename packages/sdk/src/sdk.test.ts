@@ -35,6 +35,7 @@ describe("@unrlzd/blindfill SDK", () => {
     const wSol0 = deriveFreshWallet(TEST_ROOT, "solana", 0);
     const wBase0 = deriveFreshWallet(TEST_ROOT, "base", 0);
     const wHood0 = deriveFreshWallet(TEST_ROOT, "robinhood", 0);
+    const wBnb0 = deriveFreshWallet(TEST_ROOT, "bnb", 0);
 
     expect(wNear0.address).not.toBe(far0.account.accountId);
     expect(wNear0.address).not.toBe(wNear1.address);
@@ -42,6 +43,8 @@ describe("@unrlzd/blindfill SDK", () => {
     expect(wBase0.address).toMatch(/^0x[0-9a-fA-F]{40}$/);
     expect(wBase0.address).toBe(checksumEvmAddress(wBase0.address));
     expect(wBase0.address).toBe(wHood0.address);
+    expect(wBnb0.address).toBe(wBase0.address);
+    expect(wBnb0.path).toBe("m/44'/60'/0'/0/0");
 
     // raw_ed25519 payload signature verifies against far public key
     const signed = far0.signRawPayload('{"hello":"far"}');
@@ -172,8 +175,9 @@ describe("@unrlzd/blindfill SDK", () => {
       solana: "11111111111111111111111111111111",
       base: "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
       robinhood: "0x9D5c87e2Ea18F5F2C7Cf509FDced53DE5536AD77",
+      bnb: "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52",
     };
-    const canonical = `near:${addrs.near}|solana:${addrs.solana}|base:${addrs.base}|robinhood:${addrs.robinhood}`;
+    const canonical = `near:${addrs.near}|solana:${addrs.solana}|base:${addrs.base}|robinhood:${addrs.robinhood}|bnb:${addrs.bnb}`;
     const reportDataHex = bytesToHex(sha256(concatBytes(utf8ToBytes(tlsHash), utf8ToBytes(solverFarId), utf8ToBytes(canonical))));
     const goodAtt = {
       mode: "phase2-intel-tdx" as const,
@@ -242,7 +246,7 @@ describe("@unrlzd/blindfill SDK", () => {
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x0" }), { status: 200 });
     };
     const report = await scanDerivedWallets(TEST_ROOT, { maxIndex: 2, fetchFn: mockFetch });
-    expect(report.allDerivedCount).toBe(8);
+    expect(report.allDerivedCount).toBe(10);
     expect(report.nonZeroWallets.some((w) => w.address === target && w.nativeBalanceRaw === "10000")).toBe(true);
     expect(bytesToHex(keccak_256(new Uint8Array([1])))).toHaveLength(64);
   });

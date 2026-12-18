@@ -20,6 +20,7 @@ export const CODEX_NETWORK_IDS: Readonly<Partial<Record<ChainId, number>>> = {
   solana: 1399811149,
   base: 8453,
   robinhood: 4663,
+  bnb: 56,
 };
 
 const CODEX_RESOLUTION: Readonly<Record<CandleTf, string>> = {
@@ -288,7 +289,7 @@ function posNum(val: unknown, fallback = 0): number {
 }
 
 function parseCodexEvents(
-  chain: "solana" | "base" | "robinhood",
+  chain: Exclude<ChainId, "near">,
   tokenAddress: string,
   items: readonly CodexEventItem[],
   fallbackPriceUsd: number,

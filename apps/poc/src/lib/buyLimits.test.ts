@@ -17,11 +17,13 @@ describe("buyLimits", () => {
       near: 0.06,
       base: 0.05,
       robinhood: 0.08,
+      bnb: 0.16,
     });
     expect(getChainLegOverheadUsd("solana")).toBe(0.16);
     expect(getChainLegOverheadUsd("near")).toBe(0.06);
     expect(getChainLegOverheadUsd("base")).toBe(0.05);
     expect(getChainLegOverheadUsd("robinhood")).toBe(0.08);
+    expect(getChainLegOverheadUsd("bnb")).toBe(0.16);
   });
 
   it("computes effective max buy USD for Direct and Stealth Split across balances", () => {

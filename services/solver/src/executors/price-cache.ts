@@ -1,12 +1,18 @@
-type NativeAsset = "NEAR" | "SOL" | "ETH";
+export type NativeAsset = "NEAR" | "SOL" | "ETH" | "BNB";
 
 const ONECLICK_IDS: Record<NativeAsset, string> = {
   NEAR: "nep141:wrap.near",
   SOL: "nep141:sol.omft.near",
   ETH: "nep141:base.omft.near",
+  BNB: "nep141:bnb.omdep.near",
 };
 
 const cache = new Map<NativeAsset, { price: number; at: number }>();
+
+/** Exposed strictly for tests to clear native price oracle cache. */
+export function resetNativePriceCacheForTests(): void {
+  cache.clear();
+}
 
 /**
  * Fetches live native asset USD price from primary oracle with 1Click `/v0/tokens` fallback.
@@ -30,6 +36,29 @@ export async function getLiveNativeUsdPrice(asset: NativeAsset, jupApiKey?: stri
         if (px && Number.isFinite(px) && px > 0) price = px;
       }
     } catch {}
+  } else if (asset === "BNB") {
+    try {
+      const r = await fetch("https://api.binance.com/api/v3/ticker/price?symbol=BNBUSDT", {
+        signal: AbortSignal.timeout(4_000),
+      });
+      if (r.ok) {
+        const j = (await r.json()) as { price?: string };
+        const px = Number(j.price);
+        if (px && Number.isFinite(px) && px > 0) price = px;
+      }
+    } catch {}
+    if (price === null) {
+      try {
+        const r = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=binancecoin&vs_currencies=usd", {
+          signal: AbortSignal.timeout(4_000),
+        });
+        if (r.ok) {
+          const j = (await r.json()) as { binancecoin?: { usd?: number } };
+          const px = j.binancecoin?.usd;
+          if (px && Number.isFinite(px) && px > 0) price = px;
+        }
+      } catch {}
+    }
   } else {
     try {
       const r = await fetch("https://api.unrealized.trade/healthz", { signal: AbortSignal.timeout(4_000) });
