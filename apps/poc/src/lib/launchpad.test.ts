@@ -24,7 +24,7 @@ describe("launchpad identity", () => {
     ["solana", "Pump.fun · Jupiter", "abc", "pumpfun", "Jupiter"],
     ["solana", "Jupiter", "abcbonk", "letsbonk", "Jupiter"],
     ["solana", "LetsBonk", "abc", "letsbonk", "Jupiter"],
-    ["solana", "Meteora", "abc", "meteora", "Jupiter"],
+    ["solana", "Meteora", "abc", null, "Jupiter"],
     ["solana", "met-dbc · Jupiter", "abc", "meteora", "Jupiter"],
     ["near", "UNRLZD · Rhea", "a.near", "unrlzd", "Rhea"],
     ["near", "nearlytrade", "b.near", "unrlzd", "Rhea"],
