@@ -23,6 +23,7 @@ import {
   computeFittingStealthSplits,
   getMaxSafeQuoteOverheadUsd,
 } from "./lib/buyLimits.js";
+import { resolveLaunchpad, type Launchpad } from "./lib/launchpad.js";
 import { formatUserError } from "./lib/formatError.js";
 
 export const DEFAULT_SOLVER_URL = "https://solver.unrealized.trade";
@@ -58,6 +59,8 @@ export interface CatalogToken {
   readonly change5mPct?: number;
   readonly change24hPct?: number;
   readonly icon?: string;
+  readonly bondingProgressPct?: number;
+  readonly originLaunchpad?: Launchpad;
   readonly venue: string;
 }
 
@@ -775,10 +778,73 @@ export async function loginInvite(inviteCode: string): Promise<DemoAuthSession> 
   return resolveDemoLoginSession(j, localSeed, trimmed);
 }
 
+export function cleanTokenIcon(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const icon = value.trim();
+  return !icon || /missing\.png(?:[?#]|$)/i.test(icon) ? undefined : icon;
+}
+
+// A graduated pool can replace the launchpad venue and omit the curve field on later polls.
+const catalogOrigins = new Map<string, Launchpad>();
+const fourMemeIcons = new Map<string, { expires: number; request: Promise<string | undefined> }>();
+
+async function requestFourMemeIcon(address: string) {
+  const timeout = createTimedFetchSignal(undefined, 2500);
+  try {
+    const response = await fetch(
+      `https://four.meme/meme-api/v1/private/token/get/v2?address=${encodeURIComponent(address)}`,
+      { signal: timeout.signal, credentials: "omit" },
+    );
+    if (!response.ok) return undefined;
+    const { data } = await response.json();
+    const icon = [data?.image, data?.imageUrl, data?.imgUrl, data?.logoUrl]
+      .map(cleanTokenIcon).find(Boolean);
+    if (icon) {
+      const url = new URL(icon, "https://static.four.meme/");
+      if (url.origin === "https://static.four.meme" || url.origin === "https://cdn.dexscreener.com") {
+        return url.href;
+      }
+    }
+  } catch {
+    // A failed metadata lookup must never take down the market feed.
+    return undefined;
+  } finally {
+    timeout.cleanup();
+  }
+}
+
+function fourMemeIcon(address: string) {
+  const key = address.toLowerCase();
+  const cached = fourMemeIcons.get(key);
+  if (cached && cached.expires > Date.now()) return cached.request;
+  const entry = { expires: Date.now() + 60_000, request: requestFourMemeIcon(address) };
+  fourMemeIcons.set(key, entry);
+  void entry.request.then((icon) => {
+    if (icon) entry.expires = Date.now() + 3_600_000;
+  });
+  return entry.request;
+}
+
 export async function fetchCatalog(): Promise<CatalogToken[]> {
   const r = await fetch(`${SOLVER_URL}/v1/tokens`);
   const j = (await r.json()) as { tokens: CatalogToken[] };
-  return j.tokens ?? [];
+  for (const [key, entry] of fourMemeIcons) {
+    if (entry.expires <= Date.now()) fourMemeIcons.delete(key);
+  }
+  return Promise.all((j.tokens ?? []).map(async (token) => {
+    const address = token.chain === "solana" ? token.address : token.address.toLowerCase();
+    const key = `${token.chain}:${address}`;
+    const originLaunchpad = catalogOrigins.get(key) ?? resolveLaunchpad(token).originLaunchpad;
+    if (originLaunchpad && !catalogOrigins.has(key)) {
+      if (catalogOrigins.size >= 1000) catalogOrigins.delete(catalogOrigins.keys().next().value!);
+      catalogOrigins.set(key, originLaunchpad);
+    }
+    let icon = cleanTokenIcon(token.icon);
+    if (!icon && token.chain === "bnb" && originLaunchpad === "fourmeme") {
+      icon = await fourMemeIcon(token.address);
+    }
+    return { ...token, icon, originLaunchpad: originLaunchpad ?? undefined };
+  }));
 }
 
 const DEXSCREENER_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens";

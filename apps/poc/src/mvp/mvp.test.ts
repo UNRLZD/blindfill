@@ -672,7 +672,7 @@ describe("UNRLZD Confidential Trenches MVP", () => {
     ]);
 
     // MVP bottom bar: old Shield icon + Zero Custody string removed, canonical links mounted
-    expect(terminalSrc).not.toContain("Zero Custody · 4 chains (up to every chain Intents reach)");
+    expect(terminalSrc).not.toContain("Zero Custody ·");
     expect(terminalSrc).not.toContain("mvp-ticker-right");
     expect(terminalSrc).not.toContain("<Shield");
     expect(terminalSrc).not.toMatch(/import\s*\{[^}]*\bShield\b[^}]*\}\s*from\s*"lucide-react"/);
@@ -744,7 +744,7 @@ describe("UNRLZD Confidential Trenches MVP", () => {
     const ticketSrc = readFileSync(join(mvpDir, "TradeTicketPanel.tsx"), "utf8");
     expect(appSrc).not.toContain("Zero wallet link · Non-custodial");
     expect(ticketSrc).not.toContain("Zero wallet link · Non-custodial");
-    expect(appSrc).toContain("resolveExactDexName(selectedToken.chain, selectedToken.venue)");
+    expect(appSrc.match(/<TokenVenue token=\{selectedToken\}/g)).toHaveLength(2);
     expect(ticketSrc).not.toContain("chainMeta.short} DEX");
   });
 });

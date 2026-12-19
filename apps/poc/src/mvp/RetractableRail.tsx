@@ -2,7 +2,8 @@ import { useMemo, useState } from "react";
 import type { ChainId } from "@unrlzd/blindfill";
 import { ChevronsLeft, ChevronsRight, Search, Star } from "lucide-react";
 import type { CatalogToken } from "../api.js";
-import { resolveExactDexName } from "../components/TokenFeedRail.js";
+import { contractSuffixes } from "../lib/launchpad.js";
+import { resolveExactDexName, TokenAvatar as MvpTokenAvatar, TokenSymbol } from "../components/TokenFeedRail.js";
 import { CHAIN_META, formatCompactUsd, formatTokenPrice, formatTriPct } from "./format.js";
 
 type SortTab = "trending" | "gainers" | "volume" | "watchlist";
@@ -23,36 +24,7 @@ const CHAIN_FILTERS: readonly { id: "all" | ChainId; label: string; icon?: strin
   { id: "near", label: "NEAR", icon: "/chains/near.svg" },
 ];
 
-export function MvpTokenAvatar(props: {
-  readonly token: CatalogToken;
-  readonly size?: number;
-  readonly showChain?: boolean;
-}) {
-  const [broken, setBroken] = useState(false);
-  const size = props.size ?? 34;
-  const ch = CHAIN_META[props.token.chain];
-  const dotSize = size >= 36 ? 14 : 13;
-
-  return (
-    <span className="mvp-avatar" style={{ width: size, height: size }}>
-      {props.token.icon && !broken ? (
-        <img
-          src={props.token.icon}
-          alt={props.token.symbol}
-          width={size}
-          height={size}
-          loading="lazy"
-          onError={() => setBroken(true)}
-        />
-      ) : (
-        <span className="mvp-avatar-mono">{props.token.symbol.slice(0, 2).toUpperCase()}</span>
-      )}
-      {props.showChain !== false && (
-        <img src={ch.icon} alt={ch.short} className="mvp-avatar-chain" width={dotSize} height={dotSize} />
-      )}
-    </span>
-  );
-}
+export { MvpTokenAvatar };
 
 export function TokenFeedBody(props: {
   readonly catalog: readonly CatalogToken[];
@@ -67,6 +39,7 @@ export function TokenFeedBody(props: {
   const [sortTab, setSortTab] = useState<SortTab>("trending");
   const [chainFilter, setChainFilter] = useState<"all" | ChainId>("all");
 
+  const suffixes = useMemo(() => contractSuffixes(props.catalog), [props.catalog]);
   const filtered = useMemo(() => {
     const q = props.query.trim().toLowerCase();
     const list = props.catalog.filter((t) => {
@@ -182,9 +155,11 @@ export function TokenFeedBody(props: {
                   onClick={() => props.onSelectToken(t)}
                 >
                   <div className="mvp-tok-left">
-                    <MvpTokenAvatar token={t} size={32} />
+                    <MvpTokenAvatar token={t} size={36} />
                     <div className="mvp-tok-meta">
-                      <div className="mvp-tok-sym">{t.symbol}</div>
+                      <div className="mvp-tok-sym">
+                        <TokenSymbol token={t} suffix={suffixes.get(`${t.chain}:${t.address}`)} />
+                      </div>
                       <div className="mvp-tok-price num">{formatTokenPrice(t.priceUsd)}</div>
                     </div>
                   </div>
@@ -254,7 +229,7 @@ export function RetractableRail(props: {
               const active = key === props.selectedKey;
               const flash = props.tickFlash[key];
               const tri = formatTriPct(t.change24hPct);
-              const tip = `${t.symbol} (${CHAIN_META[t.chain].label}) · ${formatTokenPrice(t.priceUsd)} · ${tri.text}`;
+              const tip = `${t.symbol} · ${t.address} (${CHAIN_META[t.chain].label}) · ${formatTokenPrice(t.priceUsd)} · ${tri.text}`;
               return (
                 <button
                   key={key}

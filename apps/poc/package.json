@@ -2,7 +2,7 @@
   "name": "@unrlzd/blindfill-poc",
   "version": "0.1.0",
   "private": true,
-  "description": "Web terminal and protocol inspector for BlindFill across NEAR, Solana, Base, and Robinhood Chain.",
+  "description": "Web terminal and protocol inspector for BlindFill across Solana, Base, Robinhood, BNB Chain, and NEAR.",
   "homepage": "https://confidential.unrealized.trade",
   "repository": {
     "type": "git",

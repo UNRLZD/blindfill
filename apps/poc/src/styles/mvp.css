@@ -269,6 +269,7 @@
 }
 
 .mvp-tok-left {
+  flex: 1;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -276,6 +277,7 @@
 }
 
 .mvp-tok-meta {
+  flex: 1;
   min-width: 0;
 }
 
@@ -286,6 +288,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mvp-tok-sym .tok-symbol {
+  flex-wrap: wrap;
 }
 
 .mvp-tok-price {
@@ -381,41 +387,6 @@
   border-color: var(--border-strong);
 }
 
-/* Avatar atom */
-.mvp-avatar {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  background: var(--bg-raised);
-  border: 1px solid var(--border-strong);
-  flex: none;
-}
-
-.mvp-avatar > img:first-child {
-  border-radius: 50%;
-  object-fit: cover;
-  display: block;
-}
-
-.mvp-avatar-mono {
-  font-family: var(--font-num);
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--text-1);
-}
-
-.mvp-avatar-chain {
-  position: absolute;
-  right: -2px;
-  bottom: -2px;
-  border-radius: 50%;
-  background: var(--bg-page);
-  border: 1.5px solid var(--bg-page);
-  display: block;
-}
-
 /* ---------- Zone 2: Center Column ---------- */
 
 .mvp-center-col {
@@ -451,10 +422,11 @@
   display: flex;
   align-items: center;
   gap: 11px;
-  flex: none;
+  min-width: 0;
 }
 
 .mvp-hdr-text {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -467,6 +439,7 @@
 }
 
 .mvp-hdr-switcher {
+  min-width: 0;
   border: 1px solid transparent;
   background: transparent;
   padding: 1px 4px 1px 2px;
@@ -485,6 +458,7 @@
 }
 
 .mvp-hdr-sym {
+  min-width: 0;
   font-size: 16px;
   font-weight: 700;
   color: var(--text-1);
@@ -3053,7 +3027,6 @@
   justify-content: space-between;
   gap: 16px;
   font-size: 11px;
-  overflow: hidden;
 }
 
 .mvp-ticker-left {
@@ -3619,14 +3592,9 @@
     gap: 8px;
   }
 
-  .mvp-hdr-id .mvp-avatar {
+  .mvp-hdr-id .tok-avatar {
     width: 34px !important;
     height: 34px !important;
-  }
-
-  .mvp-hdr-id .mvp-avatar > img:first-child {
-    width: 34px;
-    height: 34px;
   }
 
   .mvp-hdr-sym {
@@ -3723,14 +3691,9 @@
     gap: 9px;
   }
 
-  .mvp-hdr-id .mvp-avatar {
+  .mvp-hdr-id .tok-avatar {
     width: 36px !important;
     height: 36px !important;
-  }
-
-  .mvp-hdr-id .mvp-avatar > img:first-child {
-    width: 36px;
-    height: 36px;
   }
 
   .mvp-hdr-metrics {
@@ -3827,7 +3790,8 @@
   /* Hide stacked right sidebar & desktop-only chrome so Buy/Sell never disappears below the fold */
   .mvp-rail,
   .mvp-ticket,
-  .mvp-ticker-bar,
+  .mvp-ticker-left,
+  .mvp-footer-links,
   .mvp-split-handle,
   .mvp-draw-bar,
   .mvp-pos-table-desktop,
@@ -4041,13 +4005,20 @@
 
   /* Sticky Bottom Sell / Buy Action Dock (visible all the way up to 959px, centered within 640px) */
   .mvp-mob-actionbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+    gap: inherit;
+  }
+
+  .mvp-ticker-bar {
+    height: auto;
     position: fixed;
     bottom: 0;
     left: 0;
     right: 0;
     z-index: 60;
     display: grid;
-    grid-template-columns: 1fr 1.6fr;
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 12px;
     padding: 10px max(16px, calc((100% - 640px) / 2)) calc(10px + env(safe-area-inset-bottom));
     background: rgba(10, 10, 10, 0.94);
@@ -4120,6 +4091,10 @@
     flex-direction: column;
     background: var(--bg-page);
     border-bottom: 1px solid var(--border);
+  }
+
+  .mvp-mob-header > .tok-venue {
+    margin: 0 14px 9px;
   }
 
   .mvp-mob-loading {
@@ -4411,7 +4386,7 @@
   }
 
   /* Phone Sticky Bottom Action Bar */
-  .mvp-mob-actionbar {
+  .mvp-ticker-bar {
     gap: 10px;
     padding: 10px max(14px, calc((100% - 640px) / 2)) calc(10px + env(safe-area-inset-bottom));
   }

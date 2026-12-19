@@ -2,6 +2,8 @@ import { useState } from "react";
 import { ArrowUpRight, Check, ChevronDown, KeyRound, ShieldCheck, Wallet } from "lucide-react";
 import { motion } from "motion/react";
 import type { TraceStep } from "@unrlzd/blindfill";
+import type { CatalogToken } from "../api.js";
+import { resolveLaunchpad } from "../lib/launchpad.js";
 import { formatUserError, type ErrorStage } from "../lib/formatError.js";
 import { HalftoneDotField } from "./UnrlzdDotArt.js";
 import "../styles/poc.css";
@@ -34,6 +36,15 @@ function resolveChainVisual(chainText: string): ChainVisual {
       dexIcon: "/logos/uni.svg",
     };
   }
+  if (lower.includes("bnb") || lower.includes("bsc")) {
+    return {
+      label: "BNB Chain",
+      chainIcon: "/chains/bnb.svg",
+      dexName: "PancakeSwap",
+      dexIcon: "/logos/pancakeswap.png",
+      dexRound: true,
+    };
+  }
   if (lower.includes("near")) {
     return {
       label: "NEAR",
@@ -57,6 +68,7 @@ function resolveChainFromExplorerHost(urlStr: string): ChainVisual | null {
     const host = new URL(urlStr).hostname.toLowerCase();
     if (host === "solscan.io" || host.endsWith(".solscan.io")) return resolveChainVisual("solana");
     if (host === "basescan.org" || host.endsWith(".basescan.org")) return resolveChainVisual("base");
+    if (host === "bscscan.com" || host.endsWith(".bscscan.com")) return resolveChainVisual("bnb");
     if (
       host === "explorer.robinhood.com" ||
       host === "explorer.testnet.chain.robinhood.com" ||
@@ -88,6 +100,7 @@ function explorerLabel(url: string): string {
     const host = new URL(url).hostname.toLowerCase();
     if (host === "solscan.io" || host.endsWith(".solscan.io")) return "Solscan";
     if (host === "basescan.org" || host.endsWith(".basescan.org")) return "Basescan";
+    if (host === "bscscan.com" || host.endsWith(".bscscan.com")) return "BscScan";
     if (host === "nearblocks.io" || host.endsWith(".nearblocks.io")) return "Nearblocks";
   } catch {}
   return "Explorer";
@@ -184,13 +197,18 @@ export function FlowVisualizer(props: {
   readonly running: boolean;
   readonly totalMs: number | null;
   readonly activeChainLabel: string;
+  readonly token?: CatalogToken | null;
   readonly error?: string | null;
   readonly errorStage?: ErrorStage | null;
 }) {
   const [view, setView] = useState<"flow" | "log">("flow");
   const [collapsed, setCollapsed] = useState(false);
 
-  const chain = inferChain(props.steps, props.activeChainLabel);
+  const network = inferChain(props.steps, props.activeChainLabel);
+  const venue = props.token && network.label === props.activeChainLabel ? resolveLaunchpad(props.token) : null;
+  const chain = venue
+    ? { ...network, dexName: venue.executionVenueLabel, dexIcon: venue.executionVenueLogo }
+    : network;
   const isSell = props.steps.some((s) => baseStepName(s.step).startsWith("sell-"));
   const walletPreview = extractWalletPreview(props.steps);
   const amountLabel = extractAmountLabel(props.steps);

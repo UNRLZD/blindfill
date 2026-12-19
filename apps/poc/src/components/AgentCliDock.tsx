@@ -388,13 +388,14 @@ export function AgentCliDock({ inviteCode, disposableRootHex }: AgentCliDockProp
         className={`agent-dock-trigger ${open ? "is-open" : ""}`}
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
+        title={DOCK_TITLE}
+        aria-label={DOCK_TITLE}
         aria-controls="agent-cli-console"
         data-testid="agent-dock-trigger"
       >
         <span className="agent-dock-keycap" aria-hidden="true">
           <Terminal size={13} strokeWidth={2.2} />
         </span>
-        <span className="agent-dock-trigger-title">{DOCK_TITLE}</span>
         <span className="agent-dock-trigger-compact num">{DOCK_COMPACT_TITLE}</span>
         <ChevronUp
           size={14}

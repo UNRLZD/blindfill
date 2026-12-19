@@ -36,6 +36,7 @@ import {
   planMultiWalletSell,
   tokenGroupKey,
 } from "./lib/positionGroups.js";
+import { contractSuffixes } from "./lib/launchpad.js";
 import { AgentCliDock } from "./components/AgentCliDock.js";
 import { DemoGate } from "./components/DemoGate.js";
 import { FlowVisualizer } from "./components/FlowVisualizer.js";
@@ -52,7 +53,8 @@ import {
   formatCompactUsd,
   formatTokenPrice,
   formatTriPct,
-  resolveExactDexName,
+  TokenSymbol,
+  TokenVenue,
 } from "./components/TokenFeedRail.js";
 import { TrackerComparison } from "./components/TrackerComparison.js";
 import { ZeroCustodyInspector } from "./components/ZeroCustodyInspector.js";
@@ -116,7 +118,8 @@ export function App() {
   const [traceSteps, setTraceSteps] = useState<TraceStep[]>([]);
   const [totalMs, setTotalMs] = useState<number | null>(null);
   const [lastExec, setLastExec] = useState<LastExecutionBanner | null>(null);
-  const [execChain, setExecChain] = useState<ChainId | null>(null);
+  const [execution, setExecution] = useState<{ chain: ChainId; token?: CatalogToken } | null>(null);
+  const execChain = execution?.chain ?? null;
   const [running, setRunning] = useState<boolean>(false);
   const [busySellId, setBusySellId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -327,6 +330,7 @@ export function App() {
     } catch {}
   }, [session, positions, walletIndex]);
 
+  const suffixes = useMemo(() => contractSuffixes(catalog), [catalog]);
   const searchHits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
@@ -449,7 +453,7 @@ export function App() {
     setSelectedToken(t);
     setError(null);
     setErrorStage(null);
-    if (!busy && traceSteps.length === 0) setExecChain(null);
+    if (!busy && traceSteps.length === 0) setExecution(null);
   }
 
   async function handleBuy() {
@@ -468,7 +472,7 @@ export function App() {
       return;
     }
     setRunning(true);
-    setExecChain(selectedToken.chain);
+    setExecution({ chain: selectedToken.chain, token: selectedToken });
     setError(null);
     setErrorStage(null);
     setTotalMs(null);
@@ -561,7 +565,10 @@ export function App() {
     const isMulti = plan.length > 1;
 
     setBusySellId(groupKey);
-    setExecChain(first.chain);
+    setExecution({
+      chain: first.chain,
+      token: catalog.find((t) => tokenGroupKey(t.chain, t.address) === groupKey),
+    });
     setError(null);
     setErrorStage(null);
     setTotalMs(null);
@@ -724,6 +731,11 @@ export function App() {
   const pocEstReceiveUsd = pocHasEstReceive && selectedToken ? pocEstReceiveNum * selectedToken.priceUsd : null;
   const pocMaxLabel = formatMaxUsd(pocBuyLimits.effectiveMaxUsd, pocBuyLimits.cappedByBalance);
 
+  const selectedSuffix = selectedToken ? suffixes.get(`${selectedToken.chain}:${selectedToken.address}`) : undefined;
+  const agentDock = (
+    <AgentCliDock inviteCode={session.inviteCode} disposableRootHex={session.disposableRootHex} />
+  );
+
   return (
     <div className="app-shell" data-mode={appMode}>
       <Toaster
@@ -812,7 +824,9 @@ export function App() {
                         >
                           <div className="top-search-item-l">
                             <TokenAvatar token={t} size={24} />
-                            <span className="td-sym">{t.symbol}</span>
+                            <span className="td-sym">
+                              <TokenSymbol token={t} suffix={suffixes.get(`${t.chain}:${t.address}`)} />
+                            </span>
                             <span className="td-muted">{ch.label}</span>
                           </div>
                           <div className="top-search-item-r num">
@@ -942,7 +956,9 @@ export function App() {
                       <div className="top-search-item-l">
                         <TokenAvatar token={t} size={28} />
                         <div className="mobile-search-item-meta">
-                          <span className="td-sym">{t.symbol}</span>
+                          <span className="td-sym">
+                            <TokenSymbol token={t} suffix={suffixes.get(`${t.chain}:${t.address}`)} />
+                          </span>
                           <span className="td-muted">{ch.label}</span>
                         </div>
                       </div>
@@ -990,6 +1006,8 @@ export function App() {
       <main className="app-main">
         {appMode === "mvp" ? (
           <MvpTrenches
+            selectedSuffix={selectedSuffix}
+            agentDock={agentDock}
             catalog={catalog}
             extraPrices={extraPrices}
             selectedToken={selectedToken}
@@ -1087,11 +1105,14 @@ export function App() {
                               <TokenAvatar token={selectedToken} size={34} />
                               <div>
                                 <div className="poc-token-name-row">
-                                  <span className="poc-token-sym">{selectedToken.symbol}</span>
+                                  <span className="poc-token-sym">
+                                    <TokenSymbol token={selectedToken} suffix={selectedSuffix} showProgress={false} />
+                                  </span>
                                   <span className="td-muted">{selChainMeta.label}</span>
                                 </div>
+                                <TokenVenue token={selectedToken} />
                                 <div className="muted-xs">
-                                  {resolveExactDexName(selectedToken.chain, selectedToken.venue)} · Liq {formatCompactUsd(selectedToken.liquidityUsd)} · Vol {formatCompactUsd(selectedToken.vol24hUsd)}
+                                  Liq {formatCompactUsd(selectedToken.liquidityUsd)} · Vol {formatCompactUsd(selectedToken.vol24hUsd)}
                                 </div>
                               </div>
                             </div>
@@ -1112,7 +1133,9 @@ export function App() {
                               <TokenAvatar token={selectedToken} size={34} />
                               <div className="poc-mob-tok-info">
                                 <div className="poc-mob-tok-line1">
-                                  <span className="poc-token-sym">{selectedToken.symbol}</span>
+                                  <span className="poc-token-sym">
+                                    <TokenSymbol token={selectedToken} suffix={selectedSuffix} showProgress={false} />
+                                  </span>
                                   <span className="poc-mob-tok-dot">·</span>
                                   <span className="td-muted">{selChainMeta.label}</span>
                                 </div>
@@ -1123,6 +1146,7 @@ export function App() {
                                 </div>
                               </div>
                             </div>
+                            <TokenVenue token={selectedToken} />
                             <span className="poc-mob-switch-pill">
                               <span>Switch</span>
                               <ChevronDown size={13} strokeWidth={2.2} aria-hidden="true" />
@@ -1268,6 +1292,7 @@ export function App() {
                       steps={traceSteps}
                       running={busy}
                       totalMs={totalMs}
+                      token={execution ? execution.token : selectedToken}
                       activeChainLabel={CHAIN_META[execChain ?? selectedToken?.chain ?? "solana"].label}
                       error={error}
                       errorStage={errorStage}
@@ -1301,16 +1326,11 @@ export function App() {
 
             <footer className="poc-footer-bar" data-testid="poc-footer-bar">
               <FooterLinks className="poc-footer-links" testId="poc-footer-links" />
+              {agentDock}
             </footer>
           </div>
         )}
       </main>
-
-      {/* Sticky Bottom-Right AI Agent & CLI Command Dock (MVP & POC) */}
-      <AgentCliDock
-        inviteCode={session.inviteCode}
-        disposableRootHex={session.disposableRootHex}
-      />
 
       {/* Shared Select Token Slide-Up Sheet (unified across MVP & POC) */}
       <TokenPickerSheet

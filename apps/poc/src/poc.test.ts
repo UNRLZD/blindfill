@@ -147,7 +147,7 @@ describe("BlindFill POC app", () => {
     expect(html).toContain(validReport.measurementSha384!);
     expect(html).toContain(validReport.composeHash!);
     expect(html).toContain(validReport.appId!);
-    expect(html).toContain("Bound · pinned MRTD, compose hash, enclave app_cert, solverFarId + 4 chain floats");
+    expect(html).toContain("Bound · pinned MRTD, compose hash, enclave app_cert, solverFarId + 5 chain floats");
     expect(html).toContain("5,010 bytes");
     expect(html).toContain("Copy Quote Hex");
     expect(html).toContain("Verify full DCAP quote on Phala Trust Center ↗");
@@ -1490,11 +1490,11 @@ describe("BlindFill POC app", () => {
 
   it("formatUserError sanitizes all failure categories, handles SolverApiError, strips raw JSON/HTML/correlationId, and never says '1Click is down'", () => {
     const apiErr = new SolverApiError(
-      "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      "NEAR Intents private settlement is temporarily unavailable. No funds were moved. Please try again shortly.",
       { status: 400, code: "SETTLEMENT_UNAVAILABLE", stage: "vault" },
     );
     expect(formatUserError(apiErr)).toEqual({
-      message: "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      message: "NEAR Intents private settlement is temporarily unavailable. No funds were moved. Please try again shortly.",
       code: "SETTLEMENT_UNAVAILABLE",
       stage: "vault",
     });
@@ -1531,21 +1531,21 @@ describe("BlindFill POC app", () => {
 
     // Post-move recovery messages always preserve stage="vault" even when re-inspected as plain strings
     const creditPendingPlain = formatUserError(
-      "On-chain sell succeeded, but private USDC credit is delayed while NEAR Intents recovers. Your credit is journaled for automatic recovery — do not retry.",
+      "On-chain sell succeeded, but private USDC credit is delayed while NEAR Intents recovers. Your credit is journaled for automatic recovery. Do not retry.",
     );
     expect(creditPendingPlain.code).toBe("CREDIT_PENDING");
     expect(creditPendingPlain.stage).toBe("vault");
     expect(creditPendingPlain.message.toLowerCase()).not.toContain("no funds were moved");
 
     const settlementPendingPlain = formatUserError(
-      "Settlement confirmation is delayed while NEAR Intents recovers. Your transaction is tracked for automatic recovery — do not retry.",
+      "Settlement confirmation is delayed while NEAR Intents recovers. Your transaction is tracked for automatic recovery. Do not retry.",
     );
     expect(settlementPendingPlain.code).toBe("SETTLEMENT_PENDING");
     expect(settlementPendingPlain.stage).toBe("vault");
     expect(settlementPendingPlain.message.toLowerCase()).not.toContain("no funds were moved");
 
     const settlementUnavailablePlain = formatUserError(
-      "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      "NEAR Intents private settlement is temporarily unavailable. No funds were moved. Please try again shortly.",
     );
     expect(settlementUnavailablePlain.stage).toBe("vault");
 
@@ -1567,7 +1567,7 @@ describe("BlindFill POC app", () => {
 
     const netErr = formatUserError(new TypeError("Failed to fetch"));
     expect(netErr.code).toBe("NETWORK_ERROR");
-    expect(netErr.message).toContain("no funds were moved");
+    expect(netErr.message).toContain("No funds were moved.");
 
     const noDown = formatUserError("Alert: 1Click is down");
     expect(noDown.message.toLowerCase()).not.toContain("1click is down");
@@ -1582,7 +1582,7 @@ describe("BlindFill POC app", () => {
   it("VisualFillStepper attributes errorStage='vault' to Private Vault (NOT Solver), and accurately highlights solver/dex/wallet hops", () => {
     const baseProps = {
       running: false,
-      error: "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.",
+      error: "NEAR Intents private settlement is temporarily unavailable. No funds were moved. Please try again shortly.",
       // 1 step (derive-w) previously caused activeHop=1 and falsely highlighted Solver in red!
       steps: [{ step: "derive-w", label: "Derived fresh wallet", ms: 2, detail: "addr" }],
       lastExec: null,

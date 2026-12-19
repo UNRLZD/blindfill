@@ -57,6 +57,13 @@ const DESTINATION_VENUES: readonly DestinationVenue[] = [
     dexIcon: "/logos/uni.svg",
   },
   {
+    chain: "BNB",
+    chainIcon: "/chains/bnb.svg",
+    dex: "PancakeSwap",
+    dexIcon: "/logos/pancakeswap.png",
+    dexRound: true,
+  },
+  {
     chain: "NEAR",
     chainIcon: "/chains/near.svg",
     dex: "Rhea",
@@ -66,7 +73,7 @@ const DESTINATION_VENUES: readonly DestinationVenue[] = [
 
 const LIVE_SPECS = [
   { label: "Enclave", value: "Attested Intel TDX Enclave (Phala dstack) live on mainnet" },
-  { label: "Execution", value: "4 chains live on mainnet (SOL, BASE, HOOD, NEAR)" },
+  { label: "Execution", value: "5 chains (Solana, Base, Robinhood, BNB, NEAR)" },
   { label: "Settlement", value: "$0.000 private shard fee · 0 public deposit links" },
   { label: "Measured Speed", value: "≈ 3.5-4.8 s end-to-end fills (1Click HTTP transport)" },
   { label: "Custody", value: "$0 resting custody · client-derived fresh W wallets" },
@@ -90,6 +97,7 @@ function routeChainIcons(routeText: string): readonly string[] {
   if (lower.includes("sol")) icons.push("/chains/sol.png");
   if (lower.includes("base")) icons.push("/chains/base.svg");
   if (lower.includes("robin") || lower.includes("hood")) icons.push("/chains/hood.svg");
+  if (lower.includes("bnb") || lower.includes("bsc")) icons.push("/chains/bnb.svg");
   if (lower.includes("near")) icons.push("/chains/near.svg");
   if (icons.length === 0) icons.push("/logos/usdc.svg");
   return icons.slice(0, 2);
@@ -151,7 +159,7 @@ export function SdkPreviewTab(props: {
 
         <div className="ep-sdk-hero-top">
           <h1 className="ep-h1 ep-sdk-hero-title">
-            Private spot execution across 4 chains (up to every chain Intents reach), cleared on NEAR Intents.
+            Private spot trading on 5 chains
           </h1>
 
           <div className="ep-sdk-hero-sculpture">
@@ -159,7 +167,7 @@ export function SdkPreviewTab(props: {
           </div>
 
           <p className="ep-lead ep-sdk-hero-lead">
-            UNRLZD BlindFill routes retail spot flow across Solana, Base, Robinhood, and NEAR through one self-custodial NEAR Intents balance and settles tokens into unlinkable client wallets.
+            Trade on Solana, Base, Robinhood, BNB, and NEAR from one NEAR Intents balance. Each trade settles into a fresh wallet you control.
           </p>
         </div>
 
@@ -170,7 +178,7 @@ export function SdkPreviewTab(props: {
             viewBox="0 0 1120 340"
             className="ep-blueprint-svg"
             role="img"
-            aria-label="Technical protocol diagram showing 35+ deposit chains and UNRLZD clients routing through NEAR Confidential Intents and BlindFill Solver to Solana, Base, Robinhood, NEAR, and any chain NEAR Intents reaches (35+ chains)"
+            aria-label="Technical protocol diagram showing 35+ deposit chains and UNRLZD clients routing through NEAR Confidential Intents and BlindFill Solver to Solana, Base, Robinhood, BNB, NEAR, and any chain NEAR Intents reaches (35+ chains)"
           >
             <defs>
               <radialGradient id="hubHalo" cx="50%" cy="50%" r="50%">
@@ -201,10 +209,9 @@ export function SdkPreviewTab(props: {
               <clipPath id="clipEth"><circle cx="56" cy="73" r="8" /></clipPath>
               <clipPath id="clipSolIn"><circle cx="70" cy="73" r="8" /></clipPath>
               <clipPath id="clipNearIntents"><rect x="312" y="89" width="34" height="34" rx="7" /></clipPath>
-              <clipPath id="clipSolOut"><circle cx="920" cy="44" r="10" /></clipPath>
-              <clipPath id="clipJup"><circle cx="945" cy="55" r="6.5" /></clipPath>
-              <clipPath id="clipHelius"><circle cx="1024" cy="55" r="6.5" /></clipPath>
-              <clipPath id="clipAero"><circle cx="945" cy="118" r="6.5" /></clipPath>
+              <clipPath id="clipSolOut"><circle cx="920" cy="0" r="10" /></clipPath>
+              <clipPath id="clipDex"><circle cx="945" cy="10" r="6.5" /></clipPath>
+              <clipPath id="clipHelius"><circle cx="1024" cy="10" r="6.5" /></clipPath>
               <clipPath id="clipAnyIntents"><rect x="910" y="286" width="20" height="20" rx="5" /></clipPath>
             </defs>
 
@@ -315,80 +322,51 @@ export function SdkPreviewTab(props: {
               {enclaveNodeLabel}
             </text>
 
-            {/* RIGHT EGRESS BEZIER FAN-OUT (x=832 -> x=894) */}
-            <path d="M 832 122 C 864 122, 864 44, 894 44" fill="none" stroke="#525250" strokeWidth="1.25" markerEnd="url(#arrSilver)" />
-            <path d="M 832 146 C 864 146, 864 107, 894 107" fill="none" stroke="#525250" strokeWidth="1.25" markerEnd="url(#arrSilver)" />
-            <path d="M 832 170 L 894 170" fill="none" stroke="#525250" strokeWidth="1.25" markerEnd="url(#arrSilver)" />
-            <path d="M 832 194 C 864 194, 864 233, 894 233" fill="none" stroke="#525250" strokeWidth="1.25" markerEnd="url(#arrSilver)" />
-            <path d="M 832 218 C 864 218, 864 296, 894 296" fill="none" stroke="#767674" strokeWidth="1.25" strokeDasharray="4 4" markerEnd="url(#arrMono)" />
-
-            <path d="M 832 122 C 864 122, 864 44, 894 44" fill="none" stroke="#d4d4d4" strokeWidth="1.25" strokeOpacity="0.6" className="ep-svg-flow" />
-            <path d="M 832 146 C 864 146, 864 107, 894 107" fill="none" stroke="#d4d4d4" strokeWidth="1.25" strokeOpacity="0.6" className="ep-svg-flow" />
-            <path d="M 832 170 L 894 170" fill="none" stroke="#d4d4d4" strokeWidth="1.25" strokeOpacity="0.6" className="ep-svg-flow" />
-            <path d="M 832 194 C 864 194, 864 233, 894 233" fill="none" stroke="#d4d4d4" strokeWidth="1.25" strokeOpacity="0.6" className="ep-svg-flow" />
-
-            {/* RIGHT DESTINATION 1: Solana (Circular sol.png + Jupiter + Helius) */}
-            <rect x="898" y="17" width="202" height="54" rx="8" fill="#111111" stroke="rgba(255,255,255,0.14)" />
-            <image href="/chains/sol.png" x="910" y="34" width="20" height="20" clipPath="url(#clipSolOut)" preserveAspectRatio="xMidYMid slice" />
-            <circle cx="920" cy="44" r="10" fill="none" stroke="rgba(255,255,255,0.18)" strokeWidth="0.9" />
-            <text x="938" y="38" fill="#f4f4f2" fontSize="12.5" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
-              Solana
-            </text>
-            <image href="/logos/jupiter.jpg" x="938.5" y="48.5" width="13" height="13" clipPath="url(#clipJup)" preserveAspectRatio="xMidYMid slice" />
-            <text x="956" y="59" fill="#8f8f8d" fontSize="9.5" fontFamily="Chivo Mono, monospace">
-              Jupiter
-            </text>
-            <image href="/logos/helius.png" x="1017.5" y="48.5" width="13" height="13" clipPath="url(#clipHelius)" preserveAspectRatio="xMidYMid slice" />
-            <text x="1035" y="59" fill="#8f8f8d" fontSize="9.5" fontFamily="Chivo Mono, monospace">
-              Helius
-            </text>
-
-            {/* RIGHT DESTINATION 2: Base (base.svg + Aerodrome) */}
-            <rect x="898" y="80" width="202" height="54" rx="8" fill="#111111" stroke="rgba(255,255,255,0.14)" />
-            <image href="/chains/base.svg" x="910" y="97" width="20" height="20" />
-            <text x="938" y="101" fill="#f4f4f2" fontSize="12.5" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
-              Base
-            </text>
-            <image href="/logos/aerodrome.png" x="938.5" y="111.5" width="13" height="13" clipPath="url(#clipAero)" preserveAspectRatio="xMidYMid slice" />
-            <text x="956" y="122" fill="#8f8f8d" fontSize="9.5" fontFamily="Chivo Mono, monospace">
-              Aerodrome · Fresh W
-            </text>
-
-            {/* RIGHT DESTINATION 3: Robinhood (hood.svg + Uniswap) */}
-            <rect x="898" y="143" width="202" height="54" rx="8" fill="#111111" stroke="rgba(255,255,255,0.14)" />
-            <image href="/chains/hood.svg" x="910" y="160" width="20" height="20" />
-            <text x="938" y="164" fill="#f4f4f2" fontSize="12.5" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
-              Robinhood
-            </text>
-            <image href="/logos/uni.svg" x="938" y="174.5" width="13" height="13" />
-            <text x="956" y="185" fill="#8f8f8d" fontSize="9.5" fontFamily="Chivo Mono, monospace">
-              Uniswap · Fresh W
-            </text>
-
-            {/* RIGHT DESTINATION 4: NEAR (near.svg + Rhea) */}
-            <rect x="898" y="206" width="202" height="54" rx="8" fill="#111111" stroke="rgba(255,255,255,0.14)" />
-            <image href="/chains/near.svg" x="910" y="223" width="20" height="20" />
-            <text x="938" y="227" fill="#f4f4f2" fontSize="12.5" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
-              NEAR
-            </text>
-            <image href="/logos/rhea-mark.svg" x="938" y="237.5" width="13" height="13" />
-            <text x="956" y="248" fill="#8f8f8d" fontSize="9.5" fontFamily="Chivo Mono, monospace">
-              Rhea · Fresh W
-            </text>
-
-            {/* RIGHT DESTINATION 5: Any Intents Chain (Expandable multi-chain rail) */}
-            <rect x="898" y="269" width="202" height="54" rx="8" fill="#0d0d0d" stroke="rgba(255,255,255,0.24)" strokeDasharray="3 3" />
-            <image href="/logos/near-intents.jpg" x="910" y="286" width="20" height="20" clipPath="url(#clipAnyIntents)" preserveAspectRatio="xMidYMid slice" />
-            <rect x="910" y="286" width="20" height="20" rx="5" fill="none" stroke="rgba(255,255,255,0.18)" strokeWidth="0.9" />
-            <text x="938" y="290" fill="#f4f4f2" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
-              Any Intents Chain
-            </text>
-            <text x="1088" y="289" textAnchor="end" fill="#a3a3a1" fontSize="9.5" fontFamily="Chivo Mono, monospace">
-              35+
-            </text>
-            <text x="938" y="311" fill="#8f8f8d" fontSize="9.2" fontFamily="Chivo Mono, monospace">
-              All chains Intents reach
-            </text>
+            {DESTINATION_VENUES.map((v, index) => {
+              const start = 120 + index * 20;
+              const y = 35 + index * 54;
+              const path = `M 832 ${start} C 864 ${start}, 864 ${y}, 894 ${y}`;
+              return (
+                <g key={v.chain}>
+                  <path d={path} fill="none" stroke="#525250" strokeWidth="1.25" markerEnd="url(#arrSilver)" />
+                  <path d={path} fill="none" stroke="#d4d4d4" strokeWidth="1.2" strokeOpacity="0.6" className="ep-svg-flow" />
+                  <g transform={`translate(0 ${y})`}>
+                    <rect x="898" y="-23" width="202" height="46" rx="8" fill="#111111" stroke="rgba(255,255,255,0.14)" />
+                    <image href={v.chainIcon} x="910" y="-10" width="20" height="20" clipPath={v.chainRound ? "url(#clipSolOut)" : undefined} />
+                    <text x="938" y="-5" fill="#f4f4f2" fontSize="12.5" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
+                      {v.chain}
+                    </text>
+                    <image href={v.dexIcon} x="938.5" y="3.5" width="13" height="13" clipPath={v.dexRound ? "url(#clipDex)" : undefined} />
+                    <text x="956" y="14" fill="#8f8f8d" fontSize="9.5" fontFamily="Chivo Mono, monospace">
+                      {v.dex}{!v.rpc && " · Fresh W"}
+                    </text>
+                    {v.rpc && (
+                      <>
+                        <image href={v.rpc.icon} x="1017.5" y="3.5" width="13" height="13" clipPath="url(#clipHelius)" />
+                        <text x="1035" y="14" fill="#8f8f8d" fontSize="9.5" fontFamily="Chivo Mono, monospace">
+                          {v.rpc.label}
+                        </text>
+                      </>
+                    )}
+                  </g>
+                </g>
+              );
+            })}
+            <path d="M 832 220 C 864 220, 864 305, 894 305" fill="none" stroke="#767674" strokeWidth="1.25" strokeDasharray="4 4" markerEnd="url(#arrMono)" />
+            <g transform="translate(0 9)">
+              <rect x="898" y="273" width="202" height="46" rx="8" fill="#0d0d0d" stroke="rgba(255,255,255,0.24)" strokeDasharray="3 3" />
+              <image href="/logos/near-intents.jpg" x="910" y="286" width="20" height="20" clipPath="url(#clipAnyIntents)" preserveAspectRatio="xMidYMid slice" />
+              <rect x="910" y="286" width="20" height="20" rx="5" fill="none" stroke="rgba(255,255,255,0.18)" strokeWidth="0.9" />
+              <text x="938" y="290" fill="#f4f4f2" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
+                Any Intents Chain
+              </text>
+              <text x="1088" y="289" textAnchor="end" fill="#a3a3a1" fontSize="9.5" fontFamily="Chivo Mono, monospace">
+                35+
+              </text>
+              <text x="938" y="311" fill="#8f8f8d" fontSize="9.2" fontFamily="Chivo Mono, monospace">
+                All chains Intents reach
+              </text>
+            </g>
           </svg>
         </div>
 
@@ -470,7 +448,7 @@ export function SdkPreviewTab(props: {
               <div className="ep-hub-mob-enclave num">{enclaveNodeLabel}</div>
             </div>
 
-            {/* Connector: Solver -> 4 Chains */}
+            {/* Solver destinations */}
             <div className="ep-hub-mob-conn" aria-hidden="true">
               <span className="ep-hub-mob-rail is-bright" />
               <span className="ep-hub-mob-conn-lbl num">
@@ -479,7 +457,7 @@ export function SdkPreviewTab(props: {
               </span>
             </div>
 
-            {/* Stage 4: 2x2 Destination Chain Matrix + Full-Width Any Intents Chain Rail */}
+            {/* Destination chains */}
             <div className="ep-hub-mob-dest-grid">
               {DESTINATION_VENUES.map((v) => (
                 <div key={v.chain} className="ep-hub-dest-tile">
@@ -544,11 +522,12 @@ export function SdkPreviewTab(props: {
               <img src="/chains/sol.png" alt="" width={15} height={15} className="ep-sol-ring" />
               <img src="/chains/base.svg" alt="" width={15} height={15} />
               <img src="/chains/hood.svg" alt="" width={15} height={15} />
+              <img src="/chains/bnb.svg" alt="" width={15} height={15} />
               <img src="/chains/near.svg" alt="" width={15} height={15} />
             </span>
           </div>
           <div className="ep-proof-label">End-to-end private fill</div>
-          <div className="ep-proof-sub">4 chains (up to every chain Intents reach)</div>
+          <div className="ep-proof-sub">5 chains</div>
         </div>
 
         <div className="ep-proof-metric">
@@ -647,13 +626,14 @@ export function SdkPreviewTab(props: {
                 <img src="/chains/sol.png" alt="Solana" width={18} height={18} className="ep-sol-ring" />
                 <img src="/chains/base.svg" alt="Base" width={18} height={18} />
                 <img src="/chains/hood.svg" alt="Robinhood" width={18} height={18} />
+                <img src="/chains/bnb.svg" alt="BNB" width={18} height={18} />
                 <img src="/chains/near.svg" alt="NEAR" width={18} height={18} />
               </span>
               <span className="ep-pillar-meta num">Live Mainnet</span>
             </div>
             <div className="ep-pillar-title">Live Multi-Chain Demand</div>
             <p className="ep-pillar-copy">
-              UNRLZD operates a live production terminal on NEAR and clears private swaps across 4 chains (up to every chain Intents reach) today. Spot volume from Solana, Base, and Robinhood settles directly through NEAR Intents.
+              UNRLZD clears private swaps on 5 chains (Solana, Base, Robinhood, BNB, NEAR) through NEAR Intents.
             </p>
           </article>
 

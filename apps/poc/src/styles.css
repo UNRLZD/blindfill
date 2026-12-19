@@ -669,7 +669,13 @@ input::placeholder {
   gap: 8px;
 }
 
+.top-search-item-l,
+.top-search-item-l .td-sym {
+  min-width: 0;
+}
+
 .top-search-item-r {
+  flex: none;
   font-size: 11.5px;
 }
 
@@ -1062,34 +1068,111 @@ input::placeholder {
 
 .tok-avatar {
   position: relative;
-  border-radius: 50%;
+  display: inline-block;
+  flex: none;
+  vertical-align: middle;
+}
+
+.tok-face {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  border-radius: 24%;
+  overflow: hidden;
   background: var(--bg-raised);
-  border: 1px solid var(--border-strong);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.tok-avatar > img:first-child {
-  border-radius: 50%;
-  object-fit: cover;
-  display: block;
-}
-
-.tok-monogram {
-  font-size: 11px;
-  font-weight: 700;
   color: var(--text-2);
+  font: 600 11px var(--font-num);
 }
 
-.tok-chain-dot {
+.tok-face img,
+.tok-curve {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.tok-face img {
+  position: absolute;
+  inset: 0;
+}
+
+.tok-badge {
   position: absolute;
   right: -2px;
   bottom: -2px;
   border-radius: 50%;
-  background: var(--bg-page);
-  border: 1.5px solid var(--bg-page);
+  object-fit: contain;
+  background: #0b0d0e;
+  box-shadow: 0 0 0 1.5px #0b0d0e;
+}
+
+.tok-network {
+  inset: -3px auto auto -3px;
+}
+
+.tok-symbol,
+.tok-contract,
+.tok-venue,
+.tok-venue > span {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.tok-symbol {
+  gap: 2px 4px;
+}
+
+.tok-contract {
+  max-width: 100%;
+}
+
+.tok-ticker {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tok-suffix {
+  flex: none;
+  color: var(--text-2);
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.tok-percent {
+  flex: none;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.tok-venue {
+  gap: 3px 5px;
+  flex-wrap: wrap;
+  color: #bcbcbc;
+  font: 500 11px/16px var(--font-ui);
+}
+
+.tok-venue > span {
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.tok-venue img {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  object-fit: contain;
+}
+
+.tok-status {
+  color: #919191;
+  font-weight: 400;
 }
 
 .tok-meta {
@@ -2204,7 +2287,7 @@ input::placeholder {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  overflow: hidden;
+  gap: 14px;
 }
 
 .poc-footer-links {
@@ -2324,6 +2407,13 @@ input::placeholder {
   color: var(--text-1);
 }
 
+.poc-col-scroll,
+.ep-proof-scroll,
+.ep-page,
+.mvp-side {
+  padding-bottom: 68px;
+}
+
 .poc-col-scroll {
   flex: 1;
   min-height: 0;
@@ -2347,6 +2437,8 @@ input::placeholder {
 }
 
 .poc-token-id > div {
+  display: grid;
+  gap: 2px;
   min-width: 0;
 }
 
@@ -2361,6 +2453,7 @@ input::placeholder {
 }
 
 .poc-token-sym {
+  min-width: 0;
   font-size: 15px;
   font-weight: 700;
   color: var(--text-1);
@@ -2902,8 +2995,14 @@ input::placeholder {
     display: none;
   }
 
+  .poc-mobile-token-bar > .tok-venue {
+    order: 1;
+    grid-column: 1 / -1;
+  }
+
   .poc-mobile-token-bar {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     width: 100%;
     align-items: center;
     justify-content: space-between;
@@ -3253,11 +3352,13 @@ input::placeholder {
 
 @media (max-width: 639px) {
   .poc-footer-bar {
-    justify-content: center;
+    justify-content: space-between;
+    gap: 6px;
   }
 
   .poc-footer-links {
-    justify-content: center;
+    flex-shrink: 1;
+    justify-content: flex-start;
   }
 }
 
@@ -3658,16 +3759,11 @@ input::placeholder {
   }
 }
 
-/* ---------- 8. Sticky Bottom-Right AI Agent & CLI Command Dock ---------- */
-
+/* The trigger participates in footer layout. Only the expanded console floats. */
 .agent-dock-root {
-  position: fixed;
-  right: 16px;
-  bottom: calc(var(--ticker-h) + 12px);
-  z-index: 45;
+  position: relative;
   display: flex;
-  flex-direction: column;
-  align-items: flex-end;
+  flex: none;
 }
 
 .agent-dock-root.is-open {
@@ -3677,32 +3773,24 @@ input::placeholder {
 .agent-dock-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  padding: 5px 11px 5px 5px;
-  border-radius: 11px;
-  background: rgba(12, 12, 15, 0.94);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow:
-    0 12px 32px rgba(0, 0, 0, 0.65),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  color: #e8e8e5;
+  gap: 5px;
+  height: 23px;
+  padding: 0 7px;
+  border: 1px solid #303030;
+  border-radius: 7px;
+  background: #141414;
+  color: var(--text-2);
   cursor: pointer;
-  transition:
-    transform 160ms var(--ease-out),
-    border-color 160ms ease,
-    background-color 160ms ease,
-    box-shadow 160ms ease;
+  transition: border-color 140ms ease, color 140ms ease;
 }
 
 .agent-dock-trigger:hover {
-  transform: translateY(-1px);
-  border-color: rgba(255, 255, 255, 0.28);
-  background: rgba(16, 16, 20, 0.97);
-  box-shadow:
-    0 16px 36px rgba(0, 0, 0, 0.72),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  border-color: #505050;
+  color: var(--text-1);
+}
+
+.agent-dock-trigger .agent-dock-keycap {
+  display: contents;
 }
 
 .agent-dock-trigger.is-open {
@@ -3735,21 +3823,9 @@ input::placeholder {
   border-radius: 6px;
 }
 
-.agent-dock-trigger-title {
-  font-family: var(--font-ui);
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  color: #e8e8e5;
-  white-space: nowrap;
-}
-
 .agent-dock-trigger-compact {
-  display: none;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: #e8e8e5;
+  font-size: 10.5px;
+  font-weight: 500;
   white-space: nowrap;
 }
 
@@ -3773,7 +3849,9 @@ input::placeholder {
   right: 0;
   bottom: calc(100% + 10px);
   width: 430px;
-  max-width: calc(100vw - 24px);
+  max-width: calc(100vw - 28px);
+  max-height: calc(100dvh - 150px);
+  overflow-y: auto;
   border-radius: 13px;
   background: #0c0c0f;
   border: 1px solid rgba(255, 255, 255, 0.15);
@@ -3781,7 +3859,6 @@ input::placeholder {
     0 24px 64px rgba(0, 0, 0, 0.82),
     0 4px 16px rgba(0, 0, 0, 0.5),
     inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  overflow: hidden;
 }
 
 .agent-dock-dots-band {
@@ -4027,36 +4104,17 @@ input::placeholder {
 }
 
 @media (max-width: 959px) {
-  .app-shell[data-mode="mvp"] .agent-dock-root {
-    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
-  }
-}
-
-@media (max-width: 767px) {
-  .agent-dock-root {
-    right: 12px;
-    bottom: calc(72px + env(safe-area-inset-bottom, 0px));
-    z-index: 45;
-  }
-
-  .agent-dock-console {
-    width: calc(100vw - 24px);
-    max-width: calc(100vw - 24px);
-  }
-}
-
-@media (max-width: 639px) {
   .agent-dock-trigger {
-    gap: 7px;
-    padding: 4px 10px 4px 4px;
+    height: 36px;
   }
 
-  .agent-dock-trigger-title {
+  .mvp-ticker-bar .agent-dock-trigger {
+    height: 46px;
+    border-radius: 12px;
+  }
+
+  .agent-dock-chevron {
     display: none;
-  }
-
-  .agent-dock-trigger-compact {
-    display: inline;
   }
 }
 

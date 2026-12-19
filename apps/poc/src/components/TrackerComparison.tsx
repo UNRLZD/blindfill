@@ -25,7 +25,7 @@ function explorerName(chain: PositionRecord["chain"]): string {
     case "bnb":
       return "BscScan";
     case "robinhood":
-      return "Explorer";
+      return "Robinhood Explorer";
   }
 }
 
@@ -143,7 +143,7 @@ export function TrackerComparison(props: {
               <DotLinkBreaker variant="card" className="ep-pos-empty-breaker" />
             </div>
             <p className="ep-pos-empty-copy">
-              Positions filled across 4 chains (up to every chain Intents reach) aggregate here in fresh derived wallets for partial or full exits back to private USDC.
+              Track positions across 5 chains (Solana, Base, Robinhood, BNB, NEAR). Sell part or all of a position for private USDC.
             </p>
           </div>
         ) : (
@@ -393,7 +393,7 @@ export function TrackerComparison(props: {
 
           {props.positions.length === 0 ? (
             <div className="ep-proof-hint">
-              Execute a live fill to inspect Solscan, Basescan, or Nearblocks receipts with zero public link back to the funding wallet.
+              After a trade, open the receipt on Solscan, Basescan, Robinhood Explorer, BscScan, or Nearblocks.
             </div>
           ) : (
             <div className="ep-proof-list">

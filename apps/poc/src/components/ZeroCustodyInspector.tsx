@@ -95,8 +95,8 @@ export function ZeroCustodyInspector(props: {
               <div className="ep-kpi-lbl">BIP-44 and SLIP-0010 derivation</div>
             </div>
             <div>
-              <div className="ep-kpi-val num">4 Chains</div>
-              <div className="ep-kpi-lbl">Up to every chain Intents reach</div>
+              <div className="ep-kpi-val num">5 chains</div>
+              <div className="ep-kpi-lbl">Solana, Base, Robinhood, BNB, NEAR</div>
             </div>
           </div>
         </div>
@@ -151,7 +151,7 @@ export function ZeroCustodyInspector(props: {
                 <span className="ep-state-text num">03</span>
               </div>
               <div className="ep-custody-col-copy">
-                Filled assets settle on-chain into client-owned addresses across 5 chains (up to every chain Intents reach).
+                Each trade settles into a wallet you control on one of 5 chains.
               </div>
               <div className="ep-custody-marks">
                 <img src="/chains/sol.png" alt="Solana" width={15} height={15} className="ep-sol-ring" />
@@ -274,7 +274,7 @@ export function ZeroCustodyInspector(props: {
                 <div className="ep-tdx-v">
                   <span className={`ep-tdx-val num ${attEval.check?.ok ? "is-bright" : "is-warn"}`}>
                     {attEval.check?.ok
-                      ? "Bound · pinned MRTD, compose hash, enclave app_cert, solverFarId + 4 chain floats"
+                      ? `Bound · pinned MRTD, compose hash, enclave app_cert, solverFarId + ${Object.keys(attestation.chainAddresses).length} chain floats`
                       : `Failed · ${attEval.check?.reason ?? "Binding mismatch"}`}
                   </span>
                 </div>
@@ -437,10 +437,10 @@ export function ZeroCustodyInspector(props: {
 
           <div className="ep-pane-body">
             <p className="ep-body-copy">
-              Verify independent recovery directly against live chain state across 4 chains (up to every chain Intents reach) with zero server permission or operator dependency.
+              Check derived wallet balances on Solana, Base, Robinhood, BNB, and NEAR.
             </p>
 
-            {/* Flat 2x2 Hairline Chain Status Matrix */}
+            {/* Per-chain recovery status */}
             <div className="ep-chain-matrix" aria-label="Per-chain recovery status">
               {CHAINS.map((c) => {
                 const ch = CHAIN_META[c];
@@ -478,7 +478,7 @@ export function ZeroCustodyInspector(props: {
               onClick={runSovereignExitScan}
             >
               <ShieldCheck size={16} strokeWidth={2.1} aria-hidden="true" />
-              <span>{scanning ? "Scanning 4 chains..." : "Scan Derived Wallets Across 4 Chains"}</span>
+              <span>{scanning ? "Scanning 5 chains..." : "Scan wallets across 5 chains"}</span>
             </button>
 
             {scanError && <div className="err-banner">{scanError}</div>}
@@ -516,7 +516,7 @@ export function ZeroCustodyInspector(props: {
             <div className="ep-exit-notes">
               <div className="ep-exit-note">
                 <Check size={13} className="ep-ico-mono" strokeWidth={2.2} aria-hidden="true" />
-                <span>Standard BIP-44 and SLIP-0010 derivation across 4 chains (up to every chain Intents reach).</span>
+                <span>Wallets use BIP-44 and SLIP-0010 derivation across all 5 chains.</span>
               </div>
               <div className="ep-exit-note">
                 <Check size={13} className="ep-ico-mono" strokeWidth={2.2} aria-hidden="true" />

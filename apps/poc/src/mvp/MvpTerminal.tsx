@@ -38,6 +38,7 @@ import "../styles/mvp.css";
 import { extractUserFills } from "./chartMarkers/markers.js";
 import { DotPrivacyShield, DotVeilBridge, HalftoneCorner } from "./dotArt/ConfidentialDotArt.js";
 import { KlineChartPanel } from "./KlineChartPanel.js";
+import { TokenSymbol, TokenVenue } from "../components/TokenFeedRail.js";
 import { MvpTokenAvatar, RetractableRail } from "./RetractableRail.js";
 import { SharePnlModal, type SharePnlData } from "./SharePnlModal.js";
 import {
@@ -116,6 +117,8 @@ function InlineDivergingBar(props: { readonly pct: number; readonly maxAbs: numb
 }
 
 export interface MvpTerminalProps {
+  readonly agentDock?: React.ReactNode;
+  readonly selectedSuffix?: string;
   readonly catalog: readonly CatalogToken[];
   readonly extraPrices?: Readonly<Record<string, number>>;
   readonly selectedToken: CatalogToken | null;
@@ -542,7 +545,9 @@ export function MvpTerminal(props: MvpTerminalProps) {
                     <MvpTokenAvatar token={token} size={34} />
                     <div className="mvp-mob-tokid">
                       <span className="mvp-mob-tokrow">
-                        <span className="mvp-mob-sym">{token.symbol}</span>
+                        <span className="mvp-mob-sym">
+                          <TokenSymbol token={token} suffix={props.selectedSuffix} showProgress={false} />
+                        </span>
                         <ChevronDown size={15} className="mvp-mob-chev" />
                       </span>
                       <span className="mvp-mob-sub">
@@ -556,6 +561,8 @@ export function MvpTerminal(props: MvpTerminalProps) {
                     <span className={`mvp-mob-delta ${chg24.cls}`}>{chg24.text}</span>
                   </div>
                 </div>
+
+                <TokenVenue token={token} />
 
                 {/* Crisp 3-Cell Monochrome Stat Strip */}
                 <div className="mvp-mob-stats num" data-testid="mobile-stat-strip">
@@ -594,7 +601,9 @@ export function MvpTerminal(props: MvpTerminalProps) {
                         aria-label={`Switch token, currently ${token.symbol}`}
                         title="Switch token"
                       >
-                        <span className="mvp-hdr-sym">{token.symbol}</span>
+                        <span className="mvp-hdr-sym">
+                          <TokenSymbol token={token} suffix={props.selectedSuffix} showProgress={false} />
+                        </span>
                         <ChevronDown size={14} className="mvp-hdr-chev" aria-hidden="true" />
                       </button>
                       <div className="mvp-hdr-icons">
@@ -645,6 +654,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                       </div>
                     </div>
 
+                    <TokenVenue token={token} />
                     <div className="mvp-hdr-subrow">
                       <span className="mvp-hdr-name">{token.name}</span>
                       {insights?.createdAtMs && (
@@ -1604,8 +1614,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
         />
       </div>
 
-      {/* 28px Bottom Live Ticker Footer (hidden on <= 959px so sticky action bar owns the bottom dock) */}
-      <footer className="mvp-ticker-bar" aria-label="Live market tickers">
+      <footer className="mvp-ticker-bar">
         <div className="mvp-ticker-left num">
           {tickerDisplay.map((t) => {
             const tri = formatTriPct(t.change24hPct);
@@ -1619,29 +1628,28 @@ export function MvpTerminal(props: MvpTerminalProps) {
           })}
         </div>
         <FooterLinks className="mvp-footer-links" testId="mvp-footer-links" />
+        <div className="mvp-mob-actionbar" data-testid="mobile-action-bar">
+          <button
+            type="button"
+            className={`mvp-mob-act-sell ${hasSelectedOpenPosition ? "is-held" : ""}`}
+            data-testid="mobile-bar-sell-btn"
+            disabled={!token}
+            onClick={() => setMobileTradeSheet("sell")}
+          >
+            Sell
+          </button>
+          <button
+            type="button"
+            className="mvp-mob-act-buy"
+            data-testid="mobile-bar-buy-btn"
+            disabled={!token}
+            onClick={() => setMobileTradeSheet("buy")}
+          >
+            Buy {token?.symbol ?? "Token"}
+          </button>
+        </div>
+        {props.agentDock}
       </footer>
-
-      {/* Flagship UNRLZD Sticky Bottom Action Bar (<= 959px: phone + tablet portrait) */}
-      <div className="mvp-mob-actionbar" data-testid="mobile-action-bar">
-        <button
-          type="button"
-          className={`mvp-mob-act-sell ${hasSelectedOpenPosition ? "is-held" : ""}`}
-          data-testid="mobile-bar-sell-btn"
-          disabled={!token}
-          onClick={() => setMobileTradeSheet("sell")}
-        >
-          Sell
-        </button>
-        <button
-          type="button"
-          className="mvp-mob-act-buy"
-          data-testid="mobile-bar-buy-btn"
-          disabled={!token}
-          onClick={() => setMobileTradeSheet("buy")}
-        >
-          Buy {token?.symbol ?? "Token"}
-        </button>
-      </div>
 
       {/* Slide-Up Mobile Trade Sheet */}
       <AnimatePresence>

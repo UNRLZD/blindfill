@@ -17,7 +17,8 @@ import { motion } from "motion/react";
 import type { CatalogToken, PositionRecord, TokenInsightsResponse } from "../api.js";
 import type { ExecMode, LastExecutionBanner } from "../components/MvpTrenches.js";
 import { SlippageControl } from "../components/SlippageControl.js";
-import { resolveExactDexName, resolveStepperDexLabel } from "../components/TokenFeedRail.js";
+import { resolveLaunchpad } from "../lib/launchpad.js";
+import { resolveStepperDexLabel, TokenVenue } from "../components/TokenFeedRail.js";
 import {
   DEFAULT_BUY_SLIPPAGE_BPS,
   MIN_STEALTH_SPLIT_USD,
@@ -102,7 +103,7 @@ function PressureRow(props: {
   readonly rightLbl: string;
   readonly buyShare: number;
 }) {
-  const pct = Math.max(4, Math.min(96, props.buyShare * 100));
+  const pct = props.buyShare * 100;
   return (
     <div className="mvp-flow-row">
       <div className="mvp-flow-nums">
@@ -116,8 +117,8 @@ function PressureRow(props: {
         </span>
       </div>
       <div className="mvp-pressure-track">
-        <div className="mvp-pressure-buy" style={{ width: `${pct}%` }} />
-        <div className="mvp-pressure-sell" />
+        {pct > 0 && <div className="mvp-pressure-buy" style={{ flex: pct }} />}
+        {pct < 100 && <div className="mvp-pressure-sell" style={{ flex: 100 - pct }} />}
       </div>
     </div>
   );
@@ -354,9 +355,10 @@ export function TradeOrderForm(
   const busy = props.running || props.busySellId !== null;
   const stepperChain: ChainId = props.execChain ?? token?.chain ?? "solana";
   const stepperChainMeta = CHAIN_META[stepperChain];
+  const route = token ? resolveLaunchpad(token).executionVenueLabel : undefined;
   const stepperDexLabel = resolveStepperDexLabel(
     stepperChain,
-    token && token.chain === stepperChain ? token.venue : undefined,
+    token?.chain === stepperChain ? route : undefined,
   );
 
   const selectedOpenGroup = useMemo(() => {
@@ -581,7 +583,7 @@ export function TradeOrderForm(
               <span className="num mvp-summary-val">
                 {props.execMode === "split"
                   ? "2-3 fresh wallets · Included"
-                  : `${token ? resolveExactDexName(token.chain, token.venue) : "Best"} · Included`}
+                  : `${route ?? "Best"} · Included`}
               </span>
             </div>
           </div>
@@ -667,7 +669,7 @@ export function TradeOrderForm(
                 {selectedOpenGroup && sellPlanLegCount > 1
                   ? `${sellPlanLegCount} fresh wallets · Included`
                   : token
-                    ? `${resolveExactDexName(token.chain, token.venue)} · Included`
+                    ? `${route} · Included`
                     : EMPTY_DASH}
               </span>
             </div>
@@ -992,8 +994,6 @@ export function TokenInfoSections(props: {
           <div className="mvp-about-sub">
             <img src={chainMeta.icon} alt="" width={12} height={12} />
             <span>{chainMeta.label}</span>
-            <span className="mvp-sub-sep">·</span>
-            <span>{resolveExactDexName(token.chain, token.venue)}</span>
             {props.insights?.createdAtMs && (
               <>
                 <span className="mvp-sub-sep">·</span>
@@ -1001,6 +1001,7 @@ export function TokenInfoSections(props: {
               </>
             )}
           </div>
+          <TokenVenue token={token} />
         </div>
 
         <div className="mvp-heat-grid">
@@ -1025,37 +1026,31 @@ export function TokenInfoSections(props: {
           })}
         </div>
 
-        <div className="mvp-flows">
-          <PressureRow
-            leftVal={totalTx > 0 ? formatCompactInt(activity?.buys) : EMPTY_DASH}
-            leftLbl="buys"
-            rightVal={totalTx > 0 ? formatCompactInt(activity?.sells) : EMPTY_DASH}
-            rightLbl="sells"
-            buyShare={buyTxShare}
-          />
-          <PressureRow
-            leftVal={
-              totalVol > 0
-                ? formatCompactUsd(activity?.buyVolUsd)
-                : formatCompactUsd((token.vol24hUsd ?? 0) * 0.5)
-            }
-            leftLbl="buy vol"
-            rightVal={
-              totalVol > 0
-                ? formatCompactUsd(activity?.sellVolUsd)
-                : formatCompactUsd((token.vol24hUsd ?? 0) * 0.5)
-            }
-            rightLbl="sell vol"
-            buyShare={buyVolShare}
-          />
-          <PressureRow
-            leftVal={totalMakers > 0 ? formatCompactInt(activity?.buyers) : EMPTY_DASH}
-            leftLbl="buyers"
-            rightVal={totalMakers > 0 ? formatCompactInt(activity?.sellers) : EMPTY_DASH}
-            rightLbl="sellers"
-            buyShare={buyerShare}
-          />
-        </div>
+        {(totalTx > 0 || totalVol > 0 || totalMakers > 0) && (
+          <div className="mvp-flows">
+            {totalTx > 0 && (
+              <PressureRow
+                leftVal={formatCompactInt(activity?.buys)} leftLbl="buys"
+                rightVal={formatCompactInt(activity?.sells)} rightLbl="sells"
+                buyShare={buyTxShare}
+              />
+            )}
+            {totalVol > 0 && (
+              <PressureRow
+                leftVal={activity?.buyVolUsd === 0 ? "$0" : formatCompactUsd(activity?.buyVolUsd)} leftLbl="buy vol"
+                rightVal={activity?.sellVolUsd === 0 ? "$0" : formatCompactUsd(activity?.sellVolUsd)} rightLbl="sell vol"
+                buyShare={buyVolShare}
+              />
+            )}
+            {totalMakers > 0 && (
+              <PressureRow
+                leftVal={formatCompactInt(activity?.buyers)} leftLbl="buyers"
+                rightVal={formatCompactInt(activity?.sellers)} rightLbl="sellers"
+                buyShare={buyerShare}
+              />
+            )}
+          </div>
+        )}
 
         <div className="mvp-social-links">
           {explorerUrl && (
@@ -1117,7 +1112,7 @@ export function TradeTicketPanel(props: TradeTicketProps) {
   const busy = props.running || props.busySellId !== null;
 
   return (
-    <aside className="mvp-ticket" aria-label="Trade ticket" data-testid="mvp-ticket">
+    <aside className="mvp-ticket mvp-side" aria-label="Trade ticket" data-testid="mvp-ticket">
       <TradeOrderForm
         token={props.token}
         catalog={props.catalog}

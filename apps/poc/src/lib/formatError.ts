@@ -7,7 +7,7 @@ export interface FormattedUserError {
 }
 
 export const SETTLEMENT_UNAVAILABLE_COPY =
-  "NEAR Intents private settlement is temporarily unavailable. No funds were moved — please try again shortly.";
+  "NEAR Intents private settlement is temporarily unavailable. No funds were moved. Please try again shortly.";
 
 export const DEX_PROVIDER_UNAVAILABLE_COPY =
   "DEX routing or network provider is temporarily unavailable. Check your positions before retrying.";
@@ -121,7 +121,7 @@ export function formatUserError(err: unknown): FormattedUserError {
     return {
       message:
         rawText ||
-        "On-chain sell succeeded, but private USDC credit is delayed while NEAR Intents recovers. Your credit is journaled for automatic recovery — do not retry.",
+        "On-chain sell succeeded, but private USDC credit is delayed while NEAR Intents recovers. Your credit is journaled for automatic recovery. Do not retry.",
       code: "CREDIT_PENDING",
       stage: "vault",
     };
@@ -130,7 +130,7 @@ export function formatUserError(err: unknown): FormattedUserError {
     return {
       message:
         rawText ||
-        "Settlement confirmation is delayed while NEAR Intents recovers. Your transaction is tracked for automatic recovery — do not retry.",
+        "Settlement confirmation is delayed while NEAR Intents recovers. Your transaction is tracked for automatic recovery. Do not retry.",
       code: "SETTLEMENT_PENDING",
       stage: "vault",
     };
@@ -173,7 +173,7 @@ export function formatUserError(err: unknown): FormattedUserError {
     };
   }
 
-  // 2. Upstream NEAR Intents / 1Click unavailable — strictly requires explicit code, Quoting-unavailable,
+  // 2. Upstream NEAR Intents / 1Click unavailable, strictly requires explicit code, Quoting-unavailable,
   //    or 1Click/intents.far context alongside 5xx / HTML / Cloudflare outage (never misclassifies DEX/RPC 5xx!)
   const isGatewayOutageStatus =
     typeof incomingStatus === "number" &&
@@ -204,7 +204,7 @@ export function formatUserError(err: unknown): FormattedUserError {
     /failed to fetch|networkerror|load failed|network request failed|err_connection|econnrefused/i.test(rawText)
   ) {
     return {
-      message: "Could not reach the BlindFill solver. Check your connection and try again — no funds were moved.",
+      message: "Could not reach the BlindFill solver. Check your connection and try again. No funds were moved.",
       code: incomingCode ?? "NETWORK_ERROR",
       stage: incomingStage ?? "solver",
     };
@@ -277,7 +277,7 @@ export function formatUserError(err: unknown): FormattedUserError {
   // 7. Quote expired
   if (/quote expired|unknown or expired (?:sell )?quote/i.test(rawText)) {
     return {
-      message: "Quote expired before execution. No funds were moved — please try again.",
+      message: "Quote expired before execution. No funds were moved. Please try again.",
       code: incomingCode ?? "QUOTE_EXPIRED",
       stage: incomingStage ?? "solver",
     };
@@ -329,7 +329,7 @@ export function formatUserError(err: unknown): FormattedUserError {
   const cleaned = stripRawMarkupAndJson(rawText);
   if (!cleaned || cleaned.length < 4 || /^HTTP\s+\d{3}$/i.test(cleaned) || /^Unexpected token/i.test(cleaned)) {
     return {
-      message: "Trade request could not be completed. No funds were moved — please try again.",
+      message: "Trade request could not be completed. No funds were moved. Please try again.",
       code: incomingCode ?? "SOLVER_ERROR",
       stage: incomingStage ?? "solver",
     };

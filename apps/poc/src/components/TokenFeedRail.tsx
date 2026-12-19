@@ -1,15 +1,16 @@
 import { useMemo, useState } from "react";
 import { Search, X } from "lucide-react";
 import type { ChainId } from "@unrlzd/blindfill";
-import type { CatalogToken } from "../api.js";
+import { cleanTokenIcon, logoProxyUrl, type CatalogToken } from "../api.js";
+import { contractSuffixes, resolveLaunchpad } from "../lib/launchpad.js";
 import "../styles/poc.css";
 
 export const CHAIN_META: Record<ChainId, { label: string; short: string; icon: string; dexName: string }> = {
-  solana: { label: "Solana", short: "SOL", icon: "/chains/sol.png", dexName: "Jupiter" },
+  solana: { label: "Solana", short: "SOL", icon: "/chains/sol.svg", dexName: "Jupiter" },
   base: { label: "Base", short: "BASE", icon: "/chains/base.svg", dexName: "Aerodrome" },
   robinhood: { label: "Robinhood", short: "HOOD", icon: "/chains/hood.svg", dexName: "Uniswap" },
   near: { label: "NEAR", short: "NEAR", icon: "/chains/near.svg", dexName: "Rhea" },
-  bnb: { label: "BNB Chain", short: "BNB", icon: "/chains/bnb.svg", dexName: "Four.meme / PCS" },
+  bnb: { label: "BNB Chain", short: "BNB", icon: "/chains/bnb.svg", dexName: "PancakeSwap" },
 };
 
 const GENERIC_DEX_PLACEHOLDER_RE = /\b(?:SOL|BASE|HOOD|BNB|NEAR|Robinhood|Base|Solana)\s+DEX\b/i;
@@ -36,7 +37,7 @@ export function resolveStepperDexLabel(chain: ChainId, venue?: string): string {
 
 const FILTER_OPTIONS: readonly { id: "all" | ChainId; label: string; icon?: string }[] = [
   { id: "all", label: "All" },
-  { id: "solana", label: "SOL", icon: "/chains/sol.png" },
+  { id: "solana", label: "SOL", icon: "/chains/sol.svg" },
   { id: "base", label: "BASE", icon: "/chains/base.svg" },
   { id: "robinhood", label: "HOOD", icon: "/chains/hood.svg" },
   { id: "bnb", label: "BNB", icon: "/chains/bnb.svg" },
@@ -83,26 +84,110 @@ export function formatTriPct(v: number | undefined): { text: string; cls: "pos" 
   return v > 0 ? { text: `▲ ${abs}%`, cls: "pos" } : { text: `▼ ${abs}%`, cls: "neg" };
 }
 
-export function TokenAvatar(props: { readonly token: CatalogToken; readonly size?: number }) {
-  const [broken, setBroken] = useState(false);
-  const size = props.size ?? 32;
-  const ch = CHAIN_META[props.token.chain];
-  const dotSize = size >= 36 ? 14 : 12;
+const DIRECT_ICON_ORIGINS = new Set([
+  "https://static.four.meme",
+  "https://cdn.dexscreener.com",
+  "https://dd.dexscreener.com",
+  "https://coin-images.coingecko.com",
+  "https://assets.coingecko.com",
+  "https://assets.geckoterminal.com",
+]);
+
+export function resolveSafeTokenIconSrc(value?: string | null) {
+  const icon = cleanTokenIcon(value);
+  if (!icon) return undefined;
+  if (/^\/(?![\/\\])/.test(icon)) return icon;
+  try {
+    const url = new URL(icon);
+    if (url.protocol !== "https:" || url.username || url.password) return undefined;
+    if (DIRECT_ICON_ORIGINS.has(url.origin)) {
+      return url.href;
+    }
+    return logoProxyUrl(url.href);
+  } catch {
+    return undefined;
+  }
+}
+
+// The rounded rect starts at (10, 1). Advance 10 units along its top edge to twelve o'clock.
+const CURVE_OFFSET = -100 * 10 / (4 * 20 + 2 * Math.PI * 9);
+const CURVE_RECT = { x: 1, y: 1, width: 38, height: 38, rx: 9, ry: 9, pathLength: 100 };
+
+export function TokenAvatar({ token, size = 32 }: { readonly token: CatalogToken; readonly size?: number }) {
+  const [failedSrc, setFailedSrc] = useState<string>();
+  const src = resolveSafeTokenIconSrc(token.icon);
+  const chain = CHAIN_META[token.chain];
+  const { launchpadLogo, launchpadLabel, progress, strokeColor } = resolveLaunchpad(token);
+  const arc = progress && Math.max(4, progress);
+  const badgeSize = Math.round(size * 0.4);
   return (
     <span className="tok-avatar" style={{ width: size, height: size }}>
-      {props.token.icon && !broken ? (
-        <img
-          src={props.token.icon}
-          alt={props.token.symbol}
-          width={size}
-          height={size}
-          loading="lazy"
-          onError={() => setBroken(true)}
-        />
-      ) : (
-        <span className="tok-monogram">{props.token.symbol.slice(0, 2).toUpperCase()}</span>
+      <span className="tok-face" style={{ inset: progress === null ? 0 : "8%" }}>
+        {src && failedSrc !== src ? (
+          <img src={src} alt="" loading="lazy" onError={() => setFailedSrc(src)} />
+        ) : (
+          <span aria-hidden="true">{token.symbol.slice(0, 2).toUpperCase()}</span>
+        )}
+      </span>
+      {progress !== null && (
+        <svg className="tok-curve" viewBox="0 0 40 40" fill="none" strokeWidth={2} aria-hidden="true">
+          <rect {...CURVE_RECT} stroke="#252a30" />
+          {arc !== null && arc > 0 && (
+            <rect {...CURVE_RECT} stroke={strokeColor} strokeDashoffset={CURVE_OFFSET}
+              strokeDasharray={`${arc} ${100 - arc}`} />
+          )}
+        </svg>
       )}
-      <img src={ch.icon} alt={ch.short} className="tok-chain-dot" width={dotSize} height={dotSize} />
+      {launchpadLogo && launchpadLabel && (
+        <img className="tok-badge tok-origin" src={launchpadLogo} alt={launchpadLabel}
+          title={launchpadLabel} width={badgeSize} height={badgeSize} />
+      )}
+      <img className={launchpadLogo ? "tok-badge tok-network" : "tok-badge"} src={chain.icon}
+        alt={chain.label} title={chain.label} width={launchpadLogo ? 11 : badgeSize}
+        height={launchpadLogo ? 11 : badgeSize} />
+    </span>
+  );
+}
+
+function CurvePercent({ progress, color }: { progress: number; color: string }) {
+  const text = progress > 0 && progress < 0.1 ? "<0.1" : Math.min(progress, 99.9).toFixed(1);
+  return <span className="tok-percent num" style={{ color }} title="Bonding curve">{text}%</span>;
+}
+
+export function TokenSymbol({ token, suffix, showProgress = true }: {
+  token: CatalogToken;
+  suffix?: string;
+  showProgress?: boolean;
+}) {
+  const { progress, strokeColor } = resolveLaunchpad(token);
+  return (
+    <span className="tok-symbol" title={token.address}>
+      <span className="tok-contract">
+        <span className="tok-ticker">{token.symbol}</span>
+        {suffix && <span className="tok-suffix num">·{suffix}</span>}
+      </span>
+      {showProgress && progress !== null && <CurvePercent progress={progress} color={strokeColor} />}
+    </span>
+  );
+}
+
+export function TokenVenue({ token }: { token: CatalogToken }) {
+  const info = resolveLaunchpad(token);
+  return (
+    <span className="tok-venue">
+      {info.launchpadLogo && (
+        <span><img src={info.launchpadLogo} alt="" />{info.launchpadLabel}</span>
+      )}
+      {info.isGraduated && <span className="tok-status">· Graduated →</span>}
+      {info.progress !== null && (
+        <span className="tok-status">
+          {info.launchpadLogo && "· "}Bonding Curve
+          <CurvePercent progress={info.progress} color={info.strokeColor} />
+        </span>
+      )}
+      {(!info.isBonding || !info.launchpadLogo) && (
+        <span><img src={info.executionVenueLogo} alt="" /><span>{info.executionVenueLabel}</span></span>
+      )}
     </span>
   );
 }
@@ -122,6 +207,7 @@ export function TokenFeedRail(props: {
   const query = props.query !== undefined ? props.query : localQuery;
   const setQuery = props.onQueryChange ?? setLocalQuery;
 
+  const suffixes = useMemo(() => contractSuffixes(props.catalog), [props.catalog]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return props.catalog.filter((t) => {
@@ -207,9 +293,11 @@ export function TokenFeedRail(props: {
                 onClick={() => props.onSelectToken(t)}
               >
                 <div className="tok-left">
-                  <TokenAvatar token={t} size={32} />
+                  <TokenAvatar token={t} size={36} />
                   <div className="tok-meta">
-                    <div className="tok-sym">{t.symbol}</div>
+                    <div className="tok-sym">
+                      <TokenSymbol token={t} suffix={suffixes.get(`${t.chain}:${t.address}`)} />
+                    </div>
                     <div className="tok-price-sub num">{formatTokenPrice(t.priceUsd)}</div>
                   </div>
                 </div>
