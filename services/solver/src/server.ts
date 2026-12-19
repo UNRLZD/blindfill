@@ -874,6 +874,47 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         return;
       }
 
+      if (req.method === "POST" && path === "/v1/admin/beta-invites") {
+        if (!isValidAdminToken(req, deps.founderAdminToken)) {
+          sendJson(res, 403, { error: "Forbidden" }, cors);
+          return;
+        }
+        if (!deps.betaAuth) {
+          sendJson(res, 503, { error: "Private beta auth is not configured on this solver" }, cors);
+          return;
+        }
+        const body = await readBody<{ inviteSpec?: string; inviteSpecs?: readonly string[] }>(req);
+        const specs = Array.isArray(body.inviteSpecs)
+          ? body.inviteSpecs
+          : typeof body.inviteSpec === "string"
+            ? [body.inviteSpec]
+            : [];
+        if (specs.length === 0 || specs.length > 50) {
+          sendJson(res, 400, { error: "Provide between 1 and 50 invite specs" }, cors);
+          return;
+        }
+        const minted = specs.map((s) => deps.betaAuth!.addInvite(s));
+        logEvent(30, "founder beta invites minted", { count: minted.length });
+        sendJson(res, 200, { minted }, cors);
+        return;
+      }
+
+      if (req.method === "POST" && path === "/v1/admin/beta-invites/revoke") {
+        if (!isValidAdminToken(req, deps.founderAdminToken)) {
+          sendJson(res, 403, { error: "Forbidden" }, cors);
+          return;
+        }
+        if (!deps.betaAuth) {
+          sendJson(res, 503, { error: "Private beta auth is not configured on this solver" }, cors);
+          return;
+        }
+        const body = await readBody<{ inviteId?: string }>(req);
+        const result = deps.betaAuth.revokeInvite(body.inviteId ?? "");
+        logEvent(30, "founder beta invite revoked", { inviteId: result.inviteId, revoked: result.revoked });
+        sendJson(res, 200, result, cors);
+        return;
+      }
+
       if (req.method === "GET" && path === "/v1/admin/telemetry") {
         if (!isValidAdminToken(req, deps.founderAdminToken)) {
           sendJson(res, 403, { error: "Forbidden" }, cors);

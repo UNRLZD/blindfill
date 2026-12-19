@@ -92,6 +92,24 @@ interface ConfiguredBetaInvite {
   readonly kolId?: string;
 }
 
+interface PersistedDynamicInvite {
+  readonly inviteId: string;
+  readonly codeDigestHex: string;
+  readonly codeHint: string;
+  readonly isFoundingBeta: boolean;
+  readonly kolId?: string;
+  readonly revoked?: boolean;
+  readonly createdAtMs: number;
+}
+
+export interface MintedBetaInviteResult {
+  readonly inviteId: string;
+  readonly codeHint: string;
+  readonly isFoundingBeta: boolean;
+  readonly kolId: string | null;
+  readonly alreadyExists: boolean;
+}
+
 interface PendingChallengeRecord {
   readonly challengeId: string;
   readonly inviteId: string;
@@ -241,10 +259,13 @@ export class BetaAuthGuard {
   private readonly now: () => number;
   private readonly configuredInvites: ConfiguredBetaInvite[] = [];
   private readonly invitesById = new Map<string, ConfiguredBetaInvite>();
+  private readonly dynamicInvites = new Map<string, PersistedDynamicInvite>();
+  private readonly revokedInviteIds = new Set<string>();
   private readonly pendingChallenges = new Map<string, PendingChallengeRecord>();
   private readonly sessionsByToken = new Map<string, BetaSession>();
   private readonly persistedBindings = new Map<string, PersistedBetaBinding>();
   private readonly statePath?: string;
+  private readonly dynamicInvitesPath?: string;
   private paused = false;
 
   readonly maxSwapUsd: number;
@@ -289,6 +310,33 @@ export class BetaAuthGuard {
     if (opts.journalDir) {
       mkdirSync(opts.journalDir, { recursive: true, mode: 0o700 });
       this.statePath = join(opts.journalDir, "beta-auth.json");
+      this.dynamicInvitesPath = join(opts.journalDir, "beta-invites.json");
+      const savedDynamic = readJsonSafe<Record<string, PersistedDynamicInvite>>(this.dynamicInvitesPath);
+      if (savedDynamic && typeof savedDynamic === "object") {
+        for (const [id, rec] of Object.entries(savedDynamic)) {
+          if (!rec || typeof rec !== "object") continue;
+          if (typeof rec.codeDigestHex !== "string" || !/^[0-9a-f]{64}$/i.test(rec.codeDigestHex)) continue;
+          const cleanId = typeof rec.inviteId === "string" && rec.inviteId.trim() ? rec.inviteId.trim() : id;
+          this.dynamicInvites.set(cleanId, rec);
+          if (rec.revoked) {
+            this.revokedInviteIds.add(cleanId);
+            continue;
+          }
+          if (seenDigests.has(rec.codeDigestHex.toLowerCase()) || this.invitesById.has(cleanId)) continue;
+          seenDigests.add(rec.codeDigestHex.toLowerCase());
+          idx += 1;
+          const invite: ConfiguredBetaInvite = {
+            index: idx,
+            inviteId: cleanId,
+            codeDigest: Buffer.from(rec.codeDigestHex, "hex"),
+            codeHint: typeof rec.codeHint === "string" ? rec.codeHint : "***",
+            isFoundingBeta: Boolean(rec.isFoundingBeta),
+            ...(typeof rec.kolId === "string" && rec.kolId.trim() ? { kolId: rec.kolId.trim() } : {}),
+          };
+          this.configuredInvites.push(invite);
+          this.invitesById.set(cleanId, invite);
+        }
+      }
       const saved = readJsonSafe<Record<string, PersistedBetaBinding>>(this.statePath);
       if (saved && typeof saved === "object") {
         for (const [inviteId, row] of Object.entries(saved)) {
@@ -347,7 +395,94 @@ export class BetaAuthGuard {
         matched = invite;
       }
     }
+    if (matched && this.revokedInviteIds.has(matched.inviteId)) return null;
     return matched;
+  }
+
+  private persistDynamicInvites(): void {
+    if (!this.dynamicInvitesPath) return;
+    atomicWriteJson(this.dynamicInvitesPath, Object.fromEntries(this.dynamicInvites.entries()));
+  }
+
+  /**
+   * Dynamically mints a Private Beta / KOL invite at runtime (persisted as HMAC-SHA256 digest only — zero raw codes on disk).
+   */
+  addInvite(rawSpec: string): MintedBetaInviteResult {
+    const parsed = parseInviteSpec(rawSpec);
+    if (!parsed) throw new Error("Beta invite spec cannot be empty");
+    const digest = this.digestInviteCode(parsed.code);
+    const digestHex = digest.toString("hex");
+    const inviteId = `beta-${digestHex.slice(0, 12)}`;
+    const existing = this.invitesById.get(inviteId);
+    if (existing && !this.revokedInviteIds.has(inviteId)) {
+      return {
+        inviteId: existing.inviteId,
+        codeHint: existing.codeHint,
+        isFoundingBeta: existing.isFoundingBeta,
+        kolId: existing.kolId ?? null,
+        alreadyExists: true,
+      };
+    }
+    this.revokedInviteIds.delete(inviteId);
+    const codeHint = maskInviteCode(parsed.code);
+    const invite: ConfiguredBetaInvite = {
+      index: this.configuredInvites.length + 1,
+      inviteId,
+      codeDigest: digest,
+      codeHint,
+      isFoundingBeta: parsed.isFoundingBeta,
+      ...(parsed.kolId ? { kolId: parsed.kolId } : {}),
+    };
+    const pos = this.configuredInvites.findIndex((i) => i.inviteId === inviteId);
+    if (pos >= 0) {
+      this.configuredInvites[pos] = invite;
+    } else {
+      this.configuredInvites.push(invite);
+    }
+    this.invitesById.set(inviteId, invite);
+    this.dynamicInvites.set(inviteId, {
+      inviteId,
+      codeDigestHex: digestHex,
+      codeHint,
+      isFoundingBeta: parsed.isFoundingBeta,
+      ...(parsed.kolId ? { kolId: parsed.kolId } : {}),
+      createdAtMs: this.now(),
+    });
+    this.persistDynamicInvites();
+    return {
+      inviteId,
+      codeHint,
+      isFoundingBeta: invite.isFoundingBeta,
+      kolId: invite.kolId ?? null,
+      alreadyExists: false,
+    };
+  }
+
+  /** Revokes a beta invite immediately and invalidates any active bearer sessions for it. */
+  revokeInvite(inviteId: string): { revoked: boolean; inviteId: string } {
+    const cleanId = typeof inviteId === "string" ? inviteId.trim() : "";
+    if (!cleanId) throw new Error("inviteId is required");
+    const existing = this.invitesById.get(cleanId);
+    if (!existing) return { revoked: false, inviteId: cleanId };
+    this.revokedInviteIds.add(cleanId);
+    for (const [tok, sess] of this.sessionsByToken.entries()) {
+      if (sess.inviteId === cleanId) this.sessionsByToken.delete(tok);
+    }
+    for (const [cid, ch] of this.pendingChallenges.entries()) {
+      if (ch.inviteId === cleanId) this.pendingChallenges.delete(cid);
+    }
+    const prevDyn = this.dynamicInvites.get(cleanId);
+    this.dynamicInvites.set(cleanId, {
+      inviteId: cleanId,
+      codeDigestHex: prevDyn?.codeDigestHex ?? existing.codeDigest.toString("hex"),
+      codeHint: existing.codeHint,
+      isFoundingBeta: existing.isFoundingBeta,
+      ...(existing.kolId ? { kolId: existing.kolId } : {}),
+      revoked: true,
+      createdAtMs: prevDyn?.createdAtMs ?? this.now(),
+    });
+    this.persistDynamicInvites();
+    return { revoked: true, inviteId: cleanId };
   }
 
   private persistBindings(): void {
@@ -659,7 +794,8 @@ export class BetaAuthGuard {
     let totalSwapCount = 0;
     let totalVolumeUsd = 0;
 
-    const invites: BetaInviteTelemetryRow[] = this.configuredInvites.map((inv) => {
+    const activeConfigured = this.configuredInvites.filter((inv) => !this.revokedInviteIds.has(inv.inviteId));
+    const invites: BetaInviteTelemetryRow[] = activeConfigured.map((inv) => {
       const binding = this.persistedBindings.get(inv.inviteId);
       const swapTimestampsMs = binding?.swapTimestampsMs ?? [];
       const rowSwapCount = binding?.totalSwapCount ?? 0;

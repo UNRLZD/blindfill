@@ -433,4 +433,40 @@ describe("BetaAuthGuard", () => {
     expect(() => new BetaAuthGuard({ masterSecret: "ok", inviteSpecs: ["code:kol="] })).toThrow(/kol modifier/);
     expect(() => new BetaAuthGuard({ masterSecret: "ok", inviteSpecs: [":founding"] })).toThrow(/missing invite code/);
   });
+
+  it("supports dynamic founder mint/revoke persisted as HMAC digest only (zero raw code on disk) across restarts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "beta-dyn-"));
+    try {
+      const alice = makeTestIdentity(0x91);
+      const guard1 = new BetaAuthGuard({ masterSecret: "dyn-secret", inviteSpecs: [], journalDir: dir });
+      const minted = guard1.addInvite("founder-beta-live-01:founding:kol=alice");
+      expect(minted.alreadyExists).toBe(false);
+      expect(minted.isFoundingBeta).toBe(true);
+      expect(minted.kolId).toBe("alice");
+
+      // Zero raw invite code persisted on disk
+      const diskText = readFileSync(join(dir, "beta-invites.json"), "utf8");
+      expect(diskText).not.toContain("founder-beta-live-01");
+
+      // Restart preserves dynamic invite & authenticates cleanly
+      const guard2 = new BetaAuthGuard({ masterSecret: "dyn-secret", inviteSpecs: [], journalDir: dir });
+      const ch = guard2.issueChallenge("founder-beta-live-01", alice.farAccountId, alice.publicKeyB58);
+      const sig = alice.signHex(ch.challenge);
+      const sess = guard2.verifyChallenge(ch.challengeId, sig);
+      expect(sess.isFoundingBeta).toBe(true);
+      expect(sess.kolId).toBe("alice");
+      expect(guard2.getSession(sess.sessionToken)).not.toBeNull();
+
+      // Revoking invalidates active session + rejects future logins + persists across restart
+      const rev = guard2.revokeInvite(minted.inviteId);
+      expect(rev.revoked).toBe(true);
+      expect(guard2.getSession(sess.sessionToken)).toBeNull();
+      expect(() => guard2.issueChallenge("founder-beta-live-01", alice.farAccountId, alice.publicKeyB58)).toThrow(/Invalid beta invite code/);
+
+      const guard3 = new BetaAuthGuard({ masterSecret: "dyn-secret", inviteSpecs: [], journalDir: dir });
+      expect(() => guard3.issueChallenge("founder-beta-live-01", alice.farAccountId, alice.publicKeyB58)).toThrow(/Invalid beta invite code/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
