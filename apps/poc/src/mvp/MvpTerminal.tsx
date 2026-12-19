@@ -71,7 +71,7 @@ import {
 } from "./format.js";
 import { isPlausibleLiveTick } from "./klineMath.js";
 
-const TICKER_ORDER = ["NEAR", "SOL", "ETH", "BTC"] as const;
+const TICKER_ORDER = ["NEAR", "SOL", "ETH", "BNB", "BTC"] as const;
 
 type LowerTab = "trades" | "positions" | "privacy" | "info";
 
@@ -1098,7 +1098,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                       <div className="mvp-table-empty mvp-table-empty-shield">
                         <DotPrivacyShield size={44} dim={0.9} testId="positions-empty-shield" />
                         <span>
-                          No positions yet. Buy any token to track live PnL across Solana, Base, Robinhood, and NEAR.
+                          No positions yet. Buy any token to track live PnL across Solana, Base, Robinhood, BNB, and NEAR.
                         </span>
                       </div>
                     ) : (

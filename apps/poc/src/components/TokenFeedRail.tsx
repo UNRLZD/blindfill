@@ -12,7 +12,7 @@ export const CHAIN_META: Record<ChainId, { label: string; short: string; icon: s
   bnb: { label: "BNB Chain", short: "BNB", icon: "/chains/bnb.svg", dexName: "Four.meme / PCS" },
 };
 
-const GENERIC_DEX_PLACEHOLDER_RE = /\b(?:SOL|BASE|HOOD|NEAR|Robinhood|Base|Solana)\s+DEX\b/i;
+const GENERIC_DEX_PLACEHOLDER_RE = /\b(?:SOL|BASE|HOOD|BNB|NEAR|Robinhood|Base|Solana)\s+DEX\b/i;
 
 export function resolveExactDexName(chain: ChainId, venue?: string): string {
   const trimmed = venue?.trim() ?? "";

@@ -12,6 +12,7 @@ const CHAIN_MARKS = [
   { label: "Solana", src: "/chains/sol.png", round: true },
   { label: "Base", src: "/chains/base.svg", round: false },
   { label: "Robinhood", src: "/chains/hood.svg", round: false },
+  { label: "BNB", src: "/chains/bnb.svg", round: false },
   { label: "NEAR", src: "/chains/near.svg", round: false },
 ];
 
