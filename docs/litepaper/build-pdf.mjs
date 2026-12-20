@@ -426,7 +426,7 @@ function buildHtml(doc) {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>${escapeHtml(doc.title)} · Technical Litepaper v2.1</title>
+<title>${escapeHtml(doc.title)} · Technical Litepaper v2.2</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chivo+Mono:wght@400;500;600&family=Schibsted+Grotesk:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap" />
@@ -436,7 +436,7 @@ function buildHtml(doc) {
     margin: 0.64in 0.72in 0.64in 0.72in;
 
     @top-left {
-      content: "BLINDFILL PROTOCOL · VERSION 2.1";
+      content: "BLINDFILL PROTOCOL · VERSION 2.2";
       font-family: "Chivo Mono", "SF Mono", Menlo, monospace;
       font-size: 6.8pt;
       font-weight: 500;
@@ -1048,7 +1048,7 @@ function buildHtml(doc) {
     <div class="cover-meta-grid">
       <div class="cover-meta-cell">
         <div class="meta-k">Edition</div>
-        <div class="meta-v">Version 2.1</div>
+        <div class="meta-v">Version 2.2</div>
       </div>
       <div class="cover-meta-cell">
         <div class="meta-k">Published</div>
@@ -1080,7 +1080,7 @@ function buildHtml(doc) {
         </div>
         <div class="telemetry-cell">
           <div class="telemetry-val">39+</div>
-          <div class="telemetry-lbl">Reachable Intents chains (4 live ref. impl.)</div>
+          <div class="telemetry-lbl">Reachable Intents chains (5 live ref. impl.)</div>
         </div>
         <div class="telemetry-cell">
           <div class="telemetry-val">7.8 KB</div>
@@ -1095,7 +1095,7 @@ function buildHtml(doc) {
     </section>
 
     <div class="cover-footnote">
-      <span>Protocol Reference: confidential.unrealized.trade</span>
+      <span>Docs &amp; Reference: docs.unrealized.trade/blindfill · confidential.unrealized.trade</span>
       <span>Source: github.com/UNRLZD/blindfill</span>
     </div>
   </header>
@@ -1103,7 +1103,7 @@ function buildHtml(doc) {
   <main>
     ${doc.bodyHtml}
     <div class="colophon">
-      <span>UNRLZD · BlindFill Protocol Technical Litepaper v2.1</span>
+      <span>UNRLZD · BlindFill Protocol Technical Litepaper v2.2</span>
       <span>Dual-Licensed MIT / Apache-2.0 · December 2026</span>
     </div>
   </main>

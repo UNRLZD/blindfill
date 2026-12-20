@@ -2,7 +2,7 @@
 
 BlindFill is a confidential multi-chain spot execution protocol that separates private, compliant cash clearing on NEAR Confidential Intents (`intents.far`) from public DEX execution through competitive, stateless Fast-Fill Solvers.
 
-A trader keeps one private stablecoin balance inside `intents.far` under device-local `raw_ed25519` keys. On a buy, Layer 1 private payment finalizes with `$0.000` fee and zero public transactions on NEAR mainnet. A stateless Solver then spends its own native chain float on the target DEX and sends swap output into a fresh, zero-history wallet `W_i` derived on the user's device. Because cash clearing runs on NEAR Intents, one private balance reaches any network NEAR Intents connects (over 35 chains across SVM, EVM, NEAR, and other ecosystems as Solvers attach chain executors). Solvers hold `$0` in resting user funds and hold zero long-tail token inventory.
+A trader keeps one private stablecoin balance inside `intents.far` under device-local `raw_ed25519` keys. On a buy, Layer 1 private payment finalizes with `$0.000` fee and zero public transactions on NEAR mainnet. A stateless Solver then spends its own native chain float on the target DEX and sends swap output into a fresh, zero-history wallet `W_i` derived on the user's device. Because cash clearing runs on NEAR Intents, one private balance reaches any network NEAR Intents connects (`39+` chains across SVM, EVM, NEAR, and other ecosystems as Solvers attach chain executors). Solvers hold `$0` in resting user funds, hold zero long-tail token inventory, and require zero BN254 shielded pools.
 
 [Public Docs](https://docs.unrealized.trade/blindfill/) | [Multi-Chain Terminal](https://confidential.unrealized.trade) | [BNB Terminal](https://bnb.unrealized.trade) | [Intel TDX Attestation](https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d) | [Protocol Litepaper (PDF)](docs/BlindFill-Litepaper.pdf) | [Litepaper (Markdown)](docs/LITEPAPER.md) | [Updates (@UNRLZDtrade)](https://x.com/UNRLZDtrade) | [Contact](https://t.me/cudam321)
 
@@ -21,7 +21,7 @@ A trader keeps one private stablecoin balance inside `intents.far` under device-
     |  Native gas float + intents.far USDC only (zero long-tail inventory)
     |  Atomic FloatLedger locking, AutoRebalancer, live Intel TDX enclave
     v
-  Any Supported Chain DEX (SVM / EVM / NEAR / 35+ Chains)
+  Any Supported Chain DEX (SVM / EVM / NEAR / 39+ Chains)
     |  Public swap from Solver float straight to recipient W_i
     v
   Fresh Zero-History Wallet W_i (user-owned)
@@ -30,19 +30,28 @@ A trader keeps one private stablecoin balance inside `intents.far` under device-
 
 Public block explorers record one event: a shared Solver address swaps native float on a public DEX and sends tokens to an address with zero prior history. No on-chain edge connects `W_i` to the trader's `intents.far` balance, deposit source, or other token wallets.
 
-Sells run in reverse with closed-loop HMAC provenance. The Solver confirms that `W_i` received the tokens from a prior BlindFill fill and builds an unsigned exit transaction (NEP-366 `DelegateAction` on NEAR with zero gas paid by `W_i`, a fee-sponsored versioned swap on Solana that reclaims ATA and PumpSwap rent, or EIP-1559 steps on EVM chains paid by pre-funded `gasDustWei`). The user signs locally with `W_i`, and net USDC credits back to the user's `intents.far` account. For larger entries on thin pools, `planStealthSplit` breaks a buy across 2 to 5 fresh wallets with odd basis-point weights and random block delays.
+Sells run in reverse with closed-loop HMAC provenance. The Solver confirms that `W_i` received the tokens from a prior BlindFill fill and builds an unsigned exit transaction (NEP-366 `DelegateAction` on NEAR with zero gas paid by `W_i`, a fee-sponsored versioned swap on Solana that reclaims ATA and PumpSwap rent, or EIP-1559 steps on EVM chains paid by pre-funded gas dust). The user signs locally with `W_i`, and net USDC credits back to the user's `intents.far` account. For larger entries on thin pools, `planStealthSplit` breaks a buy across 2 to 5 fresh wallets with odd basis-point weights and random block delays.
+
+### Protocol Architecture vs Current Stage (Phase 1)
+
+| Dimension | Protocol Architecture | Live Today (Phase 1 Reference Stack) |
+| --- | --- | --- |
+| **Chain reach** | Any network NEAR Intents connects (`39+` chains across EVM, SVM, NEAR, and beyond) | `5` live mainnets: BNB Chain (`56`), Solana, Base (`8453`), Robinhood Chain (`4663`), NEAR |
+| **Solver market** | Open network of competing Intel TDX Solvers with deep hedged native float | Single attested UNRLZD reference Solver (`solver.unrealized.trade`) with bounded float and `AutoRebalancer` |
+| **Layer 1 transport** | Direct WebSocket Solver Bus (`~0.2–0.4 s` projected shard finality) | 1Click HTTP polling (`~2.95 s` median finality) pending direct Solver Bus activation |
+| **Custody & compliance** | `$0` resting custody, device-only keys, SHIELD screening + HMAC provenance, zero BN254 lock-in | Active on mainnet today with full client-side RPC self-recovery (`scanDerivedWallets`) |
 
 ## Repository and Language Strategy
 
 | Path | Role |
 | --- | --- |
-| [`packages/sdk`](packages/sdk) | `@unrlzd/blindfill` ESM SDK (`7.7 KB` gzipped, `@noble/curves` and `@noble/hashes` only) |
+| [`packages/sdk`](packages/sdk) | `@unrlzd/blindfill` ESM SDK (`7.8 KB` gzipped, `@noble/curves` and `@noble/hashes` only) |
 | [`services/solver`](services/solver) | Reference Fast-Fill Solver daemon, VM executors, `FloatLedger`, `AutoRebalancer`, and `SettlementTransport` |
 | [`apps/poc`](apps/poc) | Web terminal and protocol inspector running at `confidential.unrealized.trade` |
 | [`deploy/`](deploy) | Phala Cloud Intel TDX (`dstack`) Compose stacks (pinned GHCR digest) and reverse proxy configs |
 | [`docs/`](docs) | Protocol litepaper (`BlindFill-Litepaper.pdf`, `LITEPAPER.md`) |
 
-`@unrlzd/blindfill` (`7.7 KB` gzipped ESM, with `@noble/curves` and `@noble/hashes` as its only runtime dependencies) and `apps/poc` are written in TypeScript so trading terminals, browser wallets, and bots can import the SDK directly without WASM wrappers or native bindings. `services/solver` runs live inside a reproducible Phala Cloud Intel TDX enclave today as the TypeScript reference implementation because end-to-end swap time is dominated by external DEX routing and RPC network I/O. A native static Rust enclave binary (`solver-rs`, using `zeroize` for secret wiping and a minimal reproducible Intel TDX build footprint) is planned alongside direct Solver Bus WebSocket activation.
+`@unrlzd/blindfill` (`7.8 KB` gzipped ESM, with `@noble/curves` and `@noble/hashes` as its only runtime dependencies) and `apps/poc` are written in TypeScript so trading terminals, browser wallets, and bots can import the SDK directly without WASM wrappers or native bindings. `services/solver` runs live inside a reproducible Phala Cloud Intel TDX enclave today as the TypeScript reference implementation because end-to-end swap time is dominated by external DEX routing and RPC network I/O. A native static Rust enclave binary (`solver-rs`, using `zeroize` for secret wiping and a minimal reproducible Intel TDX build footprint) is planned alongside direct Solver Bus WebSocket activation.
 
 ## Quickstart
 

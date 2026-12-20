@@ -143,8 +143,8 @@ export function renderFigure1Architecture() {
   <text x="387" y="213.5" text-anchor="middle" font-family="${SANS}" font-size="6.4" fill="#525250">Solana · Jupiter v2</text>
 
   <rect x="429" y="190" width="69" height="30" fill="#ffffff" stroke="#b8b8b5" stroke-width="0.75"/>
-  <text x="463.5" y="202.5" text-anchor="middle" font-family="${SANS}" font-size="7.7" font-weight="600" fill="#0a0a0a">EVM Rollups</text>
-  <text x="463.5" y="213.5" text-anchor="middle" font-family="${SANS}" font-size="6.4" fill="#525250">Base · RH · L2s</text>
+  <text x="463.5" y="202.5" text-anchor="middle" font-family="${SANS}" font-size="7.7" font-weight="600" fill="#0a0a0a">EVM Chains</text>
+  <text x="463.5" y="213.5" text-anchor="middle" font-family="${SANS}" font-size="6.4" fill="#525250">BSC · Base · RH</text>
 
   <rect x="503" y="190" width="65" height="30" fill="#ffffff" stroke="#b8b8b5" stroke-width="0.75"/>
   <text x="535.5" y="202.5" text-anchor="middle" font-family="${SANS}" font-size="7.7" font-weight="600" fill="#0a0a0a">NEAR</text>
@@ -494,7 +494,7 @@ export function renderFigure4Latency() {
 
   <!-- Title & Legend Header -->
   <rect x="12" y="12" width="656" height="36" fill="#f6f6f5" stroke="#d4d4d2" stroke-width="0.75"/>
-  <text x="22" y="26" font-family="${MONO}" font-size="7.6" font-weight="600" letter-spacing="0.05em" fill="#0a0a0a">EMPIRICAL MAINNET BUY LATENCY (SECONDS) · FOUR-CHAIN REFERENCE (DEC 9, 2026)</text>
+  <text x="22" y="26" font-family="${MONO}" font-size="7.6" font-weight="600" letter-spacing="0.05em" fill="#0a0a0a">EMPIRICAL MAINNET BUY LATENCY (SECONDS) · FOUR-CHAIN BASELINE (DEC 9, 2026)</text>
 
   <!-- Legend Row -->
   <rect x="22" y="34" width="10" height="8" fill="#0a0a0a"/>
