@@ -11189,4 +11189,177 @@ describe("@unrlzd/blindfill-solver", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("OneClickFarTransport.createAdminDepositQuote + /v1/admin/topup-quote & /v1/admin/topup-status enforce echoed recipient and 18-decimal BSC precision", async () => {
+    const seedHex = "22".repeat(32);
+    const seenQuoteBodies: Array<Record<string, unknown>> = [];
+    let forceBadRecipient = false;
+    let forceLowMinOut = false;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/v0/quote")) {
+        const reqBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        seenQuoteBodies.push(reqBody);
+        return new Response(
+          JSON.stringify({
+            quoteRequest: {
+              ...reqBody,
+              recipient: forceBadRecipient ? "f".repeat(64) : reqBody.recipient,
+            },
+            quote: {
+              depositAddress:
+                String(reqBody.originAsset).includes("bnb-") ||
+                String(reqBody.originAsset).includes("base-") ||
+                String(reqBody.originAsset).includes("arb-") ||
+                String(reqBody.originAsset).includes("eth-")
+                  ? "0x1111111111111111111111111111111111111111"
+                  : "deposit1click.near",
+              amountIn: String(reqBody.amount),
+              amountInFormatted: "50",
+              amountInUsd: "50.00",
+              amountOut: "49950000",
+              amountOutFormatted: "49.95",
+              minAmountOut: forceLowMinOut ? "1000000" : "49500000",
+              amountOutUsd: "49.95",
+              timeEstimate: 25,
+              deadline: "2027-01-01T00:00:00.000Z",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/v0/status?depositAddress=")) {
+        return new Response(
+          JSON.stringify({
+            status: "SUCCESS",
+            updatedAt: "2026-12-20T19:00:00.000Z",
+            swapDetails: {
+              amountInFormatted: "50",
+              amountOutFormatted: "49.95",
+              originChainTxHashes: [{ hash: "0xorigin123" }],
+              destinationChainTxHashes: [],
+              intentHashes: ["intent-abc"],
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const faucetTransport = new OneClickFarTransport({
+      apiKey: "test-1click-key",
+      solverSeedHex: seedHex,
+      fetchFn: fakeFetch,
+    });
+
+    // Reject spoofed recipient in echoed quoteRequest
+    forceBadRecipient = true;
+    await expect(
+      faucetTransport.createAdminDepositQuote({
+        originAsset: "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        destinationAsset: "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        amountRaw: "50000000",
+        amountUsd: 50,
+        refundTo: "refund.near",
+        originAddrKind: "near",
+      }),
+    ).rejects.toThrow(/recipient/i);
+    forceBadRecipient = false;
+
+    // Reject degraded minAmountOut (< 95% of USD input)
+    forceLowMinOut = true;
+    await expect(
+      faucetTransport.createAdminDepositQuote({
+        originAsset: "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        destinationAsset: "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        amountRaw: "50000000",
+        amountUsd: 50,
+        refundTo: "refund.near",
+        originAddrKind: "near",
+      }),
+    ).rejects.toThrow(/too low/i);
+    forceLowMinOut = false;
+
+    const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: "UNRL-SEED-0001" });
+    const dg = new DemoGuard({
+      masterSecret: "topup-test-secret",
+      inviteCodes: ["UNRL-SEED-0001"],
+      maxBudgetUsd: 10,
+      maxSwapUsd: 5,
+    });
+    const { server } = createSolverServer({
+      config,
+      oneClickApiKey: "test-1click-key",
+      founderAdminToken: "admin-topup-secret",
+      demoModeOnly: true,
+      settlement: faucetTransport,
+      demoFaucetTransport: faucetTransport,
+      ledger: new FloatLedger(),
+      demoGuard: dg,
+      executors: {
+        bnb: { getSolverAddress: () => "0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52" } as never,
+        near: { getSolverAddress: () => "87ea8fb0343f98d7ef9bd08bcd4e241c8b15821b46a91788b24c5f3ea12a6b6c" } as never,
+      },
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = (server.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      // Unauthenticated -> 403
+      const r403 = await fetch(`${baseUrl}/v1/admin/topup-quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ target: "faucet", assetKey: "bsc-usdc", amountUsd: 50 }),
+      });
+      expect(r403.status).toBe(403);
+
+      // Prototype key, coerced string amount, zero EVM refund, and Arbitrum without explicit refund -> all 400
+      for (const badBody of [
+        { target: "faucet", assetKey: "constructor", amountUsd: 50 },
+        { target: "faucet", assetKey: "bsc-usdc", amountUsd: "50" },
+        { target: "faucet", assetKey: "bsc-usdc", amountUsd: 50, refundTo: "0x0000000000000000000000000000000000000000" },
+        { target: "faucet", assetKey: "arb-usdc", amountUsd: 50 },
+        { target: "faucet", assetKey: "near-usdc", amountUsd: 50, refundTo: "A".repeat(64) },
+      ]) {
+        const rBad = await fetch(`${baseUrl}/v1/admin/topup-quote`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-admin-token": "admin-topup-secret" },
+          body: JSON.stringify(badBody),
+        });
+        expect(rBad.status).toBe(400);
+      }
+
+      // Valid BSC USDC $50 -> exact 18-decimal BigInt 50 * 10^18, default refund to BNB float
+      const rOk = await fetch(`${baseUrl}/v1/admin/topup-quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-admin-token": "admin-topup-secret" },
+        body: JSON.stringify({ target: "faucet", assetKey: "bsc-usdc", amountUsd: 50 }),
+      });
+      expect(rOk.status).toBe(200);
+      const qJson = (await rOk.json()) as {
+        depositAddress: string;
+        amountIn: string;
+        refundTo: string;
+        targetFarId: string;
+      };
+      expect(qJson.depositAddress).toBe("0x1111111111111111111111111111111111111111");
+      expect(qJson.amountIn).toBe("50000000000000000000");
+      expect(qJson.refundTo).toBe("0x02151d84EF543e4EcEF117a1a17A7Eaa9b424f52");
+      expect(qJson.targetFarId).toBe(faucetTransport.getSolverFarId());
+      expect(seenQuoteBodies.at(-1)?.recipientType).toBe("CONFIDENTIAL_INTENTS");
+
+      // Status polling works
+      const rStatus = await fetch(
+        `${baseUrl}/v1/admin/topup-status?depositAddress=${encodeURIComponent(qJson.depositAddress)}`,
+        { headers: { "x-admin-token": "admin-topup-secret" } },
+      );
+      expect(rStatus.status).toBe(200);
+      const stJson = (await rStatus.json()) as { status: string; amountOutFormatted?: string };
+      expect(stJson.status).toBe("SUCCESS");
+      expect(stJson.amountOutFormatted).toBe("49.95");
+    } finally {
+      server.close();
+    }
+  });
 });

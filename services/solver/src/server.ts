@@ -60,7 +60,13 @@ import {
   type SettlementHealthMonitor,
   type SettlementHealthSnapshot,
 } from "./settlement/health-monitor.js";
-import { OneClickFarTransport, type JournalObligation } from "./settlement/oneclick-far.js";
+import {
+  OneClickFarTransport,
+  type AdminDepositQuoteRequest,
+  type AdminDepositQuoteResult,
+  type AdminDepositStatusResult,
+  type JournalObligation,
+} from "./settlement/oneclick-far.js";
 import type { FinalizedPayment, SettlementTransport } from "./settlement/interface.js";
 import { DstackAttestationProvider, type AttestationRequestParams } from "./tee/dstack.js";
 import { getLiveTokenCatalog, resolveVerifiedCatalogToken, type CatalogToken } from "./tokens.js";
@@ -209,6 +215,8 @@ export interface SolverDependencies {
   readonly settlement: SettlementTransport & {
     getSolverFarId(): string;
     getSolverPrivateUsdcBalance?: (assetId: string) => Promise<bigint>;
+    createAdminDepositQuote?: (req: AdminDepositQuoteRequest) => Promise<AdminDepositQuoteResult>;
+    getDepositStatus?: (depositAddress: string) => Promise<AdminDepositStatusResult>;
     recordObligation?: (o: JournalObligation) => void;
     transitionObligation?: (id: string, patch: Partial<JournalObligation>) => void;
     markBroadcastUncertain?: (id: string, txHash?: string) => void;
@@ -1051,6 +1059,223 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           },
           cors,
         );
+        return;
+      }
+
+      if (req.method === "POST" && path === "/v1/admin/topup-quote") {
+        if (!isValidAdminToken(req, deps.founderAdminToken)) {
+          sendJson(res, 403, { error: "Forbidden" }, cors);
+          return;
+        }
+        const rawBody = await readBody<unknown>(req);
+        if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+          sendJson(res, 400, { error: "Invalid JSON body" }, cors);
+          return;
+        }
+        const body = rawBody as {
+          target?: unknown;
+          assetKey?: unknown;
+          amountUsd?: unknown;
+          refundTo?: unknown;
+        };
+        const target =
+          body.target === "solver"
+            ? "solver"
+            : body.target === "faucet" || body.target === undefined
+              ? "faucet"
+              : null;
+        if (!target) {
+          sendJson(res, 400, { error: "target must be 'faucet' or 'solver'" }, cors);
+          return;
+        }
+        const TOPUP_ASSETS: Readonly<
+          Record<
+            string,
+            {
+              readonly chain: string;
+              readonly label: string;
+              readonly symbol: string;
+              readonly decimals: number;
+              readonly assetId: string;
+              readonly refundChain?: ChainId;
+              readonly addrKind: "near" | "evm" | "solana";
+            }
+          >
+        > = {
+          "near-usdc": {
+            chain: "near",
+            label: "NEAR (USDC)",
+            symbol: "USDC",
+            decimals: 6,
+            assetId: "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+            refundChain: "near",
+            addrKind: "near",
+          },
+          "near-usdt": {
+            chain: "near",
+            label: "NEAR (USDT)",
+            symbol: "USDT",
+            decimals: 6,
+            assetId: "nep141:usdt.tether-token.near",
+            refundChain: "near",
+            addrKind: "near",
+          },
+          "base-usdc": {
+            chain: "base",
+            label: "Base (USDC)",
+            symbol: "USDC",
+            decimals: 6,
+            assetId: "nep141:base-0x833589fcd6edb6e08f4c7c32d4f71b54bda02913.omft.near",
+            refundChain: "base",
+            addrKind: "evm",
+          },
+          "bsc-usdc": {
+            chain: "bsc",
+            label: "BNB Chain (USDC)",
+            symbol: "USDC",
+            decimals: 18,
+            assetId: "nep141:bnb-0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d.omdep.near",
+            refundChain: "bnb",
+            addrKind: "evm",
+          },
+          "bsc-usdt": {
+            chain: "bsc",
+            label: "BNB Chain (USDT)",
+            symbol: "USDT",
+            decimals: 18,
+            assetId: "nep141:bnb-0x55d398326f99059ff775485246999027b3197955.omdep.near",
+            refundChain: "bnb",
+            addrKind: "evm",
+          },
+          "sol-usdc": {
+            chain: "solana",
+            label: "Solana (USDC)",
+            symbol: "USDC",
+            decimals: 6,
+            assetId: "nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near",
+            refundChain: "solana",
+            addrKind: "solana",
+          },
+          // No Arbitrum/Ethereum executor in SUPPORTED_CHAINS — require explicit user refundTo so refunds never strand
+          "arb-usdc": {
+            chain: "arbitrum",
+            label: "Arbitrum (USDC)",
+            symbol: "USDC",
+            decimals: 6,
+            assetId: "nep141:arb-0xaf88d065e77c8cc2239327c5edb3a432268e5831.omft.near",
+            addrKind: "evm",
+          },
+          "eth-usdc": {
+            chain: "ethereum",
+            label: "Ethereum (USDC)",
+            symbol: "USDC",
+            decimals: 6,
+            assetId: "nep141:eth-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48.omft.near",
+            addrKind: "evm",
+          },
+        };
+        const assetKey = typeof body.assetKey === "string" ? body.assetKey.trim().toLowerCase() : "";
+        if (!Object.hasOwn(TOPUP_ASSETS, assetKey)) {
+          sendJson(res, 400, { error: "Unsupported top-up asset" }, cors);
+          return;
+        }
+        const asset = TOPUP_ASSETS[assetKey]!;
+        if (
+          typeof body.amountUsd !== "number" ||
+          !Number.isFinite(body.amountUsd) ||
+          body.amountUsd < 5 ||
+          body.amountUsd > 10_000
+        ) {
+          sendJson(res, 400, { error: "amountUsd must be a number between $5 and $10,000" }, cors);
+          return;
+        }
+        const amountUsd = body.amountUsd;
+        const transport = target === "faucet" ? deps.demoFaucetTransport : deps.settlement;
+        if (!transport?.createAdminDepositQuote) {
+          sendJson(
+            res,
+            400,
+            { error: target === "faucet" ? "Demo faucet is not configured" : "Deposit quote is unavailable on this transport" },
+            cors,
+          );
+          return;
+        }
+        const customRefund = typeof body.refundTo === "string" ? body.refundTo.trim() : "";
+        const defaultRefund = asset.refundChain ? executors[asset.refundChain]?.getSolverAddress() ?? "" : "";
+        const refundTo = customRefund || defaultRefund;
+        if (!refundTo) {
+          sendJson(res, 400, { error: `Enter your own refund address on ${asset.chain}` }, cors);
+          return;
+        }
+        let validRefund = false;
+        if (asset.addrKind === "evm") {
+          validRefund = /^0x[0-9a-fA-F]{40}$/.test(refundTo) && !/^0x0{40}$/.test(refundTo);
+        } else if (asset.addrKind === "solana") {
+          try {
+            validRefund = b58Decode(refundTo).length === 32;
+          } catch {
+            validRefund = false;
+          }
+        } else {
+          validRefund =
+            /^[0-9a-f]{64}$/.test(refundTo) ||
+            /^(?=.{2,64}$)(([a-z\d]+[-_])*[a-z\d]+\.)*([a-z\d]+[-_])*[a-z\d]+$/.test(refundTo);
+        }
+        if (!validRefund) {
+          sendJson(res, 400, { error: `Invalid ${asset.chain} refund address format` }, cors);
+          return;
+        }
+        const cents = BigInt(Math.round(amountUsd * 100));
+        const normalizedUsd = Number(cents) / 100;
+        const amountRaw = (cents * 10n ** BigInt(asset.decimals - 2)).toString();
+        const quote = await transport.createAdminDepositQuote({
+          originAsset: asset.assetId,
+          destinationAsset: config.farUsdcAssetId,
+          amountRaw,
+          amountUsd: normalizedUsd,
+          refundTo,
+          originAddrKind: asset.addrKind,
+          slippageBps: 100,
+        });
+        logEvent(30, "founder topup quote created", { target, assetKey, amountUsd: normalizedUsd });
+        sendJson(
+          res,
+          200,
+          {
+            target,
+            assetKey,
+            originChain: asset.chain,
+            originLabel: asset.label,
+            originSymbol: asset.symbol,
+            amountUsd: normalizedUsd,
+            ...quote,
+          },
+          cors,
+        );
+        return;
+      }
+
+      if (req.method === "GET" && path === "/v1/admin/topup-status") {
+        if (!isValidAdminToken(req, deps.founderAdminToken)) {
+          sendJson(res, 403, { error: "Forbidden" }, cors);
+          return;
+        }
+        const depositAddress = (url.searchParams.get("depositAddress") ?? "").trim();
+        if (!depositAddress || depositAddress.length < 8 || depositAddress.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(depositAddress)) {
+          sendJson(res, 400, { error: "Valid depositAddress is required" }, cors);
+          return;
+        }
+        const getStatus = deps.settlement.getDepositStatus
+          ? (addr: string) => deps.settlement.getDepositStatus!(addr)
+          : deps.demoFaucetTransport?.getDepositStatus
+            ? (addr: string) => deps.demoFaucetTransport!.getDepositStatus(addr)
+            : null;
+        if (!getStatus) {
+          sendJson(res, 400, { error: "Deposit status is unavailable on this transport" }, cors);
+          return;
+        }
+        const status = await getStatus(depositAddress);
+        sendJson(res, 200, status, cors);
         return;
       }
 

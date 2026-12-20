@@ -101,6 +101,42 @@ export interface PreparedReverseRebalance {
   readonly independentInUsd: number;
 }
 
+export interface AdminDepositQuoteRequest {
+  readonly originAsset: string;
+  readonly destinationAsset: string;
+  readonly amountRaw: string;
+  readonly amountUsd: number;
+  readonly refundTo: string;
+  readonly originAddrKind: "near" | "evm" | "solana";
+  readonly slippageBps?: number;
+}
+
+export interface AdminDepositQuoteResult {
+  readonly depositAddress: string;
+  readonly depositMemo?: string;
+  readonly amountIn: string;
+  readonly amountInFormatted?: string;
+  readonly amountInUsd?: string;
+  readonly amountOut: string;
+  readonly amountOutFormatted?: string;
+  readonly minAmountOut: string;
+  readonly amountOutUsd?: string;
+  readonly timeEstimateSec: number;
+  readonly expiresAt?: string;
+  readonly targetFarId: string;
+  readonly refundTo: string;
+}
+
+export interface AdminDepositStatusResult {
+  readonly status: string;
+  readonly updatedAt?: string;
+  readonly amountInFormatted?: string;
+  readonly amountOutFormatted?: string;
+  readonly originTxHashes: readonly string[];
+  readonly destinationTxHashes: readonly string[];
+  readonly intentHashes: readonly string[];
+}
+
 function matchesAddress(actual: string | undefined, expected: string): boolean {
   if (typeof actual !== "string" || !actual) return false;
   if (/^0x[0-9a-f]{40}$/i.test(expected) || /^[0-9a-f]{64}$/i.test(expected)) {
@@ -801,6 +837,212 @@ export class OneClickFarTransport implements SettlementTransport {
       minUsdcOutRaw: minOutUsdcRaw,
       amountOutUsd: outUsd,
       independentInUsd: Number(independentInUsd.toFixed(4)),
+    };
+  }
+
+  /**
+   * Generates a 1Click deposit address (`ORIGIN_CHAIN` -> `CONFIDENTIAL_INTENTS`)
+   * targeting this transport's private `intents.far` account (Demo Faucet or Solver USDC hub).
+   * Verifies echoed `quoteRequest` fields, deposit address shape, and minimum USDC output ratio.
+   */
+  async createAdminDepositQuote(req: AdminDepositQuoteRequest): Promise<AdminDepositQuoteResult> {
+    if (!req.originAsset.trim() || !req.destinationAsset.trim() || !req.refundTo.trim()) {
+      throw new Error("Deposit quote missing required asset or refund address");
+    }
+    if (!/^[1-9]\d*$/.test(req.amountRaw)) {
+      throw new Error("Deposit quote amount must be a positive integer");
+    }
+    if (!Number.isFinite(req.amountUsd) || req.amountUsd <= 0) {
+      throw new Error("Deposit quote amountUsd must be positive");
+    }
+    const slippageBps = req.slippageBps ?? 100;
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
+
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.oneClickBaseUrl}/v0/quote`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          dry: false,
+          swapType: "EXACT_INPUT",
+          slippageTolerance: slippageBps,
+          originAsset: req.originAsset,
+          depositType: "ORIGIN_CHAIN",
+          destinationAsset: req.destinationAsset,
+          amount: req.amountRaw,
+          refundTo: req.refundTo,
+          refundType: "ORIGIN_CHAIN",
+          recipient: this.solverAccountId,
+          recipientType: "CONFIDENTIAL_INTENTS",
+          deadline: new Date(Date.now() + 30 * 60_000).toISOString(),
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+    } catch (e) {
+      throw new Error(`1Click deposit quote request failed: ${(e as Error).message}`);
+    }
+
+    const text = await res.text();
+    let body: {
+      quoteRequest?: {
+        originAsset?: string;
+        destinationAsset?: string;
+        depositType?: string;
+        recipient?: string;
+        recipientType?: string;
+        refundTo?: string;
+        refundType?: string;
+      };
+      quote?: {
+        depositAddress?: string;
+        depositMemo?: string;
+        amountIn?: string;
+        amountInFormatted?: string;
+        amountInUsd?: string;
+        amountOut?: string;
+        amountOutFormatted?: string;
+        minAmountOut?: string;
+        amountOutUsd?: string;
+        timeEstimate?: number;
+        deadline?: string;
+      };
+      message?: string;
+    };
+    try {
+      body = JSON.parse(text) as typeof body;
+    } catch {
+      throw new Error(`1Click deposit quote returned non-JSON (${res.status}): ${text.slice(0, 180)}`);
+    }
+    const q = body.quote;
+    if (!res.ok || !q?.depositAddress?.trim() || !q.amountIn || !q.amountOut || !q.minAmountOut) {
+      throw new Error(`1Click deposit quote failed (${res.status}): ${body.message ?? text.slice(0, 180)}`);
+    }
+    const qr = body.quoteRequest;
+    if (!qr) {
+      throw new Error("1Click deposit quote missing echoed quoteRequest");
+    }
+    if (qr.depositType !== "ORIGIN_CHAIN") {
+      throw new Error(`Deposit quoteRequest.depositType mismatch (${qr.depositType})`);
+    }
+    if (qr.recipientType !== "CONFIDENTIAL_INTENTS") {
+      throw new Error(`Deposit quoteRequest.recipientType mismatch (${qr.recipientType})`);
+    }
+    if (qr.refundType !== "ORIGIN_CHAIN") {
+      throw new Error(`Deposit quoteRequest.refundType mismatch (${qr.refundType})`);
+    }
+    if ((qr.recipient ?? "").toLowerCase() !== this.solverAccountId.toLowerCase()) {
+      throw new Error("Deposit quoteRequest.recipient does not match target intents.far account");
+    }
+    if (qr.originAsset !== req.originAsset || qr.destinationAsset !== req.destinationAsset) {
+      throw new Error("Deposit quoteRequest asset mismatch");
+    }
+    if (!matchesAddress(qr.refundTo, req.refundTo)) {
+      throw new Error("Deposit quoteRequest.refundTo mismatch");
+    }
+    if (!/^[1-9]\d*$/.test(q.amountIn) || BigInt(q.amountIn) !== BigInt(req.amountRaw)) {
+      throw new Error(`Deposit quote amountIn ${q.amountIn} != requested ${req.amountRaw}`);
+    }
+    if (!/^[1-9]\d*$/.test(q.amountOut) || !/^[1-9]\d*$/.test(q.minAmountOut)) {
+      throw new Error("Deposit quote returned non-integer output amounts");
+    }
+    // Stablecoin-to-USDC value floor: reject quotes returning < 95% of input USD
+    const outUsdc = BigInt(q.amountOut);
+    const minOutUsdc = BigInt(q.minAmountOut);
+    const minExpectedUsdc = BigInt(Math.floor(req.amountUsd * 0.95 * 1_000_000));
+    if (minOutUsdc > outUsdc || minOutUsdc < minExpectedUsdc) {
+      throw new Error(
+        `Deposit quote output too low (minOut=$${(Number(minOutUsdc) / 1e6).toFixed(2)} for $${req.amountUsd.toFixed(2)} input)`,
+      );
+    }
+    const depositAddress = q.depositAddress.trim();
+    const validDepositAddr =
+      req.originAddrKind === "evm"
+        ? /^0x[0-9a-fA-F]{40}$/.test(depositAddress) && !/^0x0{40}$/.test(depositAddress)
+        : req.originAddrKind === "solana"
+          ? /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(depositAddress)
+          : /^([0-9a-f]{64}|(?=.{2,64}$)(([a-z\d]+[-_])*[a-z\d]+\.)*([a-z\d]+[-_])*[a-z\d]+)$/.test(depositAddress);
+    if (!validDepositAddr) {
+      throw new Error(`Deposit quote returned invalid ${req.originAddrKind} depositAddress`);
+    }
+
+    return {
+      depositAddress,
+      depositMemo: q.depositMemo?.trim() || undefined,
+      amountIn: q.amountIn,
+      amountInFormatted: q.amountInFormatted,
+      amountInUsd: q.amountInUsd,
+      amountOut: q.amountOut,
+      amountOutFormatted: q.amountOutFormatted,
+      minAmountOut: q.minAmountOut,
+      amountOutUsd: q.amountOutUsd,
+      timeEstimateSec: typeof q.timeEstimate === "number" && Number.isFinite(q.timeEstimate) ? q.timeEstimate : 30,
+      expiresAt: q.deadline,
+      targetFarId: this.solverAccountId,
+      refundTo: req.refundTo,
+    };
+  }
+
+  /** Reads live 1Click status for a previously generated deposit address. */
+  async getDepositStatus(depositAddress: string): Promise<AdminDepositStatusResult> {
+    const trimmed = depositAddress.trim();
+    if (!trimmed) throw new Error("depositAddress is required");
+    const headers: Record<string, string> = {};
+    if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
+    let res: Response;
+    try {
+      res = await this.fetchFn(
+        `${this.oneClickBaseUrl}/v0/status?depositAddress=${encodeURIComponent(trimmed)}`,
+        { method: "GET", headers, signal: AbortSignal.timeout(15_000) },
+      );
+    } catch (e) {
+      throw new Error(`1Click deposit status request failed: ${(e as Error).message}`);
+    }
+    const text = await res.text();
+    let body: {
+      status?: string;
+      updatedAt?: string;
+      swapDetails?: {
+        amountInFormatted?: string;
+        amountOutFormatted?: string;
+        originChainTxHashes?: Array<{ hash?: string }>;
+        destinationChainTxHashes?: Array<{ hash?: string }>;
+        intentHashes?: string[];
+      };
+      message?: string;
+    };
+    try {
+      body = JSON.parse(text) as typeof body;
+    } catch {
+      throw new Error(`1Click status returned non-JSON (${res.status})`);
+    }
+    if (!res.ok) {
+      throw new Error(`1Click status failed (${res.status}): ${body.message ?? text.slice(0, 160)}`);
+    }
+    const status = typeof body.status === "string" && body.status.trim() ? body.status.trim().slice(0, 40) : "UNKNOWN";
+    return {
+      status,
+      updatedAt: typeof body.updatedAt === "string" ? body.updatedAt.slice(0, 40) : undefined,
+      amountInFormatted:
+        typeof body.swapDetails?.amountInFormatted === "string"
+          ? body.swapDetails.amountInFormatted.slice(0, 40)
+          : undefined,
+      amountOutFormatted:
+        typeof body.swapDetails?.amountOutFormatted === "string"
+          ? body.swapDetails.amountOutFormatted.slice(0, 40)
+          : undefined,
+      originTxHashes: (body.swapDetails?.originChainTxHashes ?? [])
+        .map((x) => x.hash)
+        .filter((h): h is string => typeof h === "string" && h.length > 0 && h.length <= 128)
+        .slice(0, 10),
+      destinationTxHashes: (body.swapDetails?.destinationChainTxHashes ?? [])
+        .map((x) => x.hash)
+        .filter((h): h is string => typeof h === "string" && h.length > 0 && h.length <= 128)
+        .slice(0, 10),
+      intentHashes: (body.swapDetails?.intentHashes ?? [])
+        .filter((h): h is string => typeof h === "string" && h.length > 0 && h.length <= 128)
+        .slice(0, 10),
     };
   }
 }
