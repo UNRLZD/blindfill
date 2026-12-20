@@ -1107,8 +1107,10 @@ input::placeholder {
   box-shadow: 0 0 0 1.5px #0b0d0e;
 }
 
-.tok-network {
-  inset: -3px auto auto -3px;
+.tok-origin {
+  top: -3px;
+  right: -3px;
+  bottom: auto;
 }
 
 .tok-symbol,

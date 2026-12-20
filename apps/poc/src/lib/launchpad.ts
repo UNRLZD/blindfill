@@ -6,7 +6,6 @@ const LAUNCHPADS = {
   pumpfun: { label: "Pump.fun", logo: "/logos/pumpfun.png", color: "#22c55e" },
   letsbonk: { label: "LetsBonk", logo: "/logos/letsbonk.png", color: "#f59e0b" },
   meteora: { label: "Meteora", logo: "/logos/meteora.svg", color: "#f97316" },
-  unrlzd: { label: "UNRLZD", logo: "/brand/mark-dots-header-1.25x.svg", color: "#50e397" },
 } as const;
 
 export type Launchpad = keyof typeof LAUNCHPADS;
@@ -26,7 +25,6 @@ function originFor(token: TokenIdentity, venue: string): Launchpad | null {
     if (address.endsWith("bonk") || venue.includes("bonk")) return "letsbonk";
     if (venue.includes("met-dbc")) return "meteora";
   }
-  if (token.chain === "near" && /unrlzd|nearlytrade/.test(venue)) return "unrlzd";
   return null;
 }
 

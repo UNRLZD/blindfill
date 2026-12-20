@@ -6,7 +6,7 @@ import { contractSuffixes, resolveLaunchpad } from "../lib/launchpad.js";
 import "../styles/poc.css";
 
 export const CHAIN_META: Record<ChainId, { label: string; short: string; icon: string; dexName: string }> = {
-  solana: { label: "Solana", short: "SOL", icon: "/chains/sol.svg", dexName: "Jupiter" },
+  solana: { label: "Solana", short: "SOL", icon: "/chains/sol.png", dexName: "Jupiter" },
   base: { label: "Base", short: "BASE", icon: "/chains/base.svg", dexName: "Aerodrome" },
   robinhood: { label: "Robinhood", short: "HOOD", icon: "/chains/hood.svg", dexName: "Uniswap" },
   near: { label: "NEAR", short: "NEAR", icon: "/chains/near.svg", dexName: "Rhea" },
@@ -37,7 +37,7 @@ export function resolveStepperDexLabel(chain: ChainId, venue?: string): string {
 
 const FILTER_OPTIONS: readonly { id: "all" | ChainId; label: string; icon?: string }[] = [
   { id: "all", label: "All" },
-  { id: "solana", label: "SOL", icon: "/chains/sol.svg" },
+  { id: "solana", label: "SOL", icon: "/chains/sol.png" },
   { id: "base", label: "BASE", icon: "/chains/base.svg" },
   { id: "robinhood", label: "HOOD", icon: "/chains/hood.svg" },
   { id: "bnb", label: "BNB", icon: "/chains/bnb.svg" },
@@ -139,12 +139,23 @@ export function TokenAvatar({ token, size = 32 }: { readonly token: CatalogToken
         </svg>
       )}
       {launchpadLogo && launchpadLabel && (
-        <img className="tok-badge tok-origin" src={launchpadLogo} alt={launchpadLabel}
-          title={launchpadLabel} width={badgeSize} height={badgeSize} />
+        <img
+          className="tok-badge tok-origin"
+          src={launchpadLogo}
+          alt={launchpadLabel}
+          title={launchpadLabel}
+          width={badgeSize}
+          height={badgeSize}
+        />
       )}
-      <img className={launchpadLogo ? "tok-badge tok-network" : "tok-badge"} src={chain.icon}
-        alt={chain.label} title={chain.label} width={launchpadLogo ? 11 : badgeSize}
-        height={launchpadLogo ? 11 : badgeSize} />
+      <img
+        className="tok-badge tok-chain"
+        src={chain.icon}
+        alt={chain.label}
+        title={chain.label}
+        width={badgeSize}
+        height={badgeSize}
+      />
     </span>
   );
 }

@@ -26,8 +26,8 @@ describe("launchpad identity", () => {
     ["solana", "LetsBonk", "abc", "letsbonk", "Jupiter"],
     ["solana", "Meteora", "abc", null, "Jupiter"],
     ["solana", "met-dbc · Jupiter", "abc", "meteora", "Jupiter"],
-    ["near", "UNRLZD · Rhea", "a.near", "unrlzd", "Rhea"],
-    ["near", "nearlytrade", "b.near", "unrlzd", "Rhea"],
+    ["near", "UNRLZD · Rhea", "a.near", null, "Rhea"],
+    ["near", "nearlytrade", "b.near", null, "Rhea"],
     ["solana", "Jupiter", "abc", null, "Jupiter"],
     ["base", "Aerodrome", "0x4444", null, "Aerodrome"],
     ["base", "Uniswap v3", "0xFFFF", null, "Uniswap v3"],
@@ -65,8 +65,15 @@ describe("launchpad identity", () => {
     expect(avatar(21.8)).toContain('stroke-dasharray="21.8 78.2"');
     expect(avatar(21.8)).toContain('stroke="#22c55e"');
     expect(avatar(100)).not.toContain("<rect");
-    expect(avatar(100)).toContain("/logos/fourmeme.png");
-    expect(avatar(100)).toContain("/chains/bnb.svg");
+    expect(avatar(100)).toContain('class="tok-badge tok-origin" src="/logos/fourmeme.png"');
+    expect(avatar(100)).toContain('class="tok-badge tok-chain" src="/chains/bnb.svg"');
+    // Native DEX tokens (e.g. CAKE on PancakeSwap, PUMP on Solana) must NOT show a launchpad origin badge
+    const solSpot = renderToStaticMarkup(createElement(TokenAvatar, {
+      token: { ...token, chain: "solana", address: "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", symbol: "PUMP", venue: "Jupiter", bondingProgressPct: undefined },
+    }));
+    expect(solSpot).not.toContain("tok-origin");
+    expect(solSpot).toContain('class="tok-badge tok-chain" src="/chains/sol.png"');
+    expect(solSpot).not.toContain("/chains/sol.svg");
   });
 
   it("separates curve and graduation labels without losing the origin", () => {
