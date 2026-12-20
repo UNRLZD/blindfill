@@ -388,6 +388,14 @@ async function fetchDirectFallbackCandles(
   }
 }
 
+function isLiveBrowserEnv(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    /^https?:$/i.test(window.location?.protocol ?? "") &&
+    !window.location.hostname.endsWith(".local")
+  );
+}
+
 export async function fetchCandles(
   chain: ChainId,
   address: string,
@@ -409,6 +417,20 @@ export async function fetchCandles(
         const fj: unknown = await fr.json();
         const agg = aggregateCandles(normalizeCandles(fj), tf === "4H" ? 14_400 : 86_400);
         if (agg.length > 0) return agg;
+      }
+    }
+    if (isLiveBrowserEnv()) {
+      try {
+        const edgeRes = await fetch(
+          `/api/candles?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=${encodeURIComponent(tf)}`,
+          { signal },
+        );
+        if (edgeRes.ok) {
+          const bars = normalizeCandles(await edgeRes.json());
+          if (bars.length > 0) return bars;
+        }
+      } catch {
+        // Fall through to browser direct fallback
       }
     }
     return await fetchDirectFallbackCandles(chain, address, tf, signal);
@@ -825,6 +847,25 @@ export async function fetchTokenInsights(
   } catch {
     // Fall through to direct fallback
   }
+  if ((!result || result.recentTrades.length === 0) && isLiveBrowserEnv() && !signal?.aborted) {
+    try {
+      const edgeRes = await fetch(
+        `/api/insights?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}`,
+        { signal },
+      );
+      if (edgeRes.ok) {
+        const edgeInsights = normalizeTokenInsights(await edgeRes.json());
+        if (edgeInsights) {
+          if (!result) result = edgeInsights;
+          else if (edgeInsights.recentTrades.length > 0) {
+            result = { ...result, recentTrades: edgeInsights.recentTrades };
+          }
+        }
+      }
+    } catch {
+      // Fall through to browser direct fallback
+    }
+  }
   if (!result && !signal?.aborted) {
     result = await fetchDirectFallbackInsights(chain, address, signal);
   }
@@ -1170,7 +1211,7 @@ async function fetchBrowserGeckoChain(chain: ChainId, pages: readonly string[]):
       const baseId = pool.relationships?.base_token?.data?.id;
       if (!baseId) continue;
       const tok = tokMap.get(baseId);
-      if (!tok || seen.has(tok.address)) continue;
+      if (!tok || !tok.icon || seen.has(tok.address)) continue;
       if (BROWSER_STABLE_EXCLUSIONS.has(tok.symbol.toUpperCase())) continue;
       const priceUsd = Number(pool.attributes?.base_token_price_usd ?? 0);
       const liquidityUsd = Number(pool.attributes?.reserve_in_usd ?? 0);

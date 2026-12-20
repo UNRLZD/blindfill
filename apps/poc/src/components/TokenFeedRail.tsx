@@ -86,11 +86,22 @@ export function formatTriPct(v: number | undefined): { text: string; cls: "pos" 
 
 const DIRECT_ICON_ORIGINS = new Set([
   "https://static.four.meme",
+  "https://images.four.meme",
   "https://cdn.dexscreener.com",
   "https://dd.dexscreener.com",
   "https://coin-images.coingecko.com",
   "https://assets.coingecko.com",
   "https://assets.geckoterminal.com",
+  "https://api.unrealized.trade",
+  "https://static.datapi.jup.ag",
+  "https://r2.flap.sh",
+  "https://flap.sh",
+  "https://tokens.pancakeswap.finance",
+  "https://assets-cdn.trustwallet.com",
+  "https://raw.githubusercontent.com",
+  "https://s2.coinmarketcap.com",
+  "https://ipfs.io",
+  "https://arweave.net",
 ]);
 
 export function resolveSafeTokenIconSrc(value?: string | null) {

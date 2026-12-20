@@ -1,6 +1,4 @@
-interface GeckoEnv {
-  readonly COINGECKO_PRO_API_KEY?: string;
-}
+import { fetchGeckoJson, type GeckoEnv } from "./_gecko";
 
 type ChainKey = "solana" | "base" | "robinhood" | "bnb" | "near";
 
@@ -24,7 +22,21 @@ interface CatalogRow {
 }
 
 const TARGET_PER_CHAIN = 20;
+const MAX_CANDIDATES_PER_CHAIN = 48;
 const CHAIN_ORDER: readonly ChainKey[] = ["solana", "base", "robinhood", "bnb", "near"];
+const CHAIN_TO_DS: Readonly<Record<ChainKey, string>> = {
+  solana: "solana",
+  base: "base",
+  robinhood: "robinhood",
+  bnb: "bsc",
+  near: "near",
+};
+const CHAIN_TO_GECKO: Readonly<Record<Exclude<ChainKey, "near">, string>> = {
+  solana: "solana",
+  base: "base",
+  robinhood: "robinhood",
+  bnb: "bsc",
+};
 const EXCLUDED_SYMBOLS = new Set([
   "WBNB", "BNB", "USDT", "USDC", "USDC.E", "USDBC", "BUSD", "USD1", "FDUSD", "USDG", "DAI",
   "WETH", "ETH", "CBETH", "CBBTC", "BTCB", "WBTC", "SOL", "WSOL", "NEAR", "WNEAR",
@@ -45,14 +57,12 @@ function cleanIcon(raw: unknown): string | undefined {
   return s;
 }
 
-async function fetchGecko<T>(path: string, env?: GeckoEnv, timeoutMs = 4_500): Promise<T | null> {
-  const proKey = env?.COINGECKO_PRO_API_KEY?.trim();
-  const base = proKey ? "https://pro-api.coingecko.com/api/v3/onchain" : "https://api.geckoterminal.com/api/v2";
-  const headers: Record<string, string> = proKey
-    ? { accept: "application/json", "x-cg-pro-api-key": proKey }
-    : { accept: "application/json" };
+async function safeJson<T>(url: string, timeoutMs = 4_500, headers?: Record<string, string>): Promise<T | null> {
   try {
-    const r = await fetch(`${base}${path}`, { headers, signal: AbortSignal.timeout(timeoutMs) });
+    const r = await fetch(url, {
+      headers: { accept: "application/json", ...headers },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     if (!r.ok) return null;
     return (await r.json()) as T;
   } catch {
@@ -82,7 +92,7 @@ interface GeckoPoolResp {
 function defaultDexFor(chain: ChainKey, dexId: string): string {
   const d = dexId.toLowerCase();
   if (chain === "bnb") return d.includes("four") ? "Four.meme" : "PancakeSwap";
-  if (chain === "solana") return d.includes("pump") ? "pump.fun · Jupiter" : d.includes("meteora") ? "Jupiter" : "Jupiter";
+  if (chain === "solana") return d.includes("pump") ? "pump.fun · Jupiter" : "Jupiter";
   if (chain === "base") return d.includes("uniswap") ? "Uniswap v3" : "Aerodrome";
   if (chain === "robinhood") return d.includes("uniswap") ? "Uniswap v3" : "Uniswap";
   return "Rhea";
@@ -136,47 +146,124 @@ function parseGecko(chain: ChainKey, j: GeckoPoolResp | null): CatalogRow[] {
 }
 
 async function fetchNearTrending(): Promise<CatalogRow[]> {
-  try {
-    const r = await fetch("https://api.unrealized.trade/v1/trending", {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(5_000),
+  const j = await safeJson<{ upsert?: Array<Record<string, unknown>> }>("https://api.unrealized.trade/v1/trending", 5_000);
+  if (!j?.upsert) return [];
+  const out: CatalogRow[] = [];
+  for (const raw of j.upsert) {
+    const address = typeof raw.id === "string" ? raw.id.trim().toLowerCase() : "";
+    const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
+    if (!address || !symbol || EXCLUDED_SYMBOLS.has(symbol.toUpperCase())) continue;
+    const priceUsd = num(raw.priceUsd);
+    const liquidityUsd = num(raw.liquidityUsd);
+    if (priceUsd <= 0 || liquidityUsd < 500) continue;
+    const stage = typeof raw.stage === "string" ? raw.stage : "";
+    const progressBps = typeof raw.progressBps === "number" ? raw.progressBps : null;
+    const bondingProgressPct =
+      stage === "curve" && progressBps !== null && progressBps < 10_000 ? progressBps / 100 : undefined;
+    out.push({
+      chain: "near",
+      address,
+      symbol,
+      name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : symbol,
+      decimals: typeof raw.decimals === "number" ? raw.decimals : 18,
+      priceUsd,
+      liquidityUsd,
+      vol24hUsd: num(raw.vol24hUsd),
+      mcapUsd: num(raw.mcapUsd),
+      change5mPct: num(raw.change5mPct),
+      change24hPct: num(raw.change24hPct),
+      icon: cleanIcon(raw.icon),
+      venue: "Rhea",
+      bondingProgressPct,
+      executable: true,
     });
-    if (!r.ok) return [];
-    const j = (await r.json()) as { upsert?: Array<Record<string, unknown>> };
-    const out: CatalogRow[] = [];
-    for (const raw of j.upsert ?? []) {
-      const address = typeof raw.id === "string" ? raw.id.trim().toLowerCase() : "";
-      const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
-      if (!address || !symbol || EXCLUDED_SYMBOLS.has(symbol.toUpperCase())) continue;
-      const priceUsd = num(raw.priceUsd);
-      const liquidityUsd = num(raw.liquidityUsd);
-      if (priceUsd <= 0 || liquidityUsd < 500) continue;
-      const stage = typeof raw.stage === "string" ? raw.stage : "";
-      const progressBps = typeof raw.progressBps === "number" ? raw.progressBps : null;
-      const bondingProgressPct =
-        stage === "curve" && progressBps !== null && progressBps < 10_000 ? progressBps / 100 : undefined;
-      out.push({
-        chain: "near",
-        address,
-        symbol,
-        name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : symbol,
-        decimals: typeof raw.decimals === "number" ? raw.decimals : 18,
-        priceUsd,
-        liquidityUsd,
-        vol24hUsd: num(raw.vol24hUsd),
-        mcapUsd: num(raw.mcapUsd),
-        change5mPct: num(raw.change5mPct),
-        change24hPct: num(raw.change24hPct),
-        icon: cleanIcon(raw.icon),
-        venue: "Rhea",
-        bondingProgressPct,
-        executable: true,
-      });
-    }
-    return out;
-  } catch {
-    return [];
   }
+  return out;
+}
+
+async function fetchFourMemeIcon(address: string): Promise<string | undefined> {
+  const j = await safeJson<{ data?: { image?: string } }>(
+    `https://four.meme/meme-api/v1/private/token/get/v2?address=${encodeURIComponent(address)}`,
+    3_500,
+    { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" },
+  );
+  return cleanIcon(j?.data?.image);
+}
+
+async function enrichMissingIconsForChain(
+  chain: ChainKey,
+  rows: CatalogRow[],
+  env?: GeckoEnv,
+): Promise<CatalogRow[]> {
+  const missing = rows.filter((r) => !r.icon);
+  if (missing.length === 0) return rows;
+
+  const iconMap = new Map<string, string>();
+  const dsChain = CHAIN_TO_DS[chain];
+  const addrs = missing.map((r) => (chain === "solana" ? r.address : r.address.toLowerCase()));
+  const chunks: string[][] = [];
+  for (let i = 0; i < addrs.length; i += 28) chunks.push(addrs.slice(i, i + 28));
+
+  const jobs: Promise<void>[] = [];
+
+  for (const chunk of chunks) {
+    jobs.push(
+      safeJson<Array<Record<string, unknown>> | { pairs?: Array<Record<string, unknown>> }>(
+        `https://api.dexscreener.com/tokens/v1/${dsChain}/${chunk.join(",")}`,
+        4_000,
+      ).then((raw) => {
+        const pairs = Array.isArray(raw) ? raw : (raw?.pairs ?? []);
+        for (const p of pairs) {
+          if (p?.chainId !== dsChain) continue;
+          const rawAddr = (p.baseToken as { address?: string } | undefined)?.address?.trim();
+          const img = cleanIcon((p.info as { imageUrl?: string } | undefined)?.imageUrl);
+          if (!rawAddr || !img) continue;
+          const key = chain === "solana" ? rawAddr : rawAddr.toLowerCase();
+          if (!iconMap.has(key)) iconMap.set(key, img);
+        }
+      }),
+    );
+    if (chain !== "near") {
+      const net = CHAIN_TO_GECKO[chain];
+      jobs.push(
+        fetchGeckoJson<{ data?: Array<{ attributes?: { address?: string; image_url?: string | null } }> }>(
+          `/networks/${net}/tokens/multi/${chunk.join(",")}`,
+          env,
+          4_000,
+        ).then((cg) => {
+          for (const item of cg?.data ?? []) {
+            const rawAddr = item.attributes?.address?.trim();
+            const img = cleanIcon(item.attributes?.image_url);
+            if (!rawAddr || !img) continue;
+            const key = chain === "solana" ? rawAddr : rawAddr.toLowerCase();
+            if (!iconMap.has(key)) iconMap.set(key, img);
+          }
+        }),
+      );
+    }
+  }
+
+  if (chain === "bnb") {
+    const fmMissing = missing
+      .filter((r) => r.venue === "Four.meme" || r.address.endsWith("4444") || r.address.endsWith("ffff"))
+      .slice(0, 12);
+    for (const t of fmMissing) {
+      jobs.push(
+        fetchFourMemeIcon(t.address).then((img) => {
+          if (img) iconMap.set(t.address.toLowerCase(), img);
+        }),
+      );
+    }
+  }
+
+  await Promise.all(jobs);
+  if (iconMap.size === 0) return rows;
+  return rows.map((r) => {
+    if (r.icon) return r;
+    const key = chain === "solana" ? r.address : r.address.toLowerCase();
+    const found = iconMap.get(key);
+    return found ? { ...r, icon: found } : r;
+  });
 }
 
 export async function onRequest(context: { readonly request: Request; readonly env?: GeckoEnv }): Promise<Response> {
@@ -185,7 +272,7 @@ export async function onRequest(context: { readonly request: Request; readonly e
   }
 
   const cacheStorage = (globalThis as { caches?: { default?: Cache } }).caches?.default;
-  const cacheKey = new Request("https://confidential.unrealized.trade/api/catalog?v=1", { method: "GET" });
+  const cacheKey = new Request("https://confidential.unrealized.trade/api/catalog?v=2", { method: "GET" });
   if (cacheStorage) {
     try {
       const hit = await cacheStorage.match(cacheKey);
@@ -195,19 +282,29 @@ export async function onRequest(context: { readonly request: Request; readonly e
     }
   }
 
-  const [solverResp, nearExtra, sol1, sol2, base1, base2, bsc1, bsc2, rh1, rh2] = await Promise.all([
-    fetch("https://solver.unrealized.trade/v1/tokens", { headers: { accept: "application/json" }, signal: AbortSignal.timeout(5_000) })
-      .then((r) => (r.ok ? r.json() : { tokens: [] }))
-      .catch(() => ({ tokens: [] })) as Promise<{ tokens?: CatalogRow[] }>,
+  const [
+    solverResp, nearExtra,
+    sol1, sol2, sol3,
+    base1, base2, base3,
+    bsc1, bsc2, bsc3,
+    rh1, rh2, rh3, rh4, rh5,
+  ] = await Promise.all([
+    safeJson<{ tokens?: CatalogRow[] }>("https://solver.unrealized.trade/v1/tokens", 5_000),
     fetchNearTrending(),
-    fetchGecko<GeckoPoolResp>("/networks/solana/trending_pools?include=base_token&page=1", context.env),
-    fetchGecko<GeckoPoolResp>("/networks/solana/pools?include=base_token&sort=h24_volume_usd_desc&page=1", context.env),
-    fetchGecko<GeckoPoolResp>("/networks/base/trending_pools?include=base_token&page=1", context.env),
-    fetchGecko<GeckoPoolResp>("/networks/base/pools?include=base_token&sort=h24_volume_usd_desc&page=1", context.env),
-    fetchGecko<GeckoPoolResp>("/networks/bsc/trending_pools?include=base_token&page=1", context.env),
-    fetchGecko<GeckoPoolResp>("/networks/bsc/pools?include=base_token&sort=h24_volume_usd_desc&page=1", context.env),
-    fetchGecko<GeckoPoolResp>("/networks/robinhood/pools?include=base_token&page=1", context.env),
-    fetchGecko<GeckoPoolResp>("/networks/robinhood/pools?include=base_token&page=2", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/solana/trending_pools?include=base_token&page=1", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/solana/pools?include=base_token&sort=h24_volume_usd_desc&page=1", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/solana/pools?include=base_token&sort=h24_volume_usd_desc&page=2", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/base/trending_pools?include=base_token&page=1", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/base/pools?include=base_token&sort=h24_volume_usd_desc&page=1", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/base/pools?include=base_token&sort=h24_volume_usd_desc&page=2", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/bsc/trending_pools?include=base_token&page=1", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/bsc/pools?include=base_token&sort=h24_volume_usd_desc&page=1", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/bsc/pools?include=base_token&sort=h24_volume_usd_desc&page=2", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/robinhood/pools?include=base_token&page=1", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/robinhood/pools?include=base_token&page=2", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/robinhood/pools?include=base_token&page=3", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/robinhood/pools?include=base_token&page=4", context.env),
+    fetchGeckoJson<GeckoPoolResp>("/networks/robinhood/pools?include=base_token&page=5", context.env),
   ]);
 
   const buckets: Record<ChainKey, Map<string, CatalogRow>> = {
@@ -217,35 +314,72 @@ export async function onRequest(context: { readonly request: Request; readonly e
     bnb: new Map(),
     near: new Map(),
   };
+  const solverKeys = new Set<string>();
+  const seenDiscoveredSym: Record<ChainKey, Set<string>> = {
+    solana: new Set(),
+    base: new Set(),
+    robinhood: new Set(),
+    bnb: new Set(),
+    near: new Set(),
+  };
 
-  const add = (row: CatalogRow) => {
+  const add = (row: CatalogRow, isSolver = false) => {
     const bucket = buckets[row.chain];
     if (!bucket) return;
     const key = row.chain === "solana" ? row.address : row.address.toLowerCase();
+    if (isSolver) solverKeys.add(`${row.chain}:${key}`);
     const cur = bucket.get(key);
     if (!cur) {
-      if (bucket.size < TARGET_PER_CHAIN) bucket.set(key, row);
+      if (!isSolver) {
+        const symKey = row.symbol.trim().toUpperCase();
+        if (seenDiscoveredSym[row.chain].has(symKey)) return;
+        seenDiscoveredSym[row.chain].add(symKey);
+      }
+      if (bucket.size < MAX_CANDIDATES_PER_CHAIN) bucket.set(key, row);
     } else if (row.icon && !cur.icon) {
       bucket.set(key, { ...cur, icon: row.icon });
     }
   };
 
-  // Solver tokens always take first priority on every chain
-  for (const t of solverResp.tokens ?? []) {
-    if (t.chain in buckets) add({ ...t, icon: cleanIcon(t.icon) });
+  for (const t of solverResp?.tokens ?? []) {
+    if (t.chain in buckets) add({ ...t, icon: cleanIcon(t.icon) }, true);
   }
-
   for (const t of nearExtra) add(t);
-  for (const t of [...parseGecko("solana", sol1), ...parseGecko("solana", sol2)]) add(t);
-  for (const t of [...parseGecko("base", base1), ...parseGecko("base", base2)]) add(t);
-  for (const t of [...parseGecko("bnb", bsc1), ...parseGecko("bnb", bsc2)]) add(t);
-  for (const t of [...parseGecko("robinhood", rh1), ...parseGecko("robinhood", rh2)]) add(t);
+  for (const t of [...parseGecko("solana", sol1), ...parseGecko("solana", sol2), ...parseGecko("solana", sol3)]) add(t);
+  for (const t of [...parseGecko("base", base1), ...parseGecko("base", base2), ...parseGecko("base", base3)]) add(t);
+  for (const t of [...parseGecko("bnb", bsc1), ...parseGecko("bnb", bsc2), ...parseGecko("bnb", bsc3)]) add(t);
+  for (const t of [
+    ...parseGecko("robinhood", rh1),
+    ...parseGecko("robinhood", rh2),
+    ...parseGecko("robinhood", rh3),
+    ...parseGecko("robinhood", rh4),
+    ...parseGecko("robinhood", rh5),
+  ]) add(t);
+
+  // Enrich missing icons across every chain in parallel, then select the top 20 per chain prioritizing iconed tokens
+  const enrichedLists = await Promise.all(
+    CHAIN_ORDER.map(async (chain) => {
+      const enriched = await enrichMissingIconsForChain(chain, Array.from(buckets[chain].values()), context.env);
+      const solverIconed: CatalogRow[] = [];
+      const discoveredIconed: CatalogRow[] = [];
+      const fallbackNoIcon: CatalogRow[] = [];
+      for (const r of enriched) {
+        const key = `${chain}:${chain === "solana" ? r.address : r.address.toLowerCase()}`;
+        if (r.icon) {
+          if (solverKeys.has(key)) solverIconed.push(r);
+          else discoveredIconed.push(r);
+        } else {
+          fallbackNoIcon.push(r);
+        }
+      }
+      return [...solverIconed, ...discoveredIconed, ...fallbackNoIcon].slice(0, TARGET_PER_CHAIN);
+    }),
+  );
 
   // Round-robin interleave all 5 chains so "All" shows equal representation across SOL, Base, Robinhood, BNB, NEAR
-  const lists = CHAIN_ORDER.map((c) => Array.from(buckets[c].values()));
   const balanced: CatalogRow[] = [];
   for (let i = 0; i < TARGET_PER_CHAIN; i++) {
-    for (const list of lists) {
+    for (const list of enrichedLists) {
       if (list[i]) balanced.push(list[i]!);
     }
   }
