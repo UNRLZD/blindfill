@@ -4,7 +4,7 @@ BlindFill is a confidential multi-chain spot execution protocol that separates p
 
 A trader keeps one private stablecoin balance inside `intents.far` under device-local `raw_ed25519` keys. On a buy, Layer 1 private payment finalizes with `$0.000` fee and zero public transactions on NEAR mainnet. A stateless Solver then spends its own native chain float on the target DEX and sends swap output into a fresh, zero-history wallet `W_i` derived on the user's device. Because cash clearing runs on NEAR Intents, one private balance reaches any network NEAR Intents connects (over 35 chains across SVM, EVM, NEAR, and other ecosystems as Solvers attach chain executors). Solvers hold `$0` in resting user funds and hold zero long-tail token inventory.
 
-[Live Reference Terminal](https://confidential.unrealized.trade) | [Intel TDX Attestation](https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d) | [Protocol Litepaper (PDF)](docs/BlindFill-Litepaper.pdf) | [Litepaper (Markdown)](docs/LITEPAPER.md) | [Updates (@UNRLZDtrade)](https://x.com/UNRLZDtrade) | [Contact](https://t.me/cudam321)
+[Public Docs](https://docs.unrealized.trade/blindfill/) | [Multi-Chain Terminal](https://confidential.unrealized.trade) | [BNB Terminal](https://bnb.unrealized.trade) | [Intel TDX Attestation](https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d) | [Protocol Litepaper (PDF)](docs/BlindFill-Litepaper.pdf) | [Litepaper (Markdown)](docs/LITEPAPER.md) | [Updates (@UNRLZDtrade)](https://x.com/UNRLZDtrade) | [Contact](https://t.me/cudam321)
 
 ## Protocol Architecture
 
@@ -59,7 +59,7 @@ npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --dry --json
 npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --json
 ```
 
-Pass `--chain <solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), or `--buy-only` to skip the reverse exit. When working inside a local clone of this repository, you can also run `pnpm install && pnpm build && pnpm --silent try -- --code <YOUR_INVITE_CODE> --json` (or `node scripts/try-invite.mjs --code <YOUR_INVITE_CODE> --json`). Device-local root keys and `walletIndex` counters persist in `~/.blindfill-cli/` with `0600` file permissions (`0700` directory) so funded invites are never stranded across runs.
+Pass `--chain <bnb|solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), or `--buy-only` to skip the reverse exit. When working inside a local clone of this repository, you can also run `pnpm install && pnpm build && pnpm --silent try -- --code <YOUR_INVITE_CODE> --json` (or `node scripts/try-invite.mjs --code <YOUR_INVITE_CODE> --json`). Device-local root keys and `walletIndex` counters persist in `~/.blindfill-cli/` with `0600` file permissions (`0700` directory) so funded invites are never stranded across runs.
 
 ### Workspace Build and Verification
 
@@ -123,22 +123,23 @@ if (quote.unsignedPaymentPayload && quote.depositAddress) {
 }
 ```
 
-Full module documentation lives in [packages/sdk/README.md](packages/sdk/README.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [services/solver/README.md](services/solver/README.md).
+Full documentation lives at [docs.unrealized.trade/blindfill](https://docs.unrealized.trade/blindfill/), with package and service specs in [packages/sdk/README.md](packages/sdk/README.md), [ARCHITECTURE.md](ARCHITECTURE.md), and [services/solver/README.md](services/solver/README.md).
 
 ## Reference Implementation, Mainnet Telemetry, and Rollout Phases
 
-### Live Four-Chain Reference Stack
+### Live Five-Chain Reference Stack
 
-UNRLZD runs an open-source reference stack on mainnet inside a verifiable Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, public attestation at [trust.phala.com](https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d)) across four initial networks: NEAR, Solana, Base (chain ID `8453`), and Robinhood Chain (chain ID `4663`). Benchmarks below come from live mainnet execution on December 9, 2026, checked across two independent public RPC providers per chain, plus `pnpm size-check` on this repository.
+UNRLZD runs a reference stack on mainnet inside a verifiable Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, public attestation at [trust.phala.com](https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d)) across five live networks: BNB Smart Chain (chain ID `56`, Four.meme + PancakeSwap V2/V3 + Flap), Solana, Base (chain ID `8453`), Robinhood Chain (chain ID `4663`), and NEAR. The multi-chain terminal runs at [confidential.unrealized.trade](https://confidential.unrealized.trade) and the dedicated BNB Chain terminal runs at [bnb.unrealized.trade](https://bnb.unrealized.trade). Benchmarks below come from live mainnet execution (December 9 baseline across NEAR/Solana/Base/Robinhood and December 19 BNB Smart Chain receipts), verified on public RPCs alongside `pnpm size-check`.
 
 | Metric | Measured Mainnet Result | Details |
 | --- | --- | --- |
 | `intents.far` private transfer | `2.95 s` median (`2,951 ms`) | `$0.000` fee, `0` public NEAR txs, public `intents.near` balance `["0"]` |
+| BNB Chain (`56`) round-trip (Four.meme + PancakeSwap) | `~1–2 s` buy / sell | Refundable `0.00035 BNB` gas dust bundled on buy; verified live on `BLIQ` (Four.meme) and `CAKE` (PancakeSwap) |
 | Base (`8453`) round-trip (`NOICE`) | `0.56 s` buy / `1.14 s` sell | `$0.0056` chain fee, single `Multicall3.aggregate3Value` (swap + sell dust) |
 | Robinhood (`4663`) round-trip (`CASHCAT`) | `1.45 s` buy / `2.70 s` sell | `$0.0193` chain fee, single `Multicall3.aggregate3Value` (swap + sell dust) |
 | Solana round-trip (`Token-2022`) | `1.85 s` buy / `1.83 s` sell | `$0.0028` chain fee, Jupiter Swap v2 `<= 1,232 B` V0 tx, `0 SOL` / `0 ATAs` on full exit |
 | NEAR round-trip (`nene-2250`) | `7.25 s` buy / `FINAL` sell | `$0.0410` total chain fee incl. account init, NEP-366 sell (`0` gas paid by `W_i`) |
-| `@unrlzd/blindfill` bundle | `7.7 KB` gzipped | `21.5 KB` raw ESM (`pnpm size-check` enforces `< 100 KB`) |
+| `@unrlzd/blindfill` bundle | `~8 KB` gzipped | `@noble/curves` + `@noble/hashes` only (`pnpm size-check` enforces `< 100 KB`) |
 
 ### Rollout Phases
 
@@ -147,7 +148,7 @@ UNRLZD runs an open-source reference stack on mainnet inside a verifiable Phala 
 | Settlement transport | 1Click HTTP (`OneClickFarTransport`) | Direct Solver Bus WS (`SolverBusWsTransport`) | Multi-Solver Bus RFQ and auction competition |
 | Layer 1 settlement leg | `2.95 s` median (+`0.99-1.54 s` HTTP setup) | `~0.2-0.4 s` projected direct WS finality | `~0.2-0.4 s` parallel Solver quotes |
 | Execution host | Live Phala Intel TDX (`dstack`, pinned GHCR digest, in-enclave Let's Encrypt ACME TLS via `dstack-ingress:2.8` with `SET_CAA=true`) | Intel TDX + static Rust enclave binary (`solver-rs`) | Independent attested TDX Solvers |
-| Chain reach | 4 reference chains (NEAR, Solana, Base, Robinhood) | Deep native float + automated post-`BUY_STARTED` reconciler | Any chain NEAR Intents connects (35+ chains) |
+| Chain reach | 5 live chains (BNB Chain, Solana, Base, Robinhood, NEAR) | Deep native float + automated post-`BUY_STARTED` reconciler | Any chain NEAR Intents connects (35+ chains) |
 
 ### Custody Boundaries and Security Disclosure
 
@@ -157,7 +158,7 @@ Two-phase cross-layer settlement introduces an active in-flight window of `2-5 s
 
 Live hardware attestation and remaining Phase 2/3 upgrades are separated explicitly:
 
-- Live now (Attested Intel TDX Reference): The reference Solver executes at `https://solver.unrealized.trade` inside a real Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, no SSH, private logs, public hardware TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`), built reproducibly via GitHub Actions and pinned by immutable digest (`ghcr.io/unrlzd/blindfill-solver@sha256:5e5bba576c7c4138b651c7193411bdab75ec5459448c2cc083649f8ffdff3435`). HTTPS terminates inside the enclave with live Let's Encrypt ACME TLS via `dstack-ingress:2.8` (`SET_CAA=true`), and `GET /v1/attestation` serves a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, MRTD `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70`, compose hash `032648fcc52a9d824dd3c5bc2caba885d11edc849be930522c6065c4171fdba8`) binding the live peer TLS SPKI SHA-256, `solverFarId`, and all four chain float addresses directly into Intel TDX hardware `report_data`, with bounded working float, configurable per-invite demo caps (`DEMO_MAX_SESSION_USD`, `DEMO_MAX_SWAP_USD`, `DEMO_MAX_SWAPS_PER_HOUR`), and background `AutoRebalancer` sweeps. Layer 1 transfers currently settle over `OneClickFarTransport`, so the permissioned `intents.far` shard committee, SHIELD screening, and the 1Click HTTP relay observe Layer 1 transfers. Non-TEE or local hosts fall back honestly to `mode: "phase1-non-tee"`.
+- Live now (Attested Intel TDX Reference): The reference Solver executes at `https://solver.unrealized.trade` inside a real Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, no SSH, private logs, public hardware TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`), built reproducibly via GitHub Actions and pinned by immutable digest (`ghcr.io/unrlzd/blindfill-solver@sha256:32104f40ba038ee521e6fc29818d7e8f5a16d88b2f1c8acd1cd9a2b8d1e16cf5`). HTTPS terminates inside the enclave with live Let's Encrypt ACME TLS via `dstack-ingress:2.8` (`SET_CAA=true`), and `GET /v1/attestation` serves a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, MRTD `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70`, compose hash `6d90ca0ceeeba9e89d5c6f7d6e657cc0c6f8732900343f1b30cf5561405ec70f`, RTMR3 `1e36e7766b91274edb7e7912de901b068c8d4d2b7708d033c3b757642301e85d38b940e91a886895fa282b8887991aa3`) binding the live peer TLS SPKI SHA-256, `solverFarId`, and all five chain float addresses directly into Intel TDX hardware `report_data`, with bounded working float, dual-mode Private Beta (`1.50%` Buy / `0.50%` Sell, `20%` Founding discount, `30%` KOL share) + Demo (`$10` recyclable balance, `$5` max swap) access, and background `AutoRebalancer` sweeps. Layer 1 transfers currently settle over `OneClickFarTransport`, so the permissioned `intents.far` shard committee, SHIELD screening, and the 1Click HTTP relay observe Layer 1 transfers. Non-TEE or local hosts fall back honestly to `mode: "phase1-non-tee"`.
 - Phase 2 (upcoming): Direct `SolverBusWsTransport` once a NEAR Confidential Solver Slot is granted, an automated post-`BUY_STARTED` on-chain reconciler, and a static Rust enclave binary (`solver-rs`). Clients enforce hardware verification via `BlindFillClient` (`requireTeeAttestation: true`) using `verifyTdxAttestation` paired with a DCAP `tdxQuoteVerifier`.
 - Phase 3 (target): Multiple independent attested TDX Solvers compete on the Solver Bus across any chain NEAR Intents connects (35+ networks), compressing spreads and distributing public fills across distinct Solver float addresses.
 

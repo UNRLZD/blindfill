@@ -665,6 +665,7 @@ describe("UNRLZD Confidential Trenches MVP", () => {
 
     const { UNRLZD_FOOTER_LINKS } = await import("../components/FooterLinks.js");
     expect(UNRLZD_FOOTER_LINKS).toEqual([
+      { id: "docs", label: "Docs", href: "https://docs.unrealized.trade/blindfill/", external: true },
       { id: "twitter", label: "Twitter", href: "https://x.com/UNRLZDtrade", external: true },
       { id: "github", label: "GitHub", href: "https://github.com/UNRLZD/blindfill", external: true },
       { id: "litepaper", label: "Litepaper", href: "/blindfill-litepaper.pdf", external: true },

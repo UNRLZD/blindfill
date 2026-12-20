@@ -14,8 +14,8 @@ report_data[0..32] = SHA256(
 
 Two deployment templates are provided:
 
-- **`deploy/phala/docker-compose.yml` (Custom-Domain In-Enclave TLS):** Runs `blindfill-solver` on an internal bridge network (`expose: 8080`, zero public host ports) behind `dstack-ingress` (port `443`, Cloudflare DNS-01 ACME). Mounts `dstack_tls:/etc/dstack-tls:ro` (`TLS_CERT_PATH=/etc/dstack-tls/live/${DOMAIN:-ct-api.unrealized.trade}/fullchain.pem`) so `DstackAttestationProvider` extracts the live leaf cert's DER SPKI SHA-256 and automatically re-quotes on cert renewal (`mtime`/`size`/`inode` cache key).
-- **`deploy/phala/docker-compose.gateway.yml` (Phala TEE Gateway `--gateway`):** Single-service stack publishing `8080:8080` to Phala Cloud's built-in TEE Gateway (no `dstack-ingress` or `CF_API_TOKEN` required). `DstackAttestationProvider` binds the enclave's real `app_cert` SPKI SHA-256 from `dstack` `Info` directly into hardware `report_data` (and fails closed if no real cert/SPKI is available).
+- **`deploy/phala/docker-compose.yml` (Custom-Domain In-Enclave TLS):** Runs `blindfill-solver` on an internal bridge network (`expose: 8080`, zero public host ports) behind `dstack-ingress` (port `443`, Cloudflare DNS-01 ACME). Mounts `dstack_evidences:/evidences:ro` (`TLS_CERT_PATH=/evidences/cert-${DOMAIN:-solver.unrealized.trade}.pem`) so `DstackAttestationProvider` extracts the live leaf cert's DER SPKI SHA-256 and automatically re-quotes on cert renewal (`mtime`/`size`/`inode` cache key).
+- **`deploy/phala/docker-compose.gateway.yml` (Phala TEE Gateway `--gateway`):** Single-service stack publishing `8080:8080` to Phala Cloud's built-in TEE Gateway (no `dstack-ingress` or `CLOUDFLARE_API_TOKEN` required). `DstackAttestationProvider` binds the enclave's real `app_cert` SPKI SHA-256 from `dstack` `Info` directly into hardware `report_data` (and fails closed if no real cert/SPKI is available).
 
 Both stacks mount `/var/run/dstack.sock:/var/run/dstack.sock` and extract `MRTD`, `RTMR0..3`, and `report_data` directly from the hardware-signed Intel TDX Quote v4 binary first (rejecting unparseable quotes or any `tcb_info.mrtd` mismatch).
 
@@ -47,21 +47,20 @@ Provision all secrets via Phala Cloud's encrypted CVM env-var mechanism (never c
 | `BASE_FLOAT_HEX` | Per-chain | Base float EVM private key hex |
 | `HOOD_FLOAT_HEX` | Per-chain | Robinhood Chain float EVM private key hex |
 | `BNB_FLOAT_HEX` | Per-chain | BNB Smart Chain (BSC) float EVM private key hex |
-| `DOMAIN` | For `dstack-ingress` | Custom domain (default `ct-api.unrealized.trade`) |
-| `CF_API_TOKEN` | For `dstack-ingress` | Cloudflare API token (`Zone -> DNS -> Edit`) |
-| `CF_ZONE_ID` | For `dstack-ingress` | Cloudflare Zone ID for DNS-01 challenge |
+| `DOMAIN` | For `dstack-ingress` | Custom domain (default `solver.unrealized.trade`) |
+| `CLOUDFLARE_API_TOKEN` | For `dstack-ingress` | Cloudflare API token (`Zone -> DNS -> Edit`) |
 | `CERTBOT_EMAIL` | For `dstack-ingress` | Let's Encrypt registration email |
-| `TLS_CERT_PATH` | Defaulted | Path to live leaf PEM (`/etc/dstack-tls/live/ct-api.unrealized.trade/fullchain.pem`) |
+| `TLS_CERT_PATH` | Defaulted | Path to live leaf PEM (`/evidences/cert-solver.unrealized.trade.pem`) |
 | `TLS_PUBKEY_SHA256` | Fallback | Optional manual SPKI SHA-256 hex if omitting `dstack-ingress` |
 
 ## 3. Deploy & Verify Live Hardware Attestation
 
-1. Create a Phala Cloud CVM using `deploy/phala/docker-compose.yml` with encrypted env vars above.
-2. Point DNS `CNAME` / `A` for `ct-api.unrealized.trade` to the Phala CVM gateway per Phala Cloud's custom-domain instructions (`dstack-ingress` automatically solves DNS-01 via Cloudflare).
+1. Create or update the Phala Cloud CVM using `deploy/phala/docker-compose.yml` with encrypted env vars above (omit `-e` on compose-only upgrades so sealed secrets remain untouched).
+2. Point DNS `CNAME` / `A` for `solver.unrealized.trade` to the Phala CVM gateway per Phala Cloud's custom-domain instructions (`dstack-ingress` automatically solves DNS-01 via Cloudflare).
 3. Query the live attestation endpoint:
 
 ```bash
-curl -sS https://ct-api.unrealized.trade/v1/attestation | jq '{
+curl -sS https://solver.unrealized.trade/v1/attestation | jq '{
   mode,
   teeVerified,
   measurementSha384,
@@ -74,10 +73,10 @@ curl -sS https://ct-api.unrealized.trade/v1/attestation | jq '{
 }'
 ```
 
-4. Confirm the live TLS certificate served by `ct-api.unrealized.trade` matches `tlsPubkeySha256`:
+4. Confirm the live TLS certificate served by `solver.unrealized.trade` matches `tlsPubkeySha256`:
 
 ```bash
-openssl s_client -connect ct-api.unrealized.trade:443 -servername ct-api.unrealized.trade </dev/null 2>/dev/null \
+openssl s_client -connect solver.unrealized.trade:443 -servername solver.unrealized.trade </dev/null 2>/dev/null \
   | openssl x509 -pubkey -noout \
   | openssl pkey -pubin -outform der \
   | shasum -a 256

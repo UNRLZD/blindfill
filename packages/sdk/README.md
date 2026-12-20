@@ -2,7 +2,7 @@
 
 Browser and Node ESM SDK for confidential multi-chain spot execution on NEAR Confidential Intents (`intents.far`) and BlindFill Fast-Fill Solvers.
 
-The compiled bundle is `7.7 KB` gzipped (`21.5 KB` raw ESM), verified on every build by `pnpm size-check`. Its only runtime dependencies are `@noble/curves` and `@noble/hashes`, with support for `near`, `solana`, `base`, and `robinhood`. The package is dual-licensed under `MIT OR Apache-2.0`.
+The compiled bundle is `~8 KB` gzipped, verified on every build by `pnpm size-check`. Its only runtime dependencies are `@noble/curves` and `@noble/hashes`, with support for `bnb`, `solana`, `base`, `robinhood`, and `near`. Full documentation lives at [docs.unrealized.trade/blindfill](https://docs.unrealized.trade/blindfill/). Dual-licensed under `MIT OR Apache-2.0`.
 
 ## Installation
 
@@ -22,7 +22,7 @@ npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --dry --json
 npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --json
 ```
 
-Pass `--chain <solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), `--buy-only` to skip the reverse exit, or `--help` to view all options. For an already-bound browser demo session, pass `BLINDFILL_DEMO_ROOT=<64-or-128-char-hex>` in the environment alongside `--code`. Device-local keys and `walletIndex` counters persist in `~/.blindfill-cli/` (`0600` files in a `0700` directory).
+Pass `--chain <bnb|solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), `--buy-only` to skip the reverse exit, or `--help` to view all options. For an already-bound browser demo session, pass `BLINDFILL_DEMO_ROOT=<64-or-128-char-hex>` in the environment alongside `--code`. Device-local keys and `walletIndex` counters persist in `~/.blindfill-cli/` (`0600` files in a `0700` directory).
 
 ## Key Derivation and Local Signers
 
@@ -41,6 +41,7 @@ const deviceRoot = crypto.getRandomValues(new Uint8Array(32))
 const far = deriveFarAccount(deviceRoot, 0)
 
 // Layer 2 zero-history destination wallets W_i
+const bnbW0 = deriveFreshWallet(deviceRoot, "bnb", 0)        // m/44'/60'/0'/0/0
 const nearW0 = deriveFreshWallet(deviceRoot, "near", 0)      // m/44'/397'/1'/0'/0'
 const solW0 = deriveFreshWallet(deviceRoot, "solana", 0)     // m/44'/501'/0'/0'
 const baseW0 = deriveFreshWallet(deviceRoot, "base", 0)      // m/44'/60'/0'/0/0
@@ -119,7 +120,7 @@ Pass `builder: { builderCode, builderFeeBps }` to `BlindFillClient` (or per-requ
 
 ### Intel TDX Hardware Attestation Checks
 
-The live reference Solver executes at `https://solver.unrealized.trade` inside a Phala Cloud Intel TDX enclave (public TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`), pinned to immutable GHCR digest `ghcr.io/unrlzd/blindfill-solver@sha256:5e5bba576c7c4138b651c7193411bdab75ec5459448c2cc083649f8ffdff3435`, terminating live in-enclave Let's Encrypt ACME TLS via `dstack-ingress:2.8` (`SET_CAA=true`), and serving a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, compose hash `032648fcc52a9d824dd3c5bc2caba885d11edc849be930522c6065c4171fdba8`) with the live peer TLS SPKI SHA-256 bound into hardware `report_data`. Local or non-TEE Solver hosts report `mode: "phase1-non-tee"` where `requireTeeAttestation` defaults to `false`.
+The live reference Solver executes at `https://solver.unrealized.trade` inside a Phala Cloud Intel TDX enclave (public TCB verification at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`), pinned to immutable GHCR digest `ghcr.io/unrlzd/blindfill-solver@sha256:32104f40ba038ee521e6fc29818d7e8f5a16d88b2f1c8acd1cd9a2b8d1e16cf5`, terminating live in-enclave Let's Encrypt ACME TLS via `dstack-ingress:2.8` (`SET_CAA=true`), and serving a live 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, compose hash `6d90ca0ceeeba9e89d5c6f7d6e657cc0c6f8732900343f1b30cf5561405ec70f`, RTMR3 `1e36e7766b91274edb7e7912de901b068c8d4d2b7708d033c3b757642301e85d38b940e91a886895fa282b8887991aa3`) with the live peer TLS SPKI SHA-256 bound into hardware `report_data`. Local or non-TEE Solver hosts report `mode: "phase1-non-tee"` where `requireTeeAttestation` defaults to `false`.
 
 To enforce hardware attestation on every quote and fill, pass `requireTeeAttestation: true` alongside `pinnedMeasurements` (the enclave's Intel TDX MRTD) and a hardware DCAP `tdxQuoteVerifier` callback:
 
@@ -173,14 +174,14 @@ const plan = planStealthSplit({
 
 ## Sovereign Exit (`scanDerivedWallets`)
 
-`scanDerivedWallets` reads native balances for `W_0..W_{maxIndex-1}` across NEAR, Solana, Base, and Robinhood Chain directly from public RPCs with zero BlindFill server dependency:
+`scanDerivedWallets` reads native balances for `W_0..W_{maxIndex-1}` across BNB Smart Chain, NEAR, Solana, Base, and Robinhood Chain directly from public RPCs with zero BlindFill server dependency:
 
 ```ts
 import { scanDerivedWallets } from "@unrlzd/blindfill"
 
 const report = await scanDerivedWallets(deviceRoot, {
   maxIndex: 10,
-  chains: ["near", "solana", "base", "robinhood"],
+  chains: ["bnb", "near", "solana", "base", "robinhood"],
 })
 ```
 

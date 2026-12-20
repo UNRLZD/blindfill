@@ -20,9 +20,9 @@ On the server side, the Solver uses `FloatLedger` to lock native float per quote
 
 ### Hardware Attestation and Current Trust Boundaries
 
-The live mainnet Solver runs inside a Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, `--no-dev-os`, `--no-public-logs`). Public hardware TCB verification is live at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`. The enclave pins immutable GHCR digest `ghcr.io/unrlzd/blindfill-solver@sha256:94ddf8b62c43719aea6c89c9205c6a05748621ccccc2ccd8deb835c00576a572`, runs with bounded working float, and keeps per-invite demo caps active.
+The live mainnet Solver runs inside a Phala Cloud Intel TDX enclave (`dstack`, App ID `61efc8efa1af05aded750b9ad0f7ca27e4601a3d`, `--no-dev-os`, `--no-public-logs`). Public hardware TCB verification is live at `https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d`. The enclave pins immutable GHCR digest `ghcr.io/unrlzd/blindfill-solver@sha256:32104f40ba038ee521e6fc29818d7e8f5a16d88b2f1c8acd1cd9a2b8d1e16cf5`, runs with bounded working float across five live networks (BNB Chain, Solana, Base, Robinhood, NEAR), and enforces per-swap caps in both Demo and Private Beta modes.
 
-The live `GET /v1/attestation` route (`https://solver.unrealized.trade/v1/attestation`) returns a 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, MRTD `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70`, compose hash `032648fcc52a9d824dd3c5bc2caba885d11edc849be930522c6065c4171fdba8`). HTTPS terminates inside the enclave with live Let's Encrypt ACME TLS via `dstack-ingress:2.8` (`SET_CAA=true`), and that quote binds the live peer TLS SPKI SHA-256, `solverFarId`, and all four chain float addresses directly into Intel TDX hardware `report_data`. No permanent `userFarId` to `W_i` mapping is logged or stored (`inflight-obligations.json` holds transient refund fields only during the active fill window and unlinks once cleared). Non-TEE or local hosts fall back to `mode: "phase1-non-tee"` and `teeVerified: false`.
+The live `GET /v1/attestation` route (`https://solver.unrealized.trade/v1/attestation`) returns a 5,010-byte Intel TDX DCAP Quote v4 (`mode: "phase2-intel-tdx"`, `teeVerified: true`, MRTD `2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70`, compose hash `6d90ca0ceeeba9e89d5c6f7d6e657cc0c6f8732900343f1b30cf5561405ec70f`, RTMR3 `1e36e7766b91274edb7e7912de901b068c8d4d2b7708d033c3b757642301e85d38b940e91a886895fa282b8887991aa3`). HTTPS terminates inside the enclave with live Let's Encrypt ACME TLS via `dstack-ingress:2.8` (`SET_CAA=true`), and that quote binds the live peer TLS SPKI SHA-256, `solverFarId`, and all five chain float addresses directly into Intel TDX hardware `report_data`. No permanent `userFarId` to `W_i` mapping is logged or stored (`inflight-obligations.json` holds transient refund fields only during the active fill window and unlinks once cleared). Non-TEE or local hosts fall back to `mode: "phase1-non-tee"` and `teeVerified: false`.
 
 Several upgrades are still upcoming in Phase 2 and Phase 3 and sit outside live guarantees today. Layer 1 transfers settle over `OneClickFarTransport` (1Click HTTP) rather than direct `SolverBusWsTransport` (pending NEAR Confidential Solver Slot approval), so the `intents.far` shard committee, SHIELD screening, and the 1Click relay observe Layer 1 transfers. Post-`BUY_STARTED` crashes still require manual check until the automated on-chain reconciler ships. The Solver also runs in TypeScript ahead of the static Rust enclave binary (`solver-rs`), and standard Intel TDX hardware side-channel limits apply. Clients that require hardware checks must pass `requireTeeAttestation: true`, `pinnedMeasurements`, and a hardware DCAP `tdxQuoteVerifier` to `BlindFillClient`.
 
@@ -39,7 +39,7 @@ pnpm check
 gitleaks detect --source . --redact
 ```
 
-The user never needs a BlindFill server to inspect or recover funds. Idle `intents.far` cash withdraws directly via NEAR Intents, and `scanDerivedWallets` from `@unrlzd/blindfill` scans `W_i` balances directly against public NEAR, Solana, Base, and Robinhood RPC endpoints (moving tokens out of `W_i` without the Solver requires native chain gas on `W_i`):
+The user never needs a BlindFill server to inspect or recover funds. Idle `intents.far` cash withdraws directly via NEAR Intents, and `scanDerivedWallets` from `@unrlzd/blindfill` scans `W_i` balances directly against public BNB Smart Chain, NEAR, Solana, Base, and Robinhood RPC endpoints (moving tokens out of `W_i` without the Solver requires native chain gas on `W_i`):
 
 ```ts
 import { scanDerivedWallets } from "@unrlzd/blindfill"
@@ -47,6 +47,7 @@ import { scanDerivedWallets } from "@unrlzd/blindfill"
 const report = await scanDerivedWallets(deviceRoot, {
   maxIndex: 10,
   rpcs: {
+    bnb: "https://bsc-rpc.publicnode.com",
     near: "https://free.rpc.fastnear.com",
     solana: "https://solana-rpc.publicnode.com",
     base: "https://base-rpc.publicnode.com",

@@ -1,11 +1,12 @@
 export interface UnrlzdFooterLink {
-  readonly id: "twitter" | "github" | "litepaper" | "contact";
+  readonly id: "docs" | "twitter" | "github" | "litepaper" | "contact";
   readonly label: string;
   readonly href: string;
   readonly external: boolean;
 }
 
 export const UNRLZD_FOOTER_LINKS: readonly UnrlzdFooterLink[] = [
+  { id: "docs", label: "Docs", href: "https://docs.unrealized.trade/blindfill/", external: true },
   { id: "twitter", label: "Twitter", href: "https://x.com/UNRLZDtrade", external: true },
   { id: "github", label: "GitHub", href: "https://github.com/UNRLZD/blindfill", external: true },
   { id: "litepaper", label: "Litepaper", href: "/blindfill-litepaper.pdf", external: true },

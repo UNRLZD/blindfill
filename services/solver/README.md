@@ -1,6 +1,6 @@
 # `@unrlzd/blindfill-solver`
 
-Fast-Fill Solver HTTP daemon for BlindFill across NEAR, Solana, Base (8453), and Robinhood Chain (4663). The server entry point is [`src/main.ts`](src/main.ts), and environment parsing lives in [`src/config.ts`](src/config.ts).
+Fast-Fill Solver HTTP daemon for BlindFill across BNB Smart Chain (56), Solana, Base (8453), Robinhood Chain (4663), and NEAR. The server entry point is [`src/main.ts`](src/main.ts), and environment parsing lives in [`src/config.ts`](src/config.ts).
 
 ## Local Build and Run
 
@@ -53,6 +53,7 @@ Set keys for the chains you want active. Any chain whose key is omitted stays di
 | `SOL_FLOAT_JSON` | Solana | JSON array of 64 bytes (`[u8; 64]`) |
 | `BASE_FLOAT_HEX` | Base (8453) | Hex secp256k1 private key |
 | `HOOD_FLOAT_HEX` | Robinhood (4663) | Hex secp256k1 private key |
+| `BNB_FLOAT_HEX` | BNB Smart Chain (56) | Hex secp256k1 private key |
 
 ### Optional Provider and Operator Secrets
 
@@ -86,6 +87,10 @@ Set keys for the chains you want active. Any chain whose key is omitted stays di
 | `SOL_RPC_1`, `SOL_RPC_2` | Helius or `https://api.mainnet-beta.solana.com`, `https://solana-rpc.publicnode.com` | Primary and failover Solana RPCs |
 | `BASE_RPC_1`, `BASE_RPC_2` | `https://base-rpc.publicnode.com`, `https://mainnet.base.org` | Primary and failover Base RPCs |
 | `HOOD_RPC_1`, `HOOD_RPC_2` | `https://rpc.mainnet.chain.robinhood.com`, `https://robinhood-rpc.publicnode.com` | Primary and failover Robinhood RPCs |
+| `BNB_RPC_1`, `BNB_RPC_2` | `https://bsc-rpc.publicnode.com`, `https://bsc-dataseed.binance.org` | Primary and failover BNB Smart Chain RPCs |
+| `BUY_FEE_BPS`, `SELL_FEE_BPS` | `150`, `50` | Private Beta headline Buy (`1.50%`) and Sell (`0.50%`) fees |
+| `BETA_DISCOUNT_PCT`, `KOL_SHARE_PCT` | `20`, `30` | Founding Beta discount (`20%`) and KOL revenue share (`30%`) |
+| `BETA_INVITE_CODES`, `BETA_MASTER_SECRET` | unset | Private Beta invite seeds and challenge-auth HMAC secret |
 
 ### Auto-Rebalancer Settings
 
@@ -123,13 +128,15 @@ The obligation journal (`inflight-obligations.json`) tracks active buy and sell 
     "near": "<near-account-id>",
     "solana": "<solana-pubkey>",
     "base": "<0x-address>",
-    "robinhood": "<0x-address>"
+    "robinhood": "<0x-address>",
+    "bnb": "<0x-address>"
   },
   "floats": {
     "near": { "availableRaw": "0", "reservedRaw": "0", "paused": false },
     "solana": { "availableRaw": "0", "reservedRaw": "0", "paused": false },
     "base": { "availableRaw": "0", "reservedRaw": "0", "paused": false },
-    "robinhood": { "availableRaw": "0", "reservedRaw": "0", "paused": false }
+    "robinhood": { "availableRaw": "0", "reservedRaw": "0", "paused": false },
+    "bnb": { "availableRaw": "0", "reservedRaw": "0", "paused": false }
   },
   "rebalancer": {
     "enabled": false,
