@@ -2263,6 +2263,8 @@ input::placeholder {
   flex: 1;
   min-height: 0;
   height: calc(100dvh - var(--topbar-h) - var(--ticker-h));
+  max-height: calc(100dvh - var(--topbar-h) - var(--ticker-h));
+  overflow: hidden;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   grid-template-rows: minmax(0, 1fr);
@@ -2272,8 +2274,14 @@ input::placeholder {
 .poc-three-col > * {
   min-width: 0;
   min-height: 0;
+  height: 100%;
+  max-height: 100%;
   overflow-x: hidden;
   overflow-y: auto;
+}
+
+.poc-three-col > .rail-pane {
+  overflow: hidden;
 }
 
 .poc-footer-bar {

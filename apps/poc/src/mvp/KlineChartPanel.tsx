@@ -70,12 +70,12 @@ interface IndicatorDef {
 }
 
 const INDICATOR_DEFS: readonly IndicatorDef[] = [
-  { id: "MA", label: "MA", sub: "20", pane: "main", calcParams: [20], colors: ["#5b8cff"] },
-  { id: "EMA", label: "EMA", sub: "20", pane: "main", calcParams: [20], colors: ["#f2b543"] },
-  { id: "BOLL", label: "BOLL", sub: "20, 2", pane: "main", calcParams: [20, 2], colors: ["#bcbcbc", "#a3a3a3", "#bcbcbc"] },
+  { id: "MA", label: "MA", sub: "20", pane: "main", calcParams: [20], colors: ["#60a5fa"] },
+  { id: "EMA", label: "EMA", sub: "20", pane: "main", calcParams: [20], colors: ["#fbbf24"] },
+  { id: "BOLL", label: "BOLL", sub: "20, 2", pane: "main", calcParams: [20, 2], colors: ["#e4e4e7", "#a1a1aa", "#e4e4e7"] },
   { id: "VOL", label: "Volume", sub: "Pane", pane: "sub", calcParams: [], colors: ["#50e397", "#f16a6a"] },
-  { id: "RSI", label: "RSI", sub: "14", pane: "sub", calcParams: [14], colors: ["#5b8cff"] },
-  { id: "MACD", label: "MACD", sub: "12, 26, 9", pane: "sub", calcParams: [12, 26, 9], colors: ["#5b8cff", "#f2b543"] },
+  { id: "RSI", label: "RSI", sub: "14", pane: "sub", calcParams: [14], colors: ["#60a5fa"] },
+  { id: "MACD", label: "MACD", sub: "12, 26, 9", pane: "sub", calcParams: [12, 26, 9], colors: ["#60a5fa", "#fbbf24"] },
 ];
 
 const VOL_PANE = "mvp_vol_pane";
@@ -190,6 +190,13 @@ function buildChartStyles(): DeepPartial<Styles> {
       tooltip: { showRule: "none" },
     },
     indicator: {
+      lines: ["#60a5fa", "#fbbf24", "#e4e4e7", "#50e397", "#f16a6a"].map((color) => ({
+        style: "solid" as const,
+        smooth: false,
+        size: 1.5,
+        dashedValue: [2, 2],
+        color,
+      })),
       lastValueMark: { show: false },
       tooltip: { showRule: "none" },
     },
@@ -824,6 +831,7 @@ export function KlineChartPanel(props: {
               name: "VOL",
               id,
               paneId: VOL_PANE,
+              calcParams: [],
               styles: {
                 bars: [
                   {
@@ -832,7 +840,7 @@ export function KlineChartPanel(props: {
                     noChangeColor: "rgba(163,163,163,0.35)",
                   },
                 ],
-                lines: [],
+                lines: [{ style: "solid", smooth: false, size: 1, dashedValue: [2, 2], color: "rgba(255,255,255,0)" }],
               },
             },
             false,
@@ -847,7 +855,7 @@ export function KlineChartPanel(props: {
               paneId: "candle_pane",
               calcParams: def.calcParams,
               styles: {
-                lines: def.colors.map((color) => ({ color, size: 1.2 })),
+                lines: def.colors.map((color) => ({ style: "solid", smooth: false, size: 1.5, dashedValue: [2, 2], color })),
               },
             },
             true,
@@ -863,7 +871,7 @@ export function KlineChartPanel(props: {
               styles:
                 def.id === "MACD"
                   ? {
-                      lines: def.colors.map((color) => ({ color, size: 1.2 })),
+                      lines: def.colors.map((color) => ({ style: "solid", smooth: false, size: 1.5, dashedValue: [2, 2], color })),
                       bars: [
                         {
                           upColor: "rgba(80,227,151,0.55)",
@@ -872,7 +880,7 @@ export function KlineChartPanel(props: {
                         },
                       ],
                     }
-                  : { lines: def.colors.map((color) => ({ color, size: 1.2 })) },
+                  : { lines: def.colors.map((color) => ({ style: "solid", smooth: false, size: 1.5, dashedValue: [2, 2], color })) },
             },
             false,
           );

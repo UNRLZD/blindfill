@@ -324,6 +324,70 @@ export function aggregateCandles(bars: readonly CandleBar[], bucketSec: number):
   return Array.from(buckets.values()).sort((a, b) => a.t - b.t);
 }
 
+const GECKO_CHAIN_NET: Record<ChainId, string> = {
+  solana: "solana",
+  base: "base",
+  robinhood: "robinhood",
+  bnb: "bsc",
+  near: "near",
+};
+
+const GECKO_TF_SPEC: Record<CandleTimeframe, { path: string; aggregate: number }> = {
+  "1m": { path: "minute", aggregate: 1 },
+  "5m": { path: "minute", aggregate: 5 },
+  "15m": { path: "minute", aggregate: 15 },
+  "1H": { path: "hour", aggregate: 1 },
+  "4H": { path: "hour", aggregate: 4 },
+  "1D": { path: "day", aggregate: 1 },
+};
+
+async function fetchDirectFallbackCandles(
+  chain: ChainId,
+  address: string,
+  tf: CandleTimeframe,
+  signal?: AbortSignal,
+): Promise<CandleBar[]> {
+  try {
+    if (chain === "near") {
+      const r = await fetch(
+        `https://api.unrealized.trade/api/token/${encodeURIComponent(address)}/candles?tf=${encodeURIComponent(tf)}&limit=160`,
+        { headers: { accept: "application/json" }, signal },
+      );
+      if (!r.ok) return [];
+      return normalizeCandles(await r.json());
+    }
+    const net = GECKO_CHAIN_NET[chain];
+    const normAddr = chain === "solana" ? address.trim() : address.trim().toLowerCase();
+    const pr = await fetch(
+      `https://api.geckoterminal.com/api/v2/networks/${net}/tokens/${encodeURIComponent(normAddr)}/pools?page=1`,
+      { headers: { accept: "application/json" }, signal },
+    );
+    if (!pr.ok) return [];
+    const pj = (await pr.json()) as { data?: Array<{ attributes?: { address?: string } }> };
+    const pool = pj?.data?.[0]?.attributes?.address?.trim();
+    if (!pool) return [];
+    const spec = GECKO_TF_SPEC[tf] ?? GECKO_TF_SPEC["15m"];
+    const or = await fetch(
+      `https://api.geckoterminal.com/api/v2/networks/${net}/pools/${encodeURIComponent(pool)}/ohlcv/${spec.path}?aggregate=${spec.aggregate}&limit=150`,
+      { headers: { accept: "application/json" }, signal },
+    );
+    if (!or.ok) return [];
+    const oj = (await or.json()) as { data?: { attributes?: { ohlcv_list?: number[][] } } };
+    const out: CandleBar[] = [];
+    for (const row of oj?.data?.attributes?.ohlcv_list ?? []) {
+      if (!Array.isArray(row) || row.length < 6) continue;
+      const [t, o, h, l, c, v] = row;
+      if (typeof t === "number" && typeof o === "number" && typeof h === "number" && typeof l === "number" && typeof c === "number" && o > 0 && h > 0 && l > 0 && c > 0) {
+        out.push({ t, o, h, l, c, v: typeof v === "number" && v >= 0 ? v : 0 });
+      }
+    }
+    out.sort((a, b) => a.t - b.t);
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchCandles(
   chain: ChainId,
   address: string,
@@ -341,11 +405,13 @@ export async function fetchCandles(
     if (tf === "4H" || tf === "1D") {
       const fallbackUrl = `${SOLVER_URL}/v1/candles?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=1H`;
       const fr = await fetch(fallbackUrl, { signal });
-      if (!fr.ok) return [];
-      const fj: unknown = await fr.json();
-      return aggregateCandles(normalizeCandles(fj), tf === "4H" ? 14_400 : 86_400);
+      if (fr.ok) {
+        const fj: unknown = await fr.json();
+        const agg = aggregateCandles(normalizeCandles(fj), tf === "4H" ? 14_400 : 86_400);
+        if (agg.length > 0) return agg;
+      }
     }
-    return [];
+    return await fetchDirectFallbackCandles(chain, address, tf, signal);
   } catch {
     return [];
   }
@@ -605,20 +671,170 @@ export function normalizeTokenInsights(raw: unknown): TokenInsightsResponse | nu
   };
 }
 
-export async function fetchTokenInsights(
+function txExplorerUrlFor(chain: ChainId, txHash: string): string | undefined {
+  if (!txHash) return undefined;
+  switch (chain) {
+    case "solana": return `https://solscan.io/tx/${txHash}`;
+    case "base": return `https://basescan.org/tx/${txHash}`;
+    case "bnb": return `https://bscscan.com/tx/${txHash}`;
+    case "near": return `https://nearblocks.io/txns/${txHash}`;
+    case "robinhood": return `https://explorer.testnet.chain.robinhood.com/tx/${txHash}`;
+  }
+}
+
+async function fetchDirectFallbackTrades(
+  chain: ChainId,
+  address: string,
+  signal?: AbortSignal,
+): Promise<TokenRecentTrade[]> {
+  try {
+    if (chain === "near") {
+      const r = await fetch(
+        `https://api.unrealized.trade/api/token/${encodeURIComponent(address)}/trades?limit=40`,
+        { headers: { accept: "application/json" }, signal },
+      );
+      if (!r.ok) return [];
+      const j = (await r.json()) as { trades?: unknown };
+      return normalizeRecentTrades(j.trades ?? j);
+    }
+    const net = GECKO_CHAIN_NET[chain];
+    const normAddr = chain === "solana" ? address.trim() : address.trim().toLowerCase();
+    const pr = await fetch(
+      `https://api.geckoterminal.com/api/v2/networks/${net}/tokens/${encodeURIComponent(normAddr)}/pools?page=1`,
+      { headers: { accept: "application/json" }, signal },
+    );
+    if (!pr.ok) return [];
+    const pj = (await pr.json()) as { data?: Array<{ attributes?: { address?: string } }> };
+    const pool = pj?.data?.[0]?.attributes?.address?.trim();
+    if (!pool) return [];
+    const tr = await fetch(
+      `https://api.geckoterminal.com/api/v2/networks/${net}/pools/${encodeURIComponent(pool)}/trades?trade_volume_in_usd_greater_than=0`,
+      { headers: { accept: "application/json" }, signal },
+    );
+    if (!tr.ok) return [];
+    const tj = (await tr.json()) as {
+      data?: Array<{
+        id?: string;
+        attributes?: {
+          kind?: string;
+          volume_in_usd?: string;
+          from_token_amount?: string;
+          to_token_amount?: string;
+          price_from_in_usd?: string;
+          price_to_in_usd?: string;
+          tx_hash?: string;
+          tx_from_address?: string;
+          block_timestamp?: string;
+        };
+      }>;
+    };
+    const out: TokenRecentTrade[] = [];
+    for (const item of (tj.data ?? []).slice(0, 40)) {
+      const a = item.attributes;
+      if (!a) continue;
+      const side: "buy" | "sell" = a.kind === "sell" ? "sell" : "buy";
+      const amountUsd = Number(a.volume_in_usd ?? 0);
+      const priceUsd = Number(side === "buy" ? (a.price_to_in_usd ?? a.price_from_in_usd ?? 0) : (a.price_from_in_usd ?? a.price_to_in_usd ?? 0));
+      const rawAmt = Number(side === "buy" ? (a.to_token_amount ?? 0) : (a.from_token_amount ?? 0));
+      const tokenAmount = rawAmt > 0 ? rawAmt : (priceUsd > 0 ? amountUsd / priceUsd : 0);
+      const timeMs = a.block_timestamp ? Date.parse(a.block_timestamp) : Date.now();
+      if (!Number.isFinite(amountUsd) || amountUsd <= 0 || !Number.isFinite(priceUsd) || priceUsd <= 0) continue;
+      const txHash = a.tx_hash?.trim() ?? "";
+      out.push({
+        id: item.id ?? (txHash ? `${txHash}-${side}` : `gt-${timeMs}-${out.length}`),
+        side,
+        priceUsd,
+        amountUsd,
+        tokenAmount: Number.isFinite(tokenAmount) && tokenAmount > 0 ? tokenAmount : 0,
+        maker: a.tx_from_address?.trim() ?? "",
+        timeMs: Number.isFinite(timeMs) ? timeMs : Date.now(),
+        txUrl: txExplorerUrlFor(chain, txHash),
+      });
+    }
+    out.sort((a, b) => b.timeMs - a.timeMs);
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchDirectFallbackInsights(
   chain: ChainId,
   address: string,
   signal?: AbortSignal,
 ): Promise<TokenInsightsResponse | null> {
   try {
-    const url = `${SOLVER_URL}/v1/token-insights?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}`;
-    const r = await fetch(url, { signal });
-    if (!r.ok) return null;
-    const j: unknown = await r.json();
-    return normalizeTokenInsights(j);
+    const dsChain = DEXSCREENER_CHAIN_ID[chain];
+    const [dsRes, recentTrades] = await Promise.all([
+      fetch(`https://api.dexscreener.com/tokens/v1/${dsChain}/${encodeURIComponent(address)}`, {
+        headers: { accept: "application/json" },
+        signal,
+      }).catch(() => null),
+      fetchDirectFallbackTrades(chain, address, signal),
+    ]);
+    let top: Record<string, unknown> | undefined;
+    if (dsRes?.ok) {
+      const raw = (await dsRes.json()) as unknown;
+      const list = Array.isArray(raw) ? raw : [];
+      const pairs = list.filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object" && (p as Record<string, unknown>).chainId === dsChain));
+      pairs.sort((a, b) => Number((b.liquidity as { usd?: number } | undefined)?.usd ?? 0) - Number((a.liquidity as { usd?: number } | undefined)?.usd ?? 0));
+      top = pairs[0];
+    }
+    if (!top && recentTrades.length === 0) return null;
+    const tx24 = (top?.txns as { h24?: { buys?: number; sells?: number } } | undefined)?.h24;
+    const buys = toNonNegNumber(tx24?.buys);
+    const sells = toNonNegNumber(tx24?.sells);
+    const vol24 = toNonNegNumber((top?.volume as { h24?: number } | undefined)?.h24);
+    const totalTx = buys + sells;
+    const buyVolUsd = totalTx > 0 ? (vol24 * buys) / totalTx : 0;
+    const sellVolUsd = totalTx > 0 ? Math.max(0, vol24 - buyVolUsd) : 0;
+    const pc = top?.priceChange as { m5?: number; h1?: number; h4?: number; h24?: number } | undefined;
+    const info = top?.info as { websites?: Array<{ url?: string }>; socials?: Array<{ type?: string; url?: string }> } | undefined;
+    return {
+      changes: { m5: toFiniteOrNull(pc?.m5), h1: toFiniteOrNull(pc?.h1), h4: toFiniteOrNull(pc?.h4), h24: toFiniteOrNull(pc?.h24) },
+      activity24h: { buys, sells, buyVolUsd, sellVolUsd, buyers: 0, sellers: 0 },
+      security: { passedCount: 0, watchCount: 0, checks: [] },
+      socials: {
+        website: cleanHref(info?.websites?.[0]?.url),
+        twitter: cleanHref(info?.socials?.find((s) => s.type === "twitter")?.url),
+        telegram: cleanHref(info?.socials?.find((s) => s.type === "telegram")?.url),
+        explorerUrl: null,
+      },
+      recentTrades,
+      holders: null,
+      createdAtMs: toFiniteOrNull(top?.pairCreatedAt),
+    };
   } catch {
     return null;
   }
+}
+
+export async function fetchTokenInsights(
+  chain: ChainId,
+  address: string,
+  signal?: AbortSignal,
+): Promise<TokenInsightsResponse | null> {
+  let result: TokenInsightsResponse | null = null;
+  try {
+    const url = `${SOLVER_URL}/v1/token-insights?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}`;
+    const r = await fetch(url, { signal });
+    if (r.ok) {
+      const j: unknown = await r.json();
+      result = normalizeTokenInsights(j);
+    }
+  } catch {
+    // Fall through to direct fallback
+  }
+  if (!result && !signal?.aborted) {
+    result = await fetchDirectFallbackInsights(chain, address, signal);
+  }
+  if (result && result.recentTrades.length === 0 && !signal?.aborted) {
+    const liveTrades = await fetchDirectFallbackTrades(chain, address, signal);
+    if (liveTrades.length > 0) {
+      return { ...result, recentTrades: liveTrades };
+    }
+  }
+  return result;
 }
 
 export async function fetchTickers(signal?: AbortSignal): Promise<TickerQuote[]> {
@@ -739,7 +955,7 @@ export function resolveDemoLoginSession(
     (respFarId && respFarId !== localSeed.farAccountId)
   ) {
     throw new Error(
-      "This invite code is already linked to a different browser session. Open it in the browser where you first redeemed it.",
+      "This invite code is already linked to a different browser session (each browser/site needs its own unused code).",
     );
   }
   return {
@@ -825,13 +1041,216 @@ function fourMemeIcon(address: string) {
   return entry.request;
 }
 
+const TARGET_PER_CHAIN = 20;
+const BALANCED_CHAIN_ORDER: readonly ChainId[] = ["solana", "base", "robinhood", "bnb", "near"];
+const BROWSER_STABLE_EXCLUSIONS = new Set([
+  "WBNB", "BNB", "USDT", "USDC", "USDC.E", "USDBC", "BUSD", "USD1", "FDUSD", "USDG", "DAI",
+  "WETH", "ETH", "CBETH", "CBBTC", "BTCB", "WBTC", "SOL", "WSOL", "NEAR", "WNEAR",
+]);
+
+function balanceChainsEqually(tokens: readonly CatalogToken[], perChain = TARGET_PER_CHAIN): CatalogToken[] {
+  const buckets: Record<ChainId, Map<string, CatalogToken>> = {
+    solana: new Map(),
+    base: new Map(),
+    robinhood: new Map(),
+    bnb: new Map(),
+    near: new Map(),
+  };
+  for (const t of tokens) {
+    const b = buckets[t.chain];
+    if (!b) continue;
+    const key = t.chain === "solana" ? t.address : t.address.toLowerCase();
+    const prev = b.get(key);
+    if (!prev) {
+      if (b.size < perChain) b.set(key, t);
+    } else if (t.icon && !prev.icon) {
+      b.set(key, { ...prev, icon: t.icon });
+    }
+  }
+  const lists = BALANCED_CHAIN_ORDER.map((c) => Array.from(buckets[c].values()));
+  const out: CatalogToken[] = [];
+  for (let i = 0; i < perChain; i++) {
+    for (const list of lists) {
+      if (list[i]) out.push(list[i]!);
+    }
+  }
+  return out;
+}
+
+async function fetchBrowserNearTokens(): Promise<CatalogToken[]> {
+  try {
+    const r = await fetch("https://api.unrealized.trade/v1/trending", {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(4_500),
+    });
+    if (!r.ok) return [];
+    const j = (await r.json()) as { upsert?: Array<Record<string, unknown>> };
+    const out: CatalogToken[] = [];
+    for (const raw of j.upsert ?? []) {
+      const address = typeof raw.id === "string" ? raw.id.trim().toLowerCase() : "";
+      const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
+      if (!address || !symbol || BROWSER_STABLE_EXCLUSIONS.has(symbol.toUpperCase())) continue;
+      const priceUsd = Number(raw.priceUsd ?? 0);
+      const liquidityUsd = Number(raw.liquidityUsd ?? 0);
+      if (!Number.isFinite(priceUsd) || priceUsd <= 0 || !Number.isFinite(liquidityUsd) || liquidityUsd < 500) continue;
+      const stage = typeof raw.stage === "string" ? raw.stage : "";
+      const progressBps = typeof raw.progressBps === "number" ? raw.progressBps : null;
+      const bondingProgressPct = stage === "curve" && progressBps !== null && progressBps < 10_000 ? progressBps / 100 : undefined;
+      out.push({
+        chain: "near",
+        address,
+        symbol,
+        name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : symbol,
+        decimals: typeof raw.decimals === "number" ? raw.decimals : 18,
+        priceUsd,
+        liquidityUsd,
+        vol24hUsd: Number(raw.vol24hUsd ?? 0),
+        mcapUsd: Number(raw.mcapUsd ?? 0),
+        change5mPct: Number(raw.change5mPct ?? 0),
+        change24hPct: Number(raw.change24hPct ?? 0),
+        icon: cleanTokenIcon(raw.icon),
+        venue: "Rhea",
+        bondingProgressPct,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchBrowserGeckoChain(chain: ChainId, pages: readonly string[]): Promise<CatalogToken[]> {
+  const net = GECKO_CHAIN_NET[chain];
+  const jsons = await Promise.all(
+    pages.map((p) =>
+      fetch(`https://api.geckoterminal.com/api/v2/networks/${net}/${p}`, {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(4_500),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ),
+  );
+  const out: CatalogToken[] = [];
+  const seen = new Set<string>();
+  for (const j of jsons) {
+    if (!j || typeof j !== "object") continue;
+    const rec = j as {
+      data?: Array<{
+        attributes?: {
+          base_token_price_usd?: string;
+          reserve_in_usd?: string;
+          fdv_usd?: string;
+          market_cap_usd?: string | null;
+          volume_usd?: { h24?: string };
+          price_change_percentage?: { m5?: string; h24?: string };
+        };
+        relationships?: { base_token?: { data?: { id?: string } }; dex?: { data?: { id?: string } } };
+      }>;
+      included?: Array<{
+        id?: string;
+        type?: string;
+        attributes?: { address?: string; name?: string; symbol?: string; decimals?: number; image_url?: string | null };
+      }>;
+    };
+    const tokMap = new Map<string, { address: string; symbol: string; name: string; decimals: number; icon?: string }>();
+    for (const inc of rec.included ?? []) {
+      if (inc.type !== "token" || !inc.id || !inc.attributes?.address) continue;
+      const rawAddr = inc.attributes.address.trim();
+      const addr = chain === "solana" ? rawAddr : rawAddr.toLowerCase();
+      tokMap.set(inc.id, {
+        address: addr,
+        symbol: inc.attributes.symbol?.trim() || "TOKEN",
+        name: inc.attributes.name?.trim() || inc.attributes.symbol?.trim() || "Token",
+        decimals: typeof inc.attributes.decimals === "number" ? inc.attributes.decimals : (chain === "solana" ? 6 : 18),
+        icon: cleanTokenIcon(inc.attributes.image_url),
+      });
+    }
+    for (const pool of rec.data ?? []) {
+      const baseId = pool.relationships?.base_token?.data?.id;
+      if (!baseId) continue;
+      const tok = tokMap.get(baseId);
+      if (!tok || seen.has(tok.address)) continue;
+      if (BROWSER_STABLE_EXCLUSIONS.has(tok.symbol.toUpperCase())) continue;
+      const priceUsd = Number(pool.attributes?.base_token_price_usd ?? 0);
+      const liquidityUsd = Number(pool.attributes?.reserve_in_usd ?? 0);
+      if (!Number.isFinite(priceUsd) || priceUsd <= 0 || !Number.isFinite(liquidityUsd) || liquidityUsd < 1_000) continue;
+      const dexId = (pool.relationships?.dex?.data?.id ?? "").toLowerCase();
+      const venue =
+        chain === "bnb" ? (dexId.includes("four") ? "Four.meme" : "PancakeSwap")
+        : chain === "solana" ? (dexId.includes("pump") ? "pump.fun · Jupiter" : "Jupiter")
+        : chain === "base" ? (dexId.includes("uniswap") ? "Uniswap v3" : "Aerodrome")
+        : chain === "robinhood" ? (dexId.includes("uniswap") ? "Uniswap v3" : "Uniswap")
+        : "Rhea";
+      seen.add(tok.address);
+      out.push({
+        chain,
+        address: tok.address,
+        symbol: tok.symbol,
+        name: tok.name,
+        decimals: tok.decimals,
+        priceUsd,
+        liquidityUsd,
+        vol24hUsd: Number(pool.attributes?.volume_usd?.h24 ?? 0),
+        mcapUsd: Number(pool.attributes?.market_cap_usd ?? pool.attributes?.fdv_usd ?? 0),
+        change5mPct: Number(pool.attributes?.price_change_percentage?.m5 ?? 0),
+        change24hPct: Number(pool.attributes?.price_change_percentage?.h24 ?? 0),
+        icon: tok.icon,
+        venue,
+      });
+    }
+  }
+  return out;
+}
+
 export async function fetchCatalog(): Promise<CatalogToken[]> {
-  const r = await fetch(`${SOLVER_URL}/v1/tokens`);
-  const j = (await r.json()) as { tokens: CatalogToken[] };
+  const isLiveBrowser =
+    typeof window !== "undefined" &&
+    /^https?:$/i.test(window.location?.protocol ?? "") &&
+    !window.location.hostname.endsWith(".local");
+
+  let rawTokens: CatalogToken[] = [];
+  if (isLiveBrowser) {
+    try {
+      const er = await fetch("/api/catalog", { headers: { accept: "application/json" } });
+      if (er.ok) {
+        const ej = (await er.json()) as { tokens?: CatalogToken[] };
+        if (Array.isArray(ej.tokens) && ej.tokens.length > 0) {
+          rawTokens = ej.tokens;
+        }
+      }
+    } catch {
+      // Fall through to solver /v1/tokens
+    }
+  }
+
+  if (rawTokens.length === 0) {
+    const r = await fetch(`${SOLVER_URL}/v1/tokens`);
+    const j = (await r.json()) as { tokens: CatalogToken[] };
+    rawTokens = j.tokens ?? [];
+  }
+
+  if (isLiveBrowser) {
+    const counts: Record<ChainId, number> = { solana: 0, base: 0, robinhood: 0, bnb: 0, near: 0 };
+    for (const t of rawTokens) if (t.chain in counts) counts[t.chain]++;
+    const jobs: Promise<CatalogToken[]>[] = [];
+    if (counts.near < TARGET_PER_CHAIN) jobs.push(fetchBrowserNearTokens());
+    if (counts.solana < TARGET_PER_CHAIN) jobs.push(fetchBrowserGeckoChain("solana", ["trending_pools?include=base_token&page=1", "pools?include=base_token&sort=h24_volume_usd_desc&page=1"]));
+    if (counts.base < TARGET_PER_CHAIN) jobs.push(fetchBrowserGeckoChain("base", ["trending_pools?include=base_token&page=1", "pools?include=base_token&sort=h24_volume_usd_desc&page=1"]));
+    if (counts.bnb < TARGET_PER_CHAIN) jobs.push(fetchBrowserGeckoChain("bnb", ["trending_pools?include=base_token&page=1", "pools?include=base_token&sort=h24_volume_usd_desc&page=1"]));
+    if (counts.robinhood < TARGET_PER_CHAIN) jobs.push(fetchBrowserGeckoChain("robinhood", ["pools?include=base_token&page=1", "pools?include=base_token&page=2"]));
+    if (jobs.length > 0) {
+      const extras = (await Promise.all(jobs)).flat();
+      rawTokens = balanceChainsEqually([...rawTokens, ...extras], TARGET_PER_CHAIN);
+    } else {
+      rawTokens = balanceChainsEqually(rawTokens, TARGET_PER_CHAIN);
+    }
+  }
+
   for (const [key, entry] of fourMemeIcons) {
     if (entry.expires <= Date.now()) fourMemeIcons.delete(key);
   }
-  return Promise.all((j.tokens ?? []).map(async (token) => {
+  return Promise.all(rawTokens.map(async (token) => {
     const address = token.chain === "solana" ? token.address : token.address.toLowerCase();
     const key = `${token.chain}:${address}`;
     const originLaunchpad = catalogOrigins.get(key) ?? resolveLaunchpad(token).originLaunchpad;

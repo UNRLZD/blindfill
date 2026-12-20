@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Nira</title>
+  <defs>
+    <radialGradient id="tile" cx="50%" cy="42%" r="70%">
+      <stop offset="0" stop-color="#143023"/>
+      <stop offset=".62" stop-color="#0b140f"/>
+      <stop offset="1" stop-color="#070908"/>
+    </radialGradient>
+    <linearGradient id="body" x1="32" y1="26" x2="70" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e6fbf1"/>
+      <stop offset=".45" stop-color="#8be8c4"/>
+      <stop offset=".8" stop-color="#34b584"/>
+      <stop offset="1" stop-color="#1b8e62"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="27" x2="0" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff" stop-opacity=".9"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#tile)"/>
+  <rect x=".75" y=".75" width="62.5" height="62.5" rx="14.25" fill="none" stroke="#9ce5c7" stroke-opacity=".16" stroke-width="1.5"/>
+  <!-- The logo's own N, stroke for stroke, lit like the $NIRA mark. -->
+  <g transform="translate(32 32.4) scale(.9) translate(-50 -50)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M37.8 67.6V33.6l26 34V33.6" stroke="#0f4a35" stroke-width="13.5"/>
+    <path d="M37 67V33l26 34V33" stroke="url(#body)" stroke-width="12"/>
+    <path d="M37 60V33M63 50V33M38 33l15 19.6" stroke="url(#gloss)" stroke-width="6"/>
+  </g>
+</svg>
