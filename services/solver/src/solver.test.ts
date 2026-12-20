@@ -11076,4 +11076,117 @@ describe("@unrlzd/blindfill-solver", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("mints sealed dynamic demo invites via /v1/admin/demo-invites, persists across restarts, and surfaces live USDC hub/faucet balances", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "blindfill-demo-dyn-"));
+    try {
+      const masterSecret = "demo-dyn-test-secret-32-bytes-ok";
+      const dg1 = new DemoGuard({
+        masterSecret,
+        inviteCodes: ["UNRL-SEED-0001"],
+        maxBudgetUsd: 10,
+        maxSwapUsd: 5,
+        stateDir: tmpDir,
+      });
+
+      const minted = dg1.addInvite("UNRLZD-BNB01-A9K4M2");
+      expect(minted.alreadyExists).toBe(false);
+      expect(minted.code).toBe("UNRLZD-BNB01-A9K4M2");
+      const dup = dg1.addInvite("UNRLZD-BNB01-A9K4M2");
+      expect(dup.alreadyExists).toBe(true);
+      expect(dup.inviteId).toBe(minted.inviteId);
+
+      // Plaintext code must never appear on disk (AES-256-GCM sealed)
+      const rawDisk = readFileSync(join(tmpDir, "demo-invites-dynamic.json"), "utf8");
+      expect(rawDisk).not.toContain("UNRLZD-BNB01-A9K4M2");
+
+      // Reloading from disk restores dynamic code cleanly
+      const dg2 = new DemoGuard({
+        masterSecret,
+        inviteCodes: ["UNRL-SEED-0001"],
+        maxBudgetUsd: 10,
+        maxSwapUsd: 5,
+        stateDir: tmpDir,
+      });
+      const sess = dg2.authenticateInvite("UNRLZD-BNB01-A9K4M2");
+      expect(sess.inviteId).toBe(minted.inviteId);
+      expect(dg2.getInviteTelemetry().some((r) => r.code === "UNRLZD-BNB01-A9K4M2")).toBe(true);
+
+      // HTTP endpoint + telemetry live accounts check
+      const { config } = loadConfigFromEnv({ BLINDFILL_INVITE_CODES: "UNRL-SEED-0001" });
+      const { server } = createSolverServer({
+        config,
+        oneClickApiKey: "fake",
+        founderAdminToken: "admin-tok-xyz",
+        demoModeOnly: true,
+        demoInitialFundUsd: 10,
+        settlement: {
+          mode: "oneclick-far-http",
+          getSolverFarId: () => "a".repeat(64),
+          getSolverPrivateUsdcBalance: async () => 34_500_000n,
+          submitUserPayment: async () => ({ intentId: "i1", ackMs: 5 }),
+          waitForFinality: async () => ({ intentId: "i1", status: "SUCCESS", settlementMs: 5, amountIn: "1", amountOut: "1" }),
+          creditUserPrivateBalance: async () => ({ intentId: "c1", status: "SUCCESS", settlementMs: 5, amountIn: "1", amountOut: "1" }),
+        },
+        demoFaucetTransport: {
+          getSolverFarId: () => "b".repeat(64),
+          getSolverPrivateUsdcBalance: async () => 72_250_000n,
+        } as unknown as OneClickFarTransport,
+        ledger: new FloatLedger(),
+        demoGuard: dg2,
+        executors: {},
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+      const port = (server.address() as { port: number }).port;
+      const baseUrl = `http://127.0.0.1:${port}`;
+      try {
+        const unauth = await fetch(`${baseUrl}/v1/admin/demo-invites`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ code: "UNRLZD-BNB02-B8M3N4" }),
+        });
+        expect(unauth.status).toBe(403);
+
+        // Atomic validation: invalid second code rejects whole batch without minting first
+        const badBatch = await fetch(`${baseUrl}/v1/admin/demo-invites`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-admin-token": "admin-tok-xyz" },
+          body: JSON.stringify({ codes: ["UNRLZD-BNB02-B8M3N4", "bad space!"] }),
+        });
+        expect(badBatch.status).toBe(400);
+        expect(dg2.getInviteTelemetry().some((r) => r.code === "UNRLZD-BNB02-B8M3N4")).toBe(false);
+
+        const okMint = await fetch(`${baseUrl}/v1/admin/demo-invites`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-admin-token": "admin-tok-xyz" },
+          body: JSON.stringify({ codes: ["UNRLZD-BNB02-B8M3N4", "UNRLZD-BNB03-C7P2Q5"] }),
+        });
+        expect(okMint.status).toBe(200);
+        const okJson = (await okMint.json()) as { minted: Array<{ code: string; alreadyExists: boolean }> };
+        expect(okJson.minted).toHaveLength(2);
+        expect(okJson.minted[0]?.code).toBe("UNRLZD-BNB02-B8M3N4");
+
+        const telRes = await fetch(`${baseUrl}/v1/admin/telemetry`, {
+          headers: { "x-admin-token": "admin-tok-xyz" },
+        });
+        expect(telRes.status).toBe(200);
+        const tel = (await telRes.json()) as {
+          accounts: {
+            solverFarId: string;
+            solverUsdcUsd: number;
+            demoFaucetFarId: string;
+            demoFaucetUsdcUsd: number;
+            faucetSameAsSolver: boolean;
+          };
+        };
+        expect(tel.accounts.solverUsdcUsd).toBe(34.5);
+        expect(tel.accounts.demoFaucetUsdcUsd).toBe(72.25);
+        expect(tel.accounts.faucetSameAsSolver).toBe(false);
+      } finally {
+        server.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

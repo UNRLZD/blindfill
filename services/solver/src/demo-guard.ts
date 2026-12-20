@@ -1,8 +1,23 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { deriveFarAccount, expandRootSeed } from "@unrlzd/blindfill";
 import { atomicWriteJson, readJsonSafe } from "./fs-atomic.js";
+
+const DEMO_CODE_RE = /^[A-Za-z0-9._-]{6,64}$/;
+
+interface PersistedDynamicDemoInvite {
+  readonly inviteId: string;
+  readonly codeSealed: string;
+  readonly createdAtMs: number;
+}
+
+export interface MintedDemoInviteResult {
+  readonly inviteId: string;
+  readonly code: string;
+  readonly codeHint: string;
+  readonly alreadyExists: boolean;
+}
 
 export interface DemoSession {
   readonly sessionToken: string;
@@ -88,13 +103,44 @@ export class DemoGuard {
   private readonly sessionsByInvite = new Map<string, DemoSession>();
   private readonly sessionsByInviteAndAccount = new Map<string, DemoSession>();
   private readonly persistedUsage = new Map<string, PersistedInviteUsage>();
+  private readonly persistedDynamic = new Map<string, PersistedDynamicDemoInvite>();
   private readonly inFlightFunding = new Set<string>();
   private readonly statePath?: string;
+  private readonly dynamicPath?: string;
   private paused = false;
 
   readonly maxBudgetUsd: number;
   readonly maxSwapUsd: number;
   readonly maxSwapsPerHour: number;
+
+  private sealKey(): Buffer {
+    return createHash("sha256").update("blindfill-demo-code-v1:").update(this.masterSecret).digest();
+  }
+
+  private sealCode(code: string): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.sealKey(), iv);
+    const enc = Buffer.concat([cipher.update(code, "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString("hex")}.${tag.toString("hex")}.${enc.toString("hex")}`;
+  }
+
+  private unsealCode(sealed: string | undefined): string | null {
+    if (!sealed || typeof sealed !== "string") return null;
+    const parts = sealed.split(".");
+    if (parts.length !== 3) return null;
+    try {
+      const iv = Buffer.from(parts[0]!, "hex");
+      const tag = Buffer.from(parts[1]!, "hex");
+      const enc = Buffer.from(parts[2]!, "hex");
+      if (iv.length !== 12 || tag.length !== 16) return null;
+      const decipher = createDecipheriv("aes-256-gcm", this.sealKey(), iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(enc), decipher.final()]).toString("utf8");
+    } catch {
+      return null;
+    }
+  }
 
   constructor(opts: {
     readonly masterSecret: string;
@@ -122,6 +168,31 @@ export class DemoGuard {
     if (opts.stateDir) {
       mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
       this.statePath = join(opts.stateDir, "demo-usage.json");
+      this.dynamicPath = join(opts.stateDir, "demo-invites-dynamic.json");
+      const savedDynamic = readJsonSafe<Record<string, PersistedDynamicDemoInvite>>(this.dynamicPath);
+      if (savedDynamic && typeof savedDynamic === "object") {
+        for (const [key, rec] of Object.entries(savedDynamic)) {
+          if (!rec || typeof rec !== "object" || typeof rec.codeSealed !== "string") continue;
+          const storedId = rec.inviteId || key;
+          // Preserve raw record even if unseal fails so a later addInvite rewrite never erases it.
+          this.persistedDynamic.set(storedId, {
+            inviteId: storedId,
+            codeSealed: rec.codeSealed,
+            createdAtMs: typeof rec.createdAtMs === "number" ? rec.createdAtMs : Date.now(),
+          });
+          const plain = this.unsealCode(rec.codeSealed);
+          if (!plain || !DEMO_CODE_RE.test(plain) || this.inviteHashes.has(plain)) continue;
+          const idx = this.configuredInvites.length + 1;
+          const id = rec.inviteId || `demo-dyn-${createHmac("sha256", this.masterSecret).update(plain).digest("hex").slice(0, 10)}`;
+          this.inviteHashes.set(plain, id);
+          this.configuredInvites.push({
+            index: idx,
+            inviteId: id,
+            code: plain,
+            codeHint: maskInviteCode(plain),
+          });
+        }
+      }
       const saved = readJsonSafe<Record<string, PersistedInviteUsage>>(this.statePath);
       if (saved && typeof saved === "object") {
         for (const [k, v] of Object.entries(saved)) {
@@ -158,6 +229,57 @@ export class DemoGuard {
   private persistUsage(): void {
     if (!this.statePath) return;
     atomicWriteJson(this.statePath, Object.fromEntries(this.persistedUsage.entries()));
+  }
+
+  private persistDynamic(): void {
+    if (!this.dynamicPath) return;
+    atomicWriteJson(this.dynamicPath, Object.fromEntries(this.persistedDynamic.entries()));
+  }
+
+  addInvite(rawCode: string, nowMs = Date.now()): MintedDemoInviteResult {
+    const code = typeof rawCode === "string" ? rawCode.trim() : "";
+    if (!DEMO_CODE_RE.test(code)) {
+      throw new Error("Demo invite code must be 6-64 characters using A-Z, a-z, 0-9, '.', '_', or '-'");
+    }
+    const existingId = this.inviteHashes.get(code);
+    if (existingId) {
+      return {
+        inviteId: existingId,
+        code,
+        codeHint: maskInviteCode(code),
+        alreadyExists: true,
+      };
+    }
+    const inviteId = `demo-dyn-${createHmac("sha256", this.masterSecret).update(code).digest("hex").slice(0, 10)}`;
+    const codeHint = maskInviteCode(code);
+    const nextRecord: PersistedDynamicDemoInvite = {
+      inviteId,
+      codeSealed: this.sealCode(code),
+      createdAtMs: nowMs,
+    };
+    const hadPrev = this.persistedDynamic.has(inviteId);
+    const prevRec = this.persistedDynamic.get(inviteId);
+    this.persistedDynamic.set(inviteId, nextRecord);
+    try {
+      this.persistDynamic();
+    } catch (err) {
+      if (hadPrev && prevRec) this.persistedDynamic.set(inviteId, prevRec);
+      else this.persistedDynamic.delete(inviteId);
+      throw err;
+    }
+    this.inviteHashes.set(code, inviteId);
+    this.configuredInvites.push({
+      index: this.configuredInvites.length + 1,
+      inviteId,
+      code,
+      codeHint,
+    });
+    return {
+      inviteId,
+      code,
+      codeHint,
+      alreadyExists: false,
+    };
   }
 
   isPaused(): boolean {

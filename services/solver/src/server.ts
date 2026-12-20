@@ -208,6 +208,7 @@ export interface SolverDependencies {
   readonly demoInitialFundUsd?: number;
   readonly settlement: SettlementTransport & {
     getSolverFarId(): string;
+    getSolverPrivateUsdcBalance?: (assetId: string) => Promise<bigint>;
     recordObligation?: (o: JournalObligation) => void;
     transitionObligation?: (id: string, patch: Partial<JournalObligation>) => void;
     markBroadcastUncertain?: (id: string, txHash?: string) => void;
@@ -890,6 +891,32 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         return;
       }
 
+      if (req.method === "POST" && path === "/v1/admin/demo-invites") {
+        if (!isValidAdminToken(req, deps.founderAdminToken)) {
+          sendJson(res, 403, { error: "Forbidden" }, cors);
+          return;
+        }
+        const body = await readBody<{ code?: string; codes?: readonly string[] }>(req);
+        const rawCodes = Array.isArray(body.codes)
+          ? body.codes
+          : typeof body.code === "string"
+            ? [body.code]
+            : [];
+        if (rawCodes.length === 0 || rawCodes.length > 50) {
+          sendJson(res, 400, { error: "Provide between 1 and 50 demo invite codes" }, cors);
+          return;
+        }
+        const trimmedCodes = rawCodes.map((c) => (typeof c === "string" ? c.trim() : ""));
+        if (trimmedCodes.some((c) => !/^[A-Za-z0-9._-]{6,64}$/.test(c))) {
+          sendJson(res, 400, { error: "Each demo code must be 6-64 characters using A-Z, a-z, 0-9, '.', '_', or '-'" }, cors);
+          return;
+        }
+        const minted = trimmedCodes.map((c) => demoGuard.addInvite(c));
+        logEvent(30, "founder demo invites minted", { count: minted.length });
+        sendJson(res, 200, { minted }, cors);
+        return;
+      }
+
       if (req.method === "POST" && path === "/v1/admin/beta-invites") {
         if (!isValidAdminToken(req, deps.founderAdminToken)) {
           sendJson(res, 403, { error: "Forbidden" }, cors);
@@ -974,9 +1001,19 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         const demoInvites = demoGuard.getInviteTelemetry();
         const demoOpened = demoInvites.filter((row) => row.status !== "NOT_OPENED").length;
         const demoTraded = demoInvites.filter((row) => row.status === "TRADED").length;
-        const limits = deps.autoRebalancer?.computeInstantLimits
-          ? await deps.autoRebalancer.computeInstantLimits(config.betaMaxSwapUsd).catch(() => null)
-          : null;
+        const [limits, solverUsdcRaw, faucetUsdcRaw] = await Promise.all([
+          deps.autoRebalancer?.computeInstantLimits
+            ? deps.autoRebalancer.computeInstantLimits(config.betaMaxSwapUsd).catch(() => null)
+            : Promise.resolve(null),
+          deps.settlement.getSolverPrivateUsdcBalance
+            ? deps.settlement.getSolverPrivateUsdcBalance(config.farUsdcAssetId).catch(() => null)
+            : Promise.resolve(null),
+          deps.demoFaucetTransport
+            ? deps.demoFaucetTransport.getSolverPrivateUsdcBalance(config.farUsdcAssetId).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        const solverFarId = deps.settlement.getSolverFarId();
+        const demoFaucetFarId = deps.demoFaucetTransport?.getSolverFarId() ?? null;
         const rawBeta = deps.betaAuth?.getFunnelTelemetry() ?? null;
         const beta = rawBeta
           ? {
@@ -1000,6 +1037,13 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
               totalInvites: demoInvites.length,
               openedCount: demoOpened,
               tradedCount: demoTraded,
+            },
+            accounts: {
+              solverFarId,
+              solverUsdcUsd: solverUsdcRaw !== null ? Number(solverUsdcRaw) / 1e6 : null,
+              demoFaucetFarId,
+              demoFaucetUsdcUsd: faucetUsdcRaw !== null ? Number(faucetUsdcRaw) / 1e6 : null,
+              faucetSameAsSolver: Boolean(demoFaucetFarId && demoFaucetFarId === solverFarId),
             },
             floats: ledger.snapshot(),
             limits,
