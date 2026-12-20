@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { gzipSync } from "node:zlib";
@@ -41,7 +43,7 @@ import {
 } from "./errors.js";
 import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type PreparedBuyStorage } from "./executors/interface.js";
 import { redactRpcUrl } from "./executors/near.js";
-import { AsyncKeyedMutex } from "./fs-atomic.js";
+import { AsyncKeyedMutex, atomicWriteJson, readJsonSafe } from "./fs-atomic.js";
 import { FloatLedger } from "./ledger/float-ledger.js";
 import {
   computeTradeFee,
@@ -365,6 +367,20 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
   const chainMutex = deps.chainMutex ?? new AsyncKeyedMutex();
   const attestationProvider = deps.attestationProvider ?? new DstackAttestationProvider();
   const { config, ledger, demoGuard, settlement, executors } = deps;
+
+  const inviteTags = new Map<string, string>();
+  const inviteTagsPath = config.journalDir ? join(config.journalDir, "invite-tags.json") : undefined;
+  if (inviteTagsPath && config.journalDir) {
+    mkdirSync(config.journalDir, { recursive: true, mode: 0o700 });
+    const savedTags = readJsonSafe<Record<string, unknown>>(inviteTagsPath);
+    if (savedTags && typeof savedTags === "object") {
+      for (const [id, rawTag] of Object.entries(savedTags)) {
+        if (typeof rawTag === "string" && rawTag.trim()) {
+          inviteTags.set(id, rawTag.trim().slice(0, 60));
+        }
+      }
+    }
+  }
 
   function checkBetaChallengeRateLimit(req: IncomingMessage): boolean {
     const ip =
@@ -915,6 +931,41 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         return;
       }
 
+      if (req.method === "POST" && path === "/v1/admin/invite-tag") {
+        if (!isValidAdminToken(req, deps.founderAdminToken)) {
+          sendJson(res, 403, { error: "Forbidden" }, cors);
+          return;
+        }
+        const body = await readBody<{ inviteId?: string; tag?: string | null }>(req);
+        if (!body || typeof body !== "object") {
+          sendJson(res, 400, { error: "Valid JSON object is required" }, cors);
+          return;
+        }
+        const inviteId = typeof body.inviteId === "string" ? body.inviteId.trim() : "";
+        if (!inviteId || inviteId.length > 80) {
+          sendJson(res, 400, { error: "Valid inviteId is required" }, cors);
+          return;
+        }
+        const rawTag = typeof body.tag === "string" ? body.tag.trim().slice(0, 60) : "";
+        const nextTags = new Map(inviteTags);
+        if (!rawTag) {
+          nextTags.delete(inviteId);
+        } else {
+          if (!nextTags.has(inviteId) && nextTags.size >= 500) {
+            sendJson(res, 400, { error: "Invite tag limit reached" }, cors);
+            return;
+          }
+          nextTags.set(inviteId, rawTag);
+        }
+        if (inviteTagsPath) {
+          atomicWriteJson(inviteTagsPath, Object.fromEntries(nextTags.entries()));
+        }
+        inviteTags.clear();
+        for (const [k, v] of nextTags) inviteTags.set(k, v);
+        sendJson(res, 200, { inviteId, tag: rawTag || null }, cors);
+        return;
+      }
+
       if (req.method === "GET" && path === "/v1/admin/telemetry") {
         if (!isValidAdminToken(req, deps.founderAdminToken)) {
           sendJson(res, 403, { error: "Forbidden" }, cors);
@@ -926,6 +977,16 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         const limits = deps.autoRebalancer?.computeInstantLimits
           ? await deps.autoRebalancer.computeInstantLimits(config.betaMaxSwapUsd).catch(() => null)
           : null;
+        const rawBeta = deps.betaAuth?.getFunnelTelemetry() ?? null;
+        const beta = rawBeta
+          ? {
+              ...rawBeta,
+              invites: rawBeta.invites.map((row) => ({
+                ...row,
+                tag: inviteTags.get(row.inviteId) ?? null,
+              })),
+            }
+          : null;
         sendJson(
           res,
           200,
@@ -934,7 +995,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             paused: isGloballyPaused(),
             feeConfig: config.fees,
             fees: deps.feeLedger?.getTelemetrySnapshot() ?? null,
-            beta: deps.betaAuth?.getFunnelTelemetry() ?? null,
+            beta,
             demo: {
               totalInvites: demoInvites.length,
               openedCount: demoOpened,
@@ -954,7 +1015,10 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           sendJson(res, 403, { error: "Forbidden" }, cors);
           return;
         }
-        const invites = demoGuard.getInviteTelemetry();
+        const invites = demoGuard.getInviteTelemetry().map((row) => ({
+          ...row,
+          tag: inviteTags.get(row.inviteId) ?? null,
+        }));
         const openedCount = invites.filter((row) => row.status !== "NOT_OPENED").length;
         const tradedCount = invites.filter((row) => row.status === "TRADED").length;
         sendJson(

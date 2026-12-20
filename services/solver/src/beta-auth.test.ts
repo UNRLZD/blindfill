@@ -250,12 +250,11 @@ describe("BetaAuthGuard", () => {
     expect(rowA.isFoundingBeta).toBe(true);
     expect(rowA.kolId).toBe("kol_one");
     expect(rowA.farAccountIdPrefix).toBe(alice.farAccountId.slice(0, 12));
+    expect(rowA.code).toBe(rawCodeA);
     expect(rowA.codeHint).toBe("beta...1111");
 
-    // Telemetry never leaks raw codes, full farAccountId, pubkeys, or session tokens
+    // Telemetry never leaks user keys, full farAccountId, pubkeys, or session tokens
     const serialized = JSON.stringify(telemetry);
-    expect(serialized).not.toContain(rawCodeA);
-    expect(serialized).not.toContain(rawCodeB);
     expect(serialized).not.toContain(alice.farAccountId);
     expect(serialized).not.toContain(alice.publicKeyB58);
     expect(serialized).not.toContain(aliceSess2.sessionToken);

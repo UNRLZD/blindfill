@@ -25,6 +25,7 @@ export type InviteTelemetryStatus = "NOT_OPENED" | "LOGGED_IN" | "TRADED";
 export interface InviteTelemetryRow {
   readonly index: number;
   readonly inviteId: string;
+  readonly code: string;
   readonly codeHint: string;
   readonly status: InviteTelemetryStatus;
   readonly fundedUsd: number;
@@ -77,7 +78,12 @@ function maskInviteCode(code: string): string {
 export class DemoGuard {
   private readonly masterSecret: string;
   private readonly inviteHashes = new Map<string, string>();
-  private readonly configuredInvites: Array<{ readonly index: number; readonly inviteId: string; readonly codeHint: string }> = [];
+  private readonly configuredInvites: Array<{
+    readonly index: number;
+    readonly inviteId: string;
+    readonly code: string;
+    readonly codeHint: string;
+  }> = [];
   private readonly sessionsByToken = new Map<string, DemoSession>();
   private readonly sessionsByInvite = new Map<string, DemoSession>();
   private readonly sessionsByInviteAndAccount = new Map<string, DemoSession>();
@@ -109,6 +115,7 @@ export class DemoGuard {
       this.configuredInvites.push({
         index: i + 1,
         inviteId: id,
+        code,
         codeHint: maskInviteCode(code),
       });
     }
@@ -410,7 +417,7 @@ export class DemoGuard {
   }
 
   getInviteTelemetry(nowMs = Date.now()): readonly InviteTelemetryRow[] {
-    return this.configuredInvites.map(({ index, inviteId, codeHint }) => {
+    return this.configuredInvites.map(({ index, inviteId, code, codeHint }) => {
       const usage = this.persistedUsage.get(inviteId);
       const fundedUsd = usage?.fundedInitialUsd ?? 0;
       const spentUsd = usage?.spentUsd ?? 0;
@@ -428,6 +435,7 @@ export class DemoGuard {
       return {
         index,
         inviteId,
+        code,
         codeHint,
         status,
         fundedUsd,

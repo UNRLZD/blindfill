@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { ed25519 } from "@noble/curves/ed25519.js";
@@ -57,6 +57,7 @@ export type BetaInviteStatus = "UNBOUND" | "BOUND" | "TRADED";
 export interface BetaInviteTelemetryRow {
   readonly index: number;
   readonly inviteId: string;
+  readonly code: string | null;
   readonly codeHint: string;
   readonly isFoundingBeta: boolean;
   readonly kolId: string | null;
@@ -87,6 +88,7 @@ interface ConfiguredBetaInvite {
   readonly index: number;
   readonly inviteId: string;
   readonly codeDigest: Buffer;
+  readonly code?: string;
   readonly codeHint: string;
   readonly isFoundingBeta: boolean;
   readonly kolId?: string;
@@ -95,6 +97,7 @@ interface ConfiguredBetaInvite {
 interface PersistedDynamicInvite {
   readonly inviteId: string;
   readonly codeDigestHex: string;
+  readonly codeSealed?: string;
   readonly codeHint: string;
   readonly isFoundingBeta: boolean;
   readonly kolId?: string;
@@ -299,6 +302,7 @@ export class BetaAuthGuard {
         index: idx,
         inviteId,
         codeDigest: digest,
+        code: parsed.code,
         codeHint: maskInviteCode(parsed.code),
         isFoundingBeta: parsed.isFoundingBeta,
         ...(parsed.kolId ? { kolId: parsed.kolId } : {}),
@@ -325,10 +329,12 @@ export class BetaAuthGuard {
           if (seenDigests.has(rec.codeDigestHex.toLowerCase()) || this.invitesById.has(cleanId)) continue;
           seenDigests.add(rec.codeDigestHex.toLowerCase());
           idx += 1;
+          const unsealed = typeof rec.codeSealed === "string" ? this.unsealCode(rec.codeSealed) : undefined;
           const invite: ConfiguredBetaInvite = {
             index: idx,
             inviteId: cleanId,
             codeDigest: Buffer.from(rec.codeDigestHex, "hex"),
+            ...(unsealed ? { code: unsealed } : {}),
             codeHint: typeof rec.codeHint === "string" ? rec.codeHint : "***",
             isFoundingBeta: Boolean(rec.isFoundingBeta),
             ...(typeof rec.kolId === "string" && rec.kolId.trim() ? { kolId: rec.kolId.trim() } : {}),
@@ -381,6 +387,34 @@ export class BetaAuthGuard {
     }
   }
 
+  private sealKey(): Buffer {
+    return createHash("sha256").update(`beta-code-seal:${this.masterSecret}`).digest();
+  }
+
+  private sealCode(rawCode: string): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.sealKey(), iv);
+    const ct = Buffer.concat([cipher.update(rawCode, "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString("hex")}.${tag.toString("hex")}.${ct.toString("hex")}`;
+  }
+
+  private unsealCode(sealed: string): string | undefined {
+    const parts = sealed.split(".");
+    if (parts.length !== 3) return undefined;
+    try {
+      const iv = Buffer.from(parts[0]!, "hex");
+      const tag = Buffer.from(parts[1]!, "hex");
+      const ct = Buffer.from(parts[2]!, "hex");
+      if (iv.length !== 12 || tag.length !== 16) return undefined;
+      const decipher = createDecipheriv("aes-256-gcm", this.sealKey(), iv, { authTagLength: 16 });
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+    } catch {
+      return undefined;
+    }
+  }
+
   private digestInviteCode(rawCode: string): Buffer {
     return createHmac("sha256", this.masterSecret).update(`beta-invite:${rawCode.trim()}`).digest();
   }
@@ -429,6 +463,7 @@ export class BetaAuthGuard {
       index: this.configuredInvites.length + 1,
       inviteId,
       codeDigest: digest,
+      code: parsed.code,
       codeHint,
       isFoundingBeta: parsed.isFoundingBeta,
       ...(parsed.kolId ? { kolId: parsed.kolId } : {}),
@@ -443,6 +478,7 @@ export class BetaAuthGuard {
     this.dynamicInvites.set(inviteId, {
       inviteId,
       codeDigestHex: digestHex,
+      codeSealed: this.sealCode(parsed.code),
       codeHint,
       isFoundingBeta: parsed.isFoundingBeta,
       ...(parsed.kolId ? { kolId: parsed.kolId } : {}),
@@ -815,6 +851,7 @@ export class BetaAuthGuard {
       return {
         index: inv.index,
         inviteId: inv.inviteId,
+        code: inv.code ?? null,
         codeHint: inv.codeHint,
         isFoundingBeta: inv.isFoundingBeta,
         kolId: inv.kolId ?? null,

@@ -3880,9 +3880,30 @@ describe("@unrlzd/blindfill-solver", () => {
         expect(body2.invites[0]!.firstLoginAt).toBe(new Date(t0).toISOString());
         expect(body2.invites[0]!.lastActiveAt).toBe(new Date(tRecent).toISOString());
 
-        // Zero secret exposure anywhere in response payload
+        // Founder-authenticated /v1/admin/invites includes full codes for 1-click copy, while still never leaking keys/secrets
+        expect(body2.invites.map((i) => (i as { code?: string }).code)).toEqual([...codes]);
+
+        // Founder can save and clear custom tags on invites via POST /v1/admin/invite-tag
+        const tagDeny = await fetch(`${base}/v1/admin/invite-tag`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ inviteId: body2.invites[0]!.inviteId, tag: "HackQuest Judge 1" }),
+        });
+        expect(tagDeny.status).toBe(403);
+
+        const tagOk = await fetch(`${base}/v1/admin/invite-tag`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-admin-token": adminToken },
+          body: JSON.stringify({ inviteId: body2.invites[0]!.inviteId, tag: "HackQuest Judge 1" }),
+        });
+        expect(tagOk.status).toBe(200);
+        const afterTag = (await fetch(`${base}/v1/admin/invites`, { headers: { "x-admin-token": adminToken } }).then((r) => r.json())) as {
+          invites: Array<{ inviteId: string; tag?: string | null }>;
+        };
+        expect(afterTag.invites[0]!.tag).toBe("HackQuest Judge 1");
+
+        // Zero secret/key exposure anywhere in response payload
         for (const secret of [
-          ...codes,
           masterSecret,
           adminToken,
           sess1.sessionToken,
