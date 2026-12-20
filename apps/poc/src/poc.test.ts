@@ -9,6 +9,7 @@ import sdkPkg from "../../../packages/sdk/package.json";
 import {
   PINNED_TDX_COMPOSE_HASH,
   PINNED_TDX_MRTD,
+  PINNED_TDX_RTMR3,
   evaluateLiveAttestation,
   executeStealthSplitBuy,
   fetchOffCatalogSpotPrices,
@@ -85,6 +86,7 @@ function buildTestTdxReport(overrides: Partial<AttestationReport> = {}): Attesta
     rawQuoteHex: "ab".repeat(5010),
     appId: "61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
     composeHash: PINNED_TDX_COMPOSE_HASH,
+    rtmrs: { rtmr3: PINNED_TDX_RTMR3 },
     verificationUrl: LIVE_PHALA_TRUST_URL,
     solverFarId,
     chainAddresses,
@@ -651,7 +653,7 @@ describe("BlindFill POC app", () => {
   it("builds all 4 Agent/CLI snippets cleanly with inviteCode interpolation, strict verify/trade separation, and visual masking", () => {
     const code = "UNRLZD-BETA-42";
     const root = "ab".repeat(32);
-    const pinnedPkg = `@unrlzd/blindfill@${sdkPkg.version}`;
+    const pinnedPkg = "@unrlzd/blindfill@latest";
 
     const agentVerify = buildAgentCliSnippet({
       target: "agent",

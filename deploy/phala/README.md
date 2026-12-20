@@ -53,11 +53,31 @@ Provision all secrets via Phala Cloud's encrypted CVM env-var mechanism (never c
 | `TLS_CERT_PATH` | Defaulted | Path to live leaf PEM (`/evidences/cert-solver.unrealized.trade.pem`) |
 | `TLS_PUBKEY_SHA256` | Fallback | Optional manual SPKI SHA-256 hex if omitting `dstack-ingress` |
 
-## 3. Deploy & Verify Live Hardware Attestation
+## 3. Deploy & Sync Pins (Zero-Miss Procedure)
 
-1. Create or update the Phala Cloud CVM using `deploy/phala/docker-compose.yml` with encrypted env vars above (omit `-e` on compose-only upgrades so sealed secrets remain untouched).
-2. Point DNS `CNAME` / `A` for `solver.unrealized.trade` to the Phala CVM gateway per Phala Cloud's custom-domain instructions (`dstack-ingress` automatically solves DNS-01 via Cloudflare).
-3. Query the live attestation endpoint:
+Never hardcode rotating `composeHash`, `RTMR3`, or GHCR `sha256` hashes in narrative docs (`README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `LITEPAPER.md`, `THREAT_MODEL.md`, or `docs.unrealized.trade`). Docs link to the permanent App ID (`61efc8efa1af05aded750b9ad0f7ca27e4601a3d`), Phala Trust Center, and the single canonical manifest [`deploy/phala/enclave-pin.json`](enclave-pin.json).
+
+After `.github/workflows/docker.yml` emits the new immutable digest `sha256:<64-hex>`, run ONE command:
+
+```bash
+node scripts/enclave-release.mjs --deploy sha256:<64-hex>
+```
+
+That script:
+1. Pins the digest in both `docker-compose.yml` and `docker-compose.gateway.yml`.
+2. Deploys strictly `-c deploy/phala/docker-compose.yml` compose-only (never `-e`, preserving all sealed secrets).
+3. Waits for live `https://solver.unrealized.trade/v1/attestation` (`teeVerified: true`).
+4. Updates `deploy/phala/enclave-pin.json` and syncs all 4 runtime clients (`apps/poc/src/api.ts`, `packages/sdk/bin/blindfill.mjs`, `blindfill-bnb/src/lib/constants.ts`, and `apps/admin/src/blindfill/api.ts`).
+
+After committing, pushing, and deploying the 3 web apps (`confidential`, `bnb`, `admin`), run the zero-miss gate across all 3 repos + all live bundles + live Solver + npm CLI version:
+
+```bash
+node scripts/enclave-release.mjs --check
+```
+
+### Manual Verification Commands
+
+1. Query the live attestation endpoint:
 
 ```bash
 curl -sS https://solver.unrealized.trade/v1/attestation | jq '{

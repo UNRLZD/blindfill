@@ -31,6 +31,8 @@ export const PINNED_TDX_MRTD =
   "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70";
 export const PINNED_TDX_COMPOSE_HASH =
   "1379f55a28a24ee8cc1c1346c9edf0a89ad978ec05e2ffd46a923305319319f1";
+export const PINNED_TDX_RTMR3 =
+  "aa5d54421835d9cb67c43ecc85df2dbcd9189a590b0d4578b9ad4b66a0c6be04ed0af80239c4f94b35ca7bcbfaf6b7ad";
 export const SOLVER_URL = (import.meta.env.VITE_SOLVER_URL as string | undefined) ?? DEFAULT_SOLVER_URL;
 export const FAR_USDC = "nep141:17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1";
 
@@ -1484,10 +1486,14 @@ export function evaluateLiveAttestation(
   }
   const baseCheck = verifyTdxAttestation(attestation, [PINNED_TDX_MRTD]);
   const composeMatches = (attestation.composeHash?.trim().toLowerCase() ?? "") === PINNED_TDX_COMPOSE_HASH;
+  const rawRtmr3 = attestation.rtmrs?.rtmr3 ?? attestation.rtmrs?.["3"] ?? null;
+  const rtmr3Matches = (rawRtmr3?.trim().toLowerCase() ?? "") === PINNED_TDX_RTMR3;
   const check =
     baseCheck.ok && !composeMatches
       ? { ok: false, reason: "TDX compose_hash does not match pinned enclave release" }
-      : baseCheck;
+      : baseCheck.ok && !rtmr3Matches
+        ? { ok: false, reason: "TDX RTMR3 does not match pinned enclave release" }
+        : baseCheck;
   const rawHex = attestation.rawQuoteHex?.replace(/^0x/i, "").trim() ?? "";
   const rawQuoteBytes = rawHex.length > 0 ? Math.floor(rawHex.length / 2) : 0;
   const isLiveTdx = Boolean(attestation.teeVerified && attestation.mode === "phase2-intel-tdx");
