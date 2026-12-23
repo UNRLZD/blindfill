@@ -1,6 +1,6 @@
 {
   "name": "@unrlzd/blindfill",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Browser and Node SDK for confidential multi-chain spot execution via NEAR Confidential Intents (intents.far) and BlindFill Fast-Fill Solvers.",
   "homepage": "https://github.com/UNRLZD/blindfill/tree/main/packages/sdk#readme",
   "repository": {
