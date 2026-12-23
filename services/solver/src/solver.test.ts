@@ -40,6 +40,7 @@ import {
   SOLANA_MAX_TX_BYTES,
   SOLANA_ROUTE_TIERS,
   SolanaExecutor,
+  extractFailedDexLabels,
   selectFittingSolanaRoute,
 } from "./executors/solana.js";
 import {
@@ -3351,6 +3352,275 @@ describe("@unrlzd/blindfill-solver", () => {
     expect(r5.skippedOptionalPost).toBe(true);
     expect(r5.tier.label).toBe("tier1:max40");
     expect(r5.rawLen).toBe(1200);
+  });
+
+  it("auto-excludes failing Solana AMM on pre-broadcast simulation error (e.g. Raydium CLMM 0x1780) across buy, quote, and sell with single-venue fallback", async () => {
+    // 1) Pure log/route extractor checks
+    const pinShared = extractFailedDexLabels(
+      [
+        {
+          swapInfo: {
+            label: "Raydium CLMM",
+            inputMint: "So11111111111111111111111111111111111111112",
+            outputMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+          },
+        },
+        { swapInfo: { label: "Scorch", inputMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", outputMint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" } },
+      ],
+      [
+        "Program CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK invoke [2]",
+        "Program log: AnchorError occurred. Error Code: LiquidityInsufficient. Error Number: 6016.",
+        "Program CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK failed: custom program error: 0x1780",
+      ],
+    );
+    expect(pinShared).toEqual({ labels: ["Raydium CLMM"], pinpoint: true, sharedBaseHop: true });
+
+    const pinTokenScoped = extractFailedDexLabels(
+      [{ swapInfo: { label: "Raydium CLMM", inputMint: "So11111111111111111111111111111111111111112", outputMint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263" } }],
+      ["Program CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK failed: custom program error: 0x1780"],
+    );
+    expect(pinTokenScoped).toEqual({ labels: ["Raydium CLMM"], pinpoint: true, sharedBaseHop: false });
+
+    const lamportShortage = extractFailedDexLabels(
+      [{ swapInfo: { label: "Raydium CLMM" } }],
+      [
+        "Program 11111111111111111111111111111111 invoke [1]",
+        "Transfer: insufficient lamports 1000, need 2039280",
+        "Program 11111111111111111111111111111111 failed: custom program error: 0x1",
+      ],
+    );
+    expect(lamportShortage).toEqual({ labels: [], pinpoint: false, sharedBaseHop: false });
+
+    const fallbackAll = extractFailedDexLabels(
+      [{ swapInfo: { label: "UnknownDexA" } }, { swapInfo: { label: "UnknownDexB" } }],
+      ["Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 failed: custom program error: 0x1771"],
+      new Set(["UnknownDexA"]),
+    );
+    expect(fallbackAll).toEqual({ labels: ["UnknownDexB"], pinpoint: false, sharedBaseHop: false });
+
+    // 2) Live SolanaExecutor executeBuy + quoteBuy + single-venue fallback + prepareSell retry
+    const floatKp = Keypair.generate();
+    const wKp = Keypair.generate();
+    const mint = Keypair.generate().publicKey;
+    const singleVenueMint = Keypair.generate().publicKey;
+    const dummyProg = Keypair.generate().publicKey;
+    const wAta = getAssociatedTokenAddressSync(mint, wKp.publicKey, true, TOKEN_PROGRAM_ID);
+    const boughtTokens = 5_000_000n;
+    const ataRent = 2_039_280n;
+    const makeAtaData = (amount: bigint) => {
+      const buf = Buffer.alloc(165);
+      mint.toBuffer().copy(buf, 0);
+      wKp.publicKey.toBuffer().copy(buf, 32);
+      buf.writeBigUInt64LE(amount, 64);
+      buf[108] = 1;
+      return buf.toString("base64");
+    };
+
+    let buySent = false;
+    let buySimAttempts = 0;
+    let sellSimAttempts = 0;
+    const seenBuildExcludes: Array<string | null> = [];
+    const seenQuoteExcludes: Array<string | null> = [];
+
+    const rpcServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number; method: string; params: unknown[] };
+      const reply = (result: unknown) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+      };
+      if (body.method === "getAccountInfo") {
+        const addr = String(body.params[0]);
+        if (addr === mint.toBase58()) {
+          return reply({ context: { slot: 1 }, value: { lamports: 1_461_600, owner: TOKEN_PROGRAM_ID.toBase58(), data: ["", "base64"], executable: false, rentEpoch: 0 } });
+        }
+        if (addr === wAta.toBase58()) {
+          return reply({
+            context: { slot: 1 },
+            value: buySent
+              ? { lamports: Number(ataRent), owner: TOKEN_PROGRAM_ID.toBase58(), data: [makeAtaData(boughtTokens), "base64"], executable: false, rentEpoch: 0 }
+              : null,
+          });
+        }
+        return reply({ context: { slot: 1 }, value: null });
+      }
+      if (body.method === "getBalance") {
+        return reply({ context: { slot: 1 }, value: 400_000_000 });
+      }
+      if (body.method === "simulateTransaction") {
+        const opts = (body.params[1] ?? {}) as { accounts?: { addresses?: string[] } };
+        if (opts.accounts?.addresses) {
+          sellSimAttempts++;
+          if (sellSimAttempts === 1) {
+            return reply({
+              context: { slot: 1 },
+              value: {
+                err: { InstructionError: [4, { Custom: 6016 }] },
+                logs: ["Program whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc failed: custom program error: 0x1780"],
+                accounts: null,
+              },
+            });
+          }
+          return reply({
+            context: { slot: 1 },
+            value: {
+              err: null,
+              logs: ["Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 success"],
+              accounts: [
+                { lamports: 412_000_000, executable: false, owner: "11111111111111111111111111111111", data: ["", "base64"], rentEpoch: 0 },
+                { lamports: 0, executable: false, owner: "11111111111111111111111111111111", data: ["", "base64"], rentEpoch: 0 },
+              ],
+            },
+          });
+        }
+        buySimAttempts++;
+        if (buySimAttempts === 1) {
+          return reply({
+            context: { slot: 1 },
+            value: {
+              err: { InstructionError: [7, { Custom: 6016 }] },
+              logs: [
+                "Program CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK invoke [2]",
+                "Program log: AnchorError occurred. Error Code: LiquidityInsufficient. Error Number: 6016.",
+                "Program CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK failed: custom program error: 0x1780",
+              ],
+            },
+          });
+        }
+        return reply({ context: { slot: 1 }, value: { err: null, logs: ["Program JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4 success"] } });
+      }
+      if (body.method === "sendTransaction") {
+        buySent = true;
+        return reply("5".repeat(88));
+      }
+      if (body.method === "getSignatureStatuses") {
+        return reply({ context: { slot: 2 }, value: [{ slot: 2, confirmations: 1, err: null, confirmationStatus: "confirmed" }] });
+      }
+      res.writeHead(400);
+      res.end();
+    });
+    await new Promise<void>((r) => rpcServer.listen(0, "127.0.0.1", r));
+    const rpcUrl = `http://127.0.0.1:${(rpcServer.address() as { port: number }).port}`;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const u = String(input);
+      if (u.startsWith(rpcUrl)) return origFetch(input as string, init);
+      if (u.startsWith("https://api.jup.ag/price/v3")) {
+        return new Response(JSON.stringify({ So11111111111111111111111111111111111111112: { usdPrice: 80 } }), { status: 200 });
+      }
+      if (u.startsWith("https://api.jup.ag/swap/v2/quote")) {
+        const parsed = new URL(u);
+        const ex = parsed.searchParams.get("excludeDexes");
+        const outMint = parsed.searchParams.get("outputMint");
+        seenQuoteExcludes.push(ex);
+        if (outMint === singleVenueMint.toBase58() && ex) {
+          return new Response(JSON.stringify({ error: "No routes found" }), { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({ outAmount: String(boughtTokens), otherAmountThreshold: String(boughtTokens - 10_000n), outUsdValue: "0.99" }),
+          { status: 200 },
+        );
+      }
+      if (u.startsWith("https://api.jup.ag/swap/v2/build")) {
+        const parsed = new URL(u);
+        const ex = parsed.searchParams.get("excludeDexes");
+        seenBuildExcludes.push(ex);
+        const isSell = parsed.searchParams.get("outputMint") === "So11111111111111111111111111111111111111112";
+        const routeLabel = isSell
+          ? ex?.includes("Whirlpool")
+            ? "Dynamic Swap"
+            : "Whirlpool"
+          : ex?.includes("Raydium CLMM")
+            ? "Dynamic Swap"
+            : "Raydium CLMM";
+        return new Response(
+          JSON.stringify({
+            outAmount: isSell ? "10000000" : String(boughtTokens),
+            otherAmountThreshold: isSell ? "9500000" : String(boughtTokens - 10_000n),
+            setupInstructions: [],
+            swapInstruction: {
+              programId: dummyProg.toBase58(),
+              accounts: [
+                { pubkey: (isSell ? wKp.publicKey : floatKp.publicKey).toBase58(), isSigner: true, isWritable: true },
+                { pubkey: wAta.toBase58(), isSigner: false, isWritable: true },
+              ],
+              data: Buffer.alloc(32, 2).toString("base64"),
+            },
+            computeBudgetInstructions: [],
+            blockhashWithMetadata: { blockhash: Array.from(new Uint8Array(32).fill(7)) },
+            routePlan: isSell
+              ? [{ swapInfo: { label: routeLabel, inputMint: mint.toBase58(), outputMint: "So11111111111111111111111111111111111111112" } }]
+              : [
+                  {
+                    swapInfo: {
+                      label: routeLabel,
+                      inputMint: "So11111111111111111111111111111111111111112",
+                      outputMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                    },
+                  },
+                ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("jito.wtf")) return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "ok" }), { status: 200 });
+      throw new Error(`Unexpected fetch: ${u}`);
+    }) as typeof fetch;
+
+    try {
+      resetNativePriceCacheForTests();
+      const exec = new SolanaExecutor({ floatSecret: Array.from(floatKp.secretKey), rpcs: [rpcUrl, rpcUrl] });
+      const quote = {
+        chain: "solana" as const,
+        tokenOut: mint.toBase58(),
+        amountInNative: "10000000",
+        amountInUsd: 1,
+        expectedOut: String(boughtTokens),
+        minAmountOut: String(boughtTokens - 10_000n),
+        expectedOutUsd: 0.99,
+        slippageBps: 350,
+        refundableOverhead: { nativeAmount: String(ataRent), nativeSymbol: "SOL", usdEstimate: 0.16, description: "" },
+        solverChainAddress: floatKp.publicKey.toBase58(),
+        rawContext: { amountLamports: "10000000", slippageBps: 350, solUsd: 80 },
+      };
+
+      // Buy attempt 1 fails Raydium CLMM 0x1780 -> retries with excludeDexes=Raydium CLMM -> succeeds
+      const buyRes = await exec.executeBuy(quote, wKp.publicKey.toBase58());
+      expect(buyRes.deliveredAmount).toBe(String(boughtTokens));
+      expect(buySimAttempts).toBe(2);
+      expect(seenBuildExcludes.slice(0, 2)).toEqual([null, "Raydium CLMM"]);
+
+      // Next quoteBuy automatically excludes Raydium CLMM via 5-min TTL circuit breaker
+      await exec.quoteBuy(mint.toBase58(), 1, 350, 0.01);
+      expect(seenQuoteExcludes[0]).toBe("Raydium CLMM");
+
+      // Single-venue token that ONLY lives on Raydium CLMM falls back cleanly without TTL excludeDexes
+      await exec.quoteBuy(singleVenueMint.toBase58(), 1, 350, 0.01);
+      expect(seenQuoteExcludes.slice(1)).toEqual(["Raydium CLMM", null]);
+
+      // prepareSell starts with TTL-excluded Raydium CLMM, hits Whirlpool sim failure, retries excluding both, and succeeds
+      const sellPrep = await exec.prepareSell({
+        quoteId: "sq-retry-1",
+        tokenAddress: mint.toBase58(),
+        amountIn: String(boughtTokens),
+        walletAddressW: wKp.publicKey.toBase58(),
+        slippageBps: 350,
+      });
+      expect(sellPrep.quoteId).toBe("sq-retry-1");
+      expect(sellSimAttempts).toBe(2);
+      expect(seenBuildExcludes[2]).toBe("Raydium CLMM");
+      expect(seenBuildExcludes[3]).toBe("Whirlpool,Raydium CLMM");
+
+      // Pre-sign minAmountOut shortfall rejects BEFORE signing or broadcasting (zero SOL spent)
+      await expect(
+        exec.executeBuy({ ...quote, minAmountOut: String(boughtTokens + 1n) }, wKp.publicKey.toBase58()),
+      ).rejects.toThrow(/minAmountOut shortfall before broadcast/);
+    } finally {
+      globalThis.fetch = origFetch;
+      rpcServer.close();
+    }
   });
 
   it("sets 65s Keep-Alive timeouts and gzip-compresses JSON responses >= 1024B with Vary: Accept-Encoding", async () => {

@@ -18,11 +18,96 @@ import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type ExecutedB
 import { getLiveNativeUsdPrice } from "./price-cache.js";
 
 const SOL_MINT = "So11111111111111111111111111111111111111112";
+const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const SHARED_BASE_MINTS = new Set([SOL_MINT, USDC_MINT]);
 const PUMP = new PublicKey("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
 const PUMP_AMM = new PublicKey("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA");
 
 /** Solana hard raw transaction packet limit (IPv6 MTU 1280 - 48B headers). */
 export const SOLANA_MAX_TX_BYTES = 1232;
+
+/** Short TTL for auto-excluding an AMM whose on-chain program failed pre-broadcast simulation (e.g. stale CLMM pool). */
+export const DEGRADED_DEX_TTL_MS = 5 * 60_000;
+const MAX_SIM_RETRY_ATTEMPTS = 3;
+const MAX_EXCLUDED_DEX_LABELS = 8;
+
+const SOLANA_AMM_PROGRAM_TO_JUP_LABEL: Readonly<Record<string, string>> = {
+  CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK: "Raydium CLMM",
+  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8": "Raydium",
+  CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C: "Raydium CP",
+  whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc: "Whirlpool",
+  LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo: "Meteora DLMM",
+  cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG: "Meteora DAMM v2",
+  Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB: "Meteora",
+  pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA: "Pump.fun Amm",
+  "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P": "Pump.fun",
+  SoLFiHG9TfgtdUXUjWAxi3LtvYuFyDLVhBWxdMZxyCe: "SolFi",
+  SV2EYYJyRz2YhfXwXnhNAevDEui5Q6yrfyo13WtupPF: "SolFi V2",
+  "2wT8Yq49kHgDzXuPxZSaeLaH1qbmGXtEyPy64bL7aD3c": "Lifinity V2",
+  PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY: "Phoenix",
+  opnb2LAfJYbRMAHHvqjCwQxanZn7ReEHp1k81EohpZb: "OpenBook V2",
+};
+
+/**
+ * Inspects a failed pre-broadcast Solana simulation and extracts Jupiter `excludeDexes` labels to retry without.
+ * - Never blames a DEX when the failure is a fee-payer lamport/rent shortage (`SystemProgram` / `insufficient lamports`).
+ * - When logs pinpoint a known AMM program ID (e.g. Raydium CLMM `0x1780 LiquidityInsufficient`), returns ONLY that
+ *   exact DEX with `pinpoint: true` so it can be circuit-broken cleanly across tokens for `DEGRADED_DEX_TTL_MS`.
+ * - Otherwise falls back to excluding all route labels for the current attempt only (`pinpoint: false`).
+ */
+export function extractFailedDexLabels(
+  routePlan: ReadonlyArray<{
+    readonly swapInfo?: { readonly label?: string; readonly inputMint?: string; readonly outputMint?: string };
+  }> | undefined,
+  simLogs: ReadonlyArray<string> | null | undefined,
+  alreadyExcluded: ReadonlySet<string> = new Set(),
+): { readonly labels: string[]; readonly pinpoint: boolean; readonly sharedBaseHop: boolean } {
+  const logs = simLogs ?? [];
+  const joinedLogs = logs.join("\n");
+  if (
+    /Transfer: insufficient lamports|insufficient funds for rent|Program 11111111111111111111111111111111 failed/i.test(
+      joinedLogs,
+    )
+  ) {
+    return { labels: [], pinpoint: false, sharedBaseHop: false };
+  }
+
+  const steps = routePlan ?? [];
+  const routeLabels = [
+    ...new Set(
+      steps
+        .map((step) => step.swapInfo?.label?.trim() ?? "")
+        .filter((lbl) => lbl.length > 0),
+    ),
+  ];
+
+  // Check if simulation logs pinpoint a specific failing AMM program
+  const pinpointed: string[] = [];
+  for (const line of logs) {
+    const m = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) failed:/i.exec(line.trim());
+    if (!m) continue;
+    const mapped = SOLANA_AMM_PROGRAM_TO_JUP_LABEL[m[1]!];
+    if (mapped && !alreadyExcluded.has(mapped) && !pinpointed.includes(mapped)) {
+      pinpointed.push(mapped);
+    }
+  }
+  if (pinpointed.length > 0) {
+    // Only apply cross-token global TTL if the failing AMM was routing a shared base pair (e.g. SOL <-> USDC);
+    // otherwise scope the TTL strictly to the specific token mint so one bad token pool never degrades a DEX globally.
+    const sharedBaseHop = steps.some(
+      (s) =>
+        s.swapInfo?.label &&
+        pinpointed.includes(s.swapInfo.label.trim()) &&
+        Boolean(s.swapInfo.inputMint && s.swapInfo.outputMint) &&
+        SHARED_BASE_MINTS.has(s.swapInfo.inputMint!) &&
+        SHARED_BASE_MINTS.has(s.swapInfo.outputMint!),
+    );
+    return { labels: pinpointed, pinpoint: true, sharedBaseHop };
+  }
+
+  const remaining = routeLabels.filter((lbl) => !alreadyExcluded.has(lbl));
+  return { labels: remaining, pinpoint: false, sharedBaseHop: false };
+}
 
 export interface SolanaRouteTier {
   readonly label: string;
@@ -46,7 +131,7 @@ export interface FittingSolanaRouteResult<TBuilt> {
 
 function isJupRouteUnavailableError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /no routes? found|could not find any route|route[_\s-]*unavailable|route not found|COULD_NOT_FIND_ANY_ROUTE|NO_ROUTES_FOUND|too many accounts|transaction too large/i.test(
+  return /no routes? found|could not find any route|route[_\s-]*unavailable|route not found|COULD_NOT_FIND_ANY_ROUTE|NO_ROUTES_FOUND|too many accounts|transaction too large|exceeds \d+-byte packet limit/i.test(
     msg,
   );
 }
@@ -189,7 +274,7 @@ interface JupBuildBody {
   computeBudgetInstructions?: Array<{ data: string }>;
   addressesByLookupTableAddress?: Record<string, string[]>;
   blockhashWithMetadata: { blockhash: number[] };
-  routePlan: Array<{ swapInfo: { label: string } }>;
+  routePlan: Array<{ swapInfo: { label: string; inputMint?: string; outputMint?: string } }>;
 }
 
 interface PendingSolSell {
@@ -215,12 +300,54 @@ export class SolanaExecutor implements ChainExecutor {
   private readonly jupKey?: string;
   private readonly pendingSells = new Map<string, PendingSolSell>();
   private readonly mintProgramCache = new Map<string, PublicKey>();
+  private readonly degradedDexUntilMs = new Map<string, number>();
 
   constructor(opts: { readonly floatSecret: number[]; readonly rpcs: readonly [string, string]; readonly jupApiKey?: string }) {
     this.floatKp = Keypair.fromSecretKey(Uint8Array.from(opts.floatSecret));
     this.rpcs = opts.rpcs;
     this.conn = new Connection(opts.rpcs[0], "confirmed");
     this.jupKey = opts.jupApiKey;
+  }
+
+  private getDegradedDexLabels(tokenMint: string, nowMs = Date.now()): string[] {
+    const active: string[] = [];
+    for (const [key, untilMs] of this.degradedDexUntilMs) {
+      if (nowMs >= untilMs) {
+        this.degradedDexUntilMs.delete(key);
+        continue;
+      }
+      const sep = key.indexOf(":");
+      if (sep <= 0) continue;
+      const scope = key.slice(0, sep);
+      const label = key.slice(sep + 1);
+      if ((scope === "*" || scope === tokenMint) && !active.includes(label)) {
+        active.push(label);
+      }
+    }
+    return active;
+  }
+
+  private markDegradedDexes(tokenMint: string, labels: readonly string[], sharedBaseHop: boolean, nowMs = Date.now()): void {
+    const scope = sharedBaseHop ? "*" : tokenMint;
+    const untilMs = nowMs + DEGRADED_DEX_TTL_MS;
+    for (const label of labels) {
+      const clean = label.trim();
+      if (clean) this.degradedDexUntilMs.set(`${scope}:${clean}`, untilMs);
+    }
+  }
+
+  private formatExcludeDexes(tokenMint: string, attemptExcluded: ReadonlySet<string>, includeDegraded: boolean): string | undefined {
+    const merged: string[] = [];
+    const add = (label: string) => {
+      if (label && !merged.includes(label) && merged.length < MAX_EXCLUDED_DEX_LABELS) {
+        merged.push(label);
+      }
+    };
+    for (const lbl of attemptExcluded) add(lbl);
+    if (includeDegraded) {
+      for (const lbl of this.getDegradedDexLabels(tokenMint)) add(lbl);
+    }
+    return merged.length > 0 ? merged.join(",") : undefined;
   }
 
   getSolverAddress(): string {
@@ -325,17 +452,32 @@ export class SolanaExecutor implements ChainExecutor {
   async quoteBuy(tokenAddress: string, usdAmount: number, slippageBps: number, tokenUsdPrice: number): Promise<BuyQuoteResult> {
     const solUsd = await this.getSolUsdPrice();
     const amountLamports = BigInt(Math.max(1_000_000, Math.round((usdAmount / solUsd) * 1e9)));
-    const q = await this.jupGet<{
+    type JupQuoteBody = {
       outAmount: string;
       otherAmountThreshold: string;
       inUsdValue?: string;
       outUsdValue?: string;
-    }>(`/swap/v2/quote?${new URLSearchParams({
+    };
+    const baseQuoteParams: Record<string, string> = {
       inputMint: SOL_MINT,
       outputMint: tokenAddress,
       amount: amountLamports.toString(),
       slippageBps: String(slippageBps),
-    })}`);
+    };
+    const activeExclude = this.formatExcludeDexes(tokenAddress, new Set(), true);
+    let q: JupQuoteBody;
+    try {
+      q = await this.jupGet<JupQuoteBody>(
+        `/swap/v2/quote?${new URLSearchParams(activeExclude ? { ...baseQuoteParams, excludeDexes: activeExclude } : baseQuoteParams)}`,
+      );
+    } catch (e) {
+      // Single-venue token guard: if TTL-excluded DEX was the token's only pool, retry cleanly without TTL exclusion
+      if (activeExclude && isJupRouteUnavailableError(e)) {
+        q = await this.jupGet<JupQuoteBody>(`/swap/v2/quote?${new URLSearchParams(baseQuoteParams)}`);
+      } else {
+        throw e;
+      }
+    }
 
     const parsedOutUsd = Number(q.outUsdValue);
     const expectedOutUsd = Number.isFinite(parsedOutUsd) && parsedOutUsd > 0 ? parsedOutUsd : usdAmount * 0.99;
@@ -558,31 +700,95 @@ export class SolanaExecutor implements ChainExecutor {
     const wPub = new PublicKey(recipientW);
     const wAta = getAssociatedTokenAddressSync(mint, wPub, true, tp);
 
-    // Fetch pre-buy ATA balance in parallel with Jupiter Swap v2 atomic buy route build
-    const [preAtaInfo, { tx: buyTx }] = await Promise.all([
-      this.conn.getAccountInfo(wAta, "confirmed"),
-      this.buildJupSwapFitting(
-        {
-          inputMint: SOL_MINT,
-          outputMint: quote.tokenOut,
-          amount: ctx.amountLamports,
-          slippageBps: String(ctx.slippageBps || 350),
-          taker: this.floatKp.publicKey.toBase58(),
-          payer: this.floatKp.publicKey.toBase58(),
-          destinationTokenAccount: wAta.toBase58(),
-          computeUnitPricePercentile: "veryHigh",
-        },
-        (built) =>
-          this.compileV0Tx(built, [
-            createAssociatedTokenAccountIdempotentInstruction(this.floatKp.publicKey, wAta, wPub, mint, tp),
-          ]),
-      ),
-    ]);
-    const preBal = preAtaInfo && preAtaInfo.data.length >= 72 ? preAtaInfo.data.readBigUInt64LE(64) : 0n;
-    const buySim = await this.conn.simulateTransaction(buyTx, { sigVerify: false, replaceRecentBlockhash: true });
-    if (buySim.value.err) {
+    // Fetch pre-buy ATA balance and build + simulate Jupiter Swap v2 buy route.
+    // If on-chain pre-broadcast simulation fails inside a broken/stale AMM (e.g. Raydium CLMM 0x1780),
+    // automatically exclude the failing DEX and re-route (up to MAX_SIM_RETRY_ATTEMPTS).
+    const preAtaPromise = this.conn
+      .getAccountInfo(wAta, "confirmed")
+      .then((value) => ({ ok: true as const, value }))
+      .catch((error: unknown) => ({ ok: false as const, error }));
+    const baseBuyParams: Record<string, string> = {
+      inputMint: SOL_MINT,
+      outputMint: quote.tokenOut,
+      amount: ctx.amountLamports,
+      slippageBps: String(ctx.slippageBps || 350),
+      taker: this.floatKp.publicKey.toBase58(),
+      payer: this.floatKp.publicKey.toBase58(),
+      destinationTokenAccount: wAta.toBase58(),
+      computeUnitPricePercentile: "veryHigh",
+    };
+    const compileBuy = (built: JupBuildBody) =>
+      this.compileV0Tx(built, [
+        createAssociatedTokenAccountIdempotentInstruction(this.floatKp.publicKey, wAta, wPub, mint, tp),
+      ]);
+
+    const minQuotedOut = BigInt(quote.minAmountOut);
+    const attemptExcluded = new Set<string>();
+    let buyTx: VersionedTransaction | null = null;
+    for (let attempt = 1; attempt <= MAX_SIM_RETRY_ATTEMPTS; attempt++) {
+      const excludeWithTtl = this.formatExcludeDexes(quote.tokenOut, attemptExcluded, true);
+      let usedExclude = excludeWithTtl;
+      let fitted: FittingSolanaRouteResult<JupBuildBody>;
+      try {
+        fitted = await this.buildJupSwapFitting(
+          excludeWithTtl ? { ...baseBuyParams, excludeDexes: excludeWithTtl } : baseBuyParams,
+          compileBuy,
+        );
+      } catch (e) {
+        // Single-venue guard: if TTL-cached exclusions hid the only pool, retry with attempt-only exclusions
+        const attemptOnly = this.formatExcludeDexes(quote.tokenOut, attemptExcluded, false);
+        if (excludeWithTtl && excludeWithTtl !== attemptOnly && isJupRouteUnavailableError(e)) {
+          usedExclude = attemptOnly;
+          fitted = await this.buildJupSwapFitting(
+            attemptOnly ? { ...baseBuyParams, excludeDexes: attemptOnly } : baseBuyParams,
+            compileBuy,
+          );
+        } else {
+          throw e;
+        }
+      }
+
+      // Pre-sign output guard: never sign or spend SOL on a rebuilt fallback route whose expected output is below quoted minAmountOut
+      if (BigInt(fitted.built.outAmount) < minQuotedOut) {
+        throw new Error(
+          `Solana buy route minAmountOut shortfall before broadcast: rebuilt outAmount ${fitted.built.outAmount} < quoted minAmountOut ${quote.minAmountOut}`,
+        );
+      }
+
+      const buySim = await this.conn.simulateTransaction(fitted.tx, { sigVerify: false, replaceRecentBlockhash: true });
+      if (!buySim.value.err) {
+        buyTx = fitted.tx;
+        break;
+      }
+
+      const excludedForCheck = new Set(usedExclude ? usedExclude.split(",") : []);
+      const { labels, pinpoint, sharedBaseHop } = extractFailedDexLabels(fitted.built.routePlan, buySim.value.logs, excludedForCheck);
+      if (pinpoint && labels.length > 0) {
+        this.markDegradedDexes(quote.tokenOut, labels, sharedBaseHop);
+      }
+      if (attempt < MAX_SIM_RETRY_ATTEMPTS && labels.length > 0) {
+        for (const lbl of labels) attemptExcluded.add(lbl);
+        logSolanaWarn({
+          msg: "solana_buy_sim_retry_exclude_dex",
+          attempt,
+          tokenOut: quote.tokenOut,
+          excludedNow: labels,
+          allExcluded: [...attemptExcluded],
+          pinpoint,
+          sharedBaseHop,
+          simErr: buySim.value.err,
+        });
+        continue;
+      }
       throw new Error(`Solana buy pre-broadcast simulation rejected: ${JSON.stringify(buySim.value.err)}`);
     }
+    if (!buyTx) {
+      throw new Error("Solana buy pre-broadcast simulation rejected: exhausted route retries");
+    }
+    const preAtaRes = await preAtaPromise;
+    if (!preAtaRes.ok) throw preAtaRes.error;
+    const preAtaInfo = preAtaRes.value;
+    const preBal = preAtaInfo && preAtaInfo.data.length >= 72 ? preAtaInfo.data.readBigUInt64LE(64) : 0n;
     buyTx.sign([this.floatKp]);
     const rawSig = bs58.encode(buyTx.signatures[0]!);
     let sig: string;
@@ -665,37 +871,100 @@ export class SolanaExecutor implements ChainExecutor {
     }
     const isFullSell = sellAmt >= onChainBal;
 
-    // Build solver-sponsored sell tx verified <= SOLANA_MAX_TX_BYTES (1232B) after ComputeBudget + cleanup + post
-    const fitted = await this.buildJupSwapFitting(
-      {
-        inputMint: req.tokenAddress,
-        outputMint: SOL_MINT,
-        amount: req.amountIn,
-        slippageBps: String(req.slippageBps),
-        taker: req.walletAddressW,
-        payer: this.floatKp.publicKey.toBase58(),
-        nativeDestinationAccount: this.floatKp.publicKey.toBase58(),
-        computeUnitPricePercentile: "veryHigh",
-      },
-      (built, includeOptionalPost) => {
-        const cleanup = built.cleanupInstruction ? ixFromApi(built.cleanupInstruction) : null;
-        if (cleanup && cleanup.data[0] === 9 && cleanup.keys[1]?.pubkey.equals(wPub)) {
-          cleanup.keys[1] = { ...cleanup.keys[1], pubkey: this.floatKp.publicKey };
+    // Build solver-sponsored sell tx verified <= SOLANA_MAX_TX_BYTES (1232B) and pre-sign simulated.
+    // Automatically excludes any failing AMM (e.g. stale Raydium CLMM pool) and re-routes cleanly.
+    const baseSellParams: Record<string, string> = {
+      inputMint: req.tokenAddress,
+      outputMint: SOL_MINT,
+      amount: req.amountIn,
+      slippageBps: String(req.slippageBps),
+      taker: req.walletAddressW,
+      payer: this.floatKp.publicKey.toBase58(),
+      nativeDestinationAccount: this.floatKp.publicKey.toBase58(),
+      computeUnitPricePercentile: "veryHigh",
+    };
+    const compileSell = (built: JupBuildBody, includeOptionalPost: boolean) => {
+      const cleanup = built.cleanupInstruction ? ixFromApi(built.cleanupInstruction) : null;
+      if (cleanup && cleanup.data[0] === 9 && cleanup.keys[1]?.pubkey.equals(wPub)) {
+        cleanup.keys[1] = { ...cleanup.keys[1], pubkey: this.floatKp.publicKey };
+      }
+      const routeLabels = (built.routePlan ?? []).map((r) => r.swapInfo.label);
+      // Only close W's ATA and Pump.fun UVA on a 100% full sell; closing on partial sell fails with NonNativeHasBalance.
+      const post: TransactionInstruction[] = [];
+      if (isFullSell && includeOptionalPost) {
+        post.push(createCloseAccountInstruction(wAta, this.floatKp.publicKey, wPub, [], tp));
+        if (routeLabels.includes("Pump.fun")) {
+          post.push(closeUva(wPub, PUMP));
+          post.push(SystemProgram.transfer({ fromPubkey: wPub, toPubkey: this.floatKp.publicKey, lamports: 1_346_200 }));
         }
-        const routeLabels = (built.routePlan ?? []).map((r) => r.swapInfo.label);
-        // Only close W's ATA and Pump.fun UVA on a 100% full sell; closing on partial sell fails with NonNativeHasBalance.
-        const post: TransactionInstruction[] = [];
-        if (isFullSell && includeOptionalPost) {
-          post.push(createCloseAccountInstruction(wAta, this.floatKp.publicKey, wPub, [], tp));
-          if (routeLabels.includes("Pump.fun")) {
-            post.push(closeUva(wPub, PUMP));
-            post.push(SystemProgram.transfer({ fromPubkey: wPub, toPubkey: this.floatKp.publicKey, lamports: 1_346_200 }));
-          }
+      }
+      return this.compileV0Tx(built, [], post, 350_000, cleanup);
+    };
+
+    const sellAttemptExcluded = new Set<string>();
+    let fitted: FittingSolanaRouteResult<JupBuildBody> | null = null;
+    for (let attempt = 1; attempt <= MAX_SIM_RETRY_ATTEMPTS; attempt++) {
+      const excludeWithTtl = this.formatExcludeDexes(req.tokenAddress, sellAttemptExcluded, true);
+      let usedExclude = excludeWithTtl;
+      let candidate: FittingSolanaRouteResult<JupBuildBody>;
+      try {
+        candidate = await this.buildJupSwapFitting(
+          excludeWithTtl ? { ...baseSellParams, excludeDexes: excludeWithTtl } : baseSellParams,
+          compileSell,
+          { hasOptionalPost: isFullSell },
+        );
+      } catch (e) {
+        const attemptOnly = this.formatExcludeDexes(req.tokenAddress, sellAttemptExcluded, false);
+        if (excludeWithTtl && excludeWithTtl !== attemptOnly && isJupRouteUnavailableError(e)) {
+          usedExclude = attemptOnly;
+          candidate = await this.buildJupSwapFitting(
+            attemptOnly ? { ...baseSellParams, excludeDexes: attemptOnly } : baseSellParams,
+            compileSell,
+            { hasOptionalPost: isFullSell },
+          );
+        } else {
+          throw e;
         }
-        return this.compileV0Tx(built, [], post, 350_000, cleanup);
-      },
-      { hasOptionalPost: isFullSell },
-    );
+      }
+
+      // Pre-sign simulation safety gate: re-read float balance immediately before each sim so concurrent inflows cannot mask a net-negative sell
+      const preFloat = await this.conn.getBalance(this.floatKp.publicKey, "confirmed");
+      const sim = await this.conn.simulateTransaction(candidate.tx, {
+        sigVerify: false,
+        replaceRecentBlockhash: true,
+        accounts: { encoding: "base64", addresses: [this.floatKp.publicKey.toBase58(), req.walletAddressW] },
+      });
+      if (!sim.value.err) {
+        const postFloat = sim.value.accounts?.[0]?.lamports ?? 0;
+        if (postFloat <= preFloat) throw new Error("Solver sell simulation failed net fee-payer inflow check");
+        fitted = candidate;
+        break;
+      }
+
+      const excludedForCheck = new Set(usedExclude ? usedExclude.split(",") : []);
+      const { labels, pinpoint, sharedBaseHop } = extractFailedDexLabels(candidate.built.routePlan, sim.value.logs, excludedForCheck);
+      if (pinpoint && labels.length > 0) {
+        this.markDegradedDexes(req.tokenAddress, labels, sharedBaseHop);
+      }
+      if (attempt < MAX_SIM_RETRY_ATTEMPTS && labels.length > 0) {
+        for (const lbl of labels) sellAttemptExcluded.add(lbl);
+        logSolanaWarn({
+          msg: "solana_sell_sim_retry_exclude_dex",
+          attempt,
+          tokenIn: req.tokenAddress,
+          excludedNow: labels,
+          allExcluded: [...sellAttemptExcluded],
+          pinpoint,
+          sharedBaseHop,
+          simErr: sim.value.err,
+        });
+        continue;
+      }
+      throw new Error(`Solver sell simulation rejected: ${JSON.stringify(sim.value.err)}`);
+    }
+    if (!fitted) {
+      throw new Error("Solver sell simulation rejected: exhausted route retries");
+    }
 
     const { built, tx: unsignedTx } = fitted;
     const labels = (built.routePlan ?? []).map((r) => r.swapInfo.label);
@@ -704,17 +973,6 @@ export class SolanaExecutor implements ChainExecutor {
     const MAX_SPL_ATA_RENT_LAMPORTS = 2_039_280n;
     const cappedAtaRent = ataLamports > MAX_SPL_ATA_RENT_LAMPORTS ? MAX_SPL_ATA_RENT_LAMPORTS : ataLamports;
     const rentLamports = isFullSell && !fitted.skippedOptionalPost ? cappedAtaRent : 0n;
-
-    // Pre-sign simulation safety gate: verify tx succeeds and fee-payer delta is strictly positive
-    const preFloat = await this.conn.getBalance(this.floatKp.publicKey, "confirmed");
-    const sim = await this.conn.simulateTransaction(unsignedTx, {
-      sigVerify: false,
-      replaceRecentBlockhash: true,
-      accounts: { encoding: "base64", addresses: [this.floatKp.publicKey.toBase58(), req.walletAddressW] },
-    });
-    if (sim.value.err) throw new Error(`Solver sell simulation rejected: ${JSON.stringify(sim.value.err)}`);
-    const postFloat = sim.value.accounts?.[0]?.lamports ?? 0;
-    if (postFloat <= preFloat) throw new Error("Solver sell simulation failed net fee-payer inflow check");
 
     const expectedOutLamports = BigInt(built.outAmount) + rentLamports;
     const minOutLamports = BigInt(built.otherAmountThreshold) + rentLamports;
