@@ -105,7 +105,8 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
             <input
               ref={inputRef}
               className="eg-cmd-input"
-              type="password"
+              type="text"
+              name="invite-code"
               placeholder="Enter invite code"
               value={code}
               onFocus={triggerPulse}
@@ -117,6 +118,12 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
               }}
               autoFocus
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-form-type="other"
               aria-label="Invite code"
               aria-invalid={error !== null}
               aria-describedby="gate-note"

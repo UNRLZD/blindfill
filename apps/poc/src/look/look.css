@@ -226,3 +226,17 @@ body {
   backdrop-filter: var(--glass-blur);
   box-shadow: var(--glass-rim), var(--shadow-float);
 }
+
+/* keep browser autofill transparent across all monochrome and glass inputs */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus,
+input:-webkit-autofill:active,
+input:autofill {
+  -webkit-text-fill-color: var(--text-1, #f4f4f2) !important;
+  caret-color: var(--text-1, #f4f4f2);
+  -webkit-box-shadow: 0 0 0 1000px transparent inset !important;
+  box-shadow: 0 0 0 1000px transparent inset !important;
+  background-color: transparent !important;
+  transition: background-color 999999s ease-in-out 0s;
+}
