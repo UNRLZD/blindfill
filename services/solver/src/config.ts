@@ -68,7 +68,6 @@ export interface SolverSecrets {
   readonly jupiterApiKey?: string;
   readonly relayApiKey?: string;
   readonly heliusApiKey?: string;
-  readonly codexApiKey?: string;
   readonly solverFarSeedHex: string;
   readonly demoMasterSecret: string;
   readonly demoFaucetFarSeedHex?: string;
@@ -112,7 +111,6 @@ export interface SolverConfig {
   readonly betaMaxSwapUsd: number;
   readonly betaMaxSwapsPerHour: number;
   readonly betaMaxAccountsPerMultiCode?: number;
-  readonly codexMaxCallsPerDay: number;
   readonly inviteCodes: readonly string[];
   readonly nearRpcs: readonly [string, string];
   readonly solRpcs: readonly [string, string];
@@ -167,8 +165,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     port: Number(env.PORT ?? "8080"),
     host: env.HOST ?? "0.0.0.0",
     allowOrigins: (
-      env.CORS_ORIGINS ??
-      "https://confidential.unrealized.trade,https://blindfill.unrealized.trade,https://unrealized.trade,https://bnb.unrealized.trade,https://alpha.unrealized.trade,http://localhost:5173,http://127.0.0.1:5173"
+      env.CORS_ORIGINS ?? "*"
     )
       .split(",")
       .map((s) => s.trim())
@@ -183,7 +180,6 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     betaMaxSwapUsd: parseBoundedPositiveNum(env.BETA_MAX_SWAP_USD, 500, 1, 50_000),
     betaMaxSwapsPerHour: Math.floor(parseBoundedPositiveNum(env.BETA_MAX_SWAPS_PER_HOUR, 120, 1, 10_000)),
     betaMaxAccountsPerMultiCode: Math.floor(parseBoundedPositiveNum(env.BETA_MAX_ACCOUNTS_PER_MULTI_CODE, 500, 1, 100_000)),
-    codexMaxCallsPerDay: Number(env.CODEX_MAX_CALLS_PER_DAY ?? "300"),
     inviteCodes: inviteRaw.split(",").map((s) => s.trim()).filter(Boolean),
     nearRpcs: [env.NEAR_RPC_1?.trim() || "https://free.rpc.fastnear.com", env.NEAR_RPC_2?.trim() || "https://near.drpc.org"],
     solRpcs: [env.SOL_RPC_1?.trim() || solRpc1, env.SOL_RPC_2?.trim() || "https://solana-rpc.publicnode.com"],
@@ -228,7 +224,6 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     jupiterApiKey: env.JUPITER_API_KEY,
     relayApiKey: env.RELAY_API_KEY?.trim() || undefined,
     heliusApiKey: heliusKey,
-    codexApiKey: env.CODEX_API_KEY?.trim() || undefined,
     solverFarSeedHex: env.SOLVER_FAR_SEED_HEX ?? "",
     demoMasterSecret: env.DEMO_MASTER_SECRET ?? "blindfill-dev-demo-secret",
     demoFaucetFarSeedHex: env.DEMO_FAUCET_FAR_SEED_HEX,

@@ -315,6 +315,8 @@ export class ConfidentialIntentsRail implements PrivacyRail {
       updatedAt?: string;
       message?: string;
       swapDetails?: {
+        amountIn?: string;
+        amountOut?: string;
         amountInFormatted?: string;
         amountOutFormatted?: string;
         destinationChainTxHashes?: Array<{ hash: string }>;
@@ -328,6 +330,8 @@ export class ConfidentialIntentsRail implements PrivacyRail {
       status: r.data.status ?? "PENDING_DEPOSIT",
       intentHash: r.data.swapDetails?.intentHashes?.[0],
       destinationTxHashes: (r.data.swapDetails?.destinationChainTxHashes ?? []).map((x) => x.hash),
+      amountIn: r.data.swapDetails?.amountIn,
+      amountOut: r.data.swapDetails?.amountOut,
       amountInFormatted: r.data.swapDetails?.amountInFormatted,
       amountOutFormatted: r.data.swapDetails?.amountOutFormatted,
       updatedAt: r.data.updatedAt,
@@ -344,6 +348,8 @@ export class ConfidentialIntentsRail implements PrivacyRail {
             status: snap.status as "SUCCESS" | "REFUNDED" | "FAILED",
             intentHash: snap.intentHash,
             destinationTxHashes: snap.destinationTxHashes,
+            ...(snap.amountIn ? { amountIn: snap.amountIn } : {}),
+            ...(snap.amountOut ? { amountOut: snap.amountOut } : {}),
             settlementMs: Math.round(performance.now() - t0),
           };
         }

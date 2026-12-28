@@ -352,8 +352,7 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
     const { baseUrl, config } = await startServer();
     expect(config.demoMaxSessionUsd).toBe(10);
     expect(config.demoMaxSwapUsd).toBe(5);
-    expect(config.allowOrigins).toContain("https://blindfill.unrealized.trade");
-    expect(config.allowOrigins).toContain("https://unrealized.trade");
+    expect(config.allowOrigins).toContain("*");
 
     const demoRoot = rootOf(0x22);
     const demoFar = deriveFarAccount(demoRoot);
@@ -694,9 +693,10 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
       headers: { Origin: "https://blindfill.unrealized.trade" },
     });
     expect(optRes.status).toBe(204);
-    expect(optRes.headers.get("access-control-allow-origin")).toBe("https://blindfill.unrealized.trade");
+    expect(optRes.headers.get("access-control-allow-origin")).toBe("*");
     expect(optRes.headers.get("access-control-allow-headers")).toContain("x-beta-token");
     expect(optRes.headers.get("access-control-allow-headers")).toContain("x-demo-token");
+    expect(optRes.headers.get("access-control-allow-headers")).toContain("x-blindfill-pass");
 
     // Mock upstream 1Click & RPC fetch calls (passing localhost server calls through)
     let tokenUpstreamCalls = 0;

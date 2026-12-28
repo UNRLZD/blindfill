@@ -7,11 +7,24 @@ const ONECLICK_IDS: Record<NativeAsset, string> = {
   BNB: "nep141:bnb.omdep.near",
 };
 
+const ALL_NATIVE_ASSETS: readonly NativeAsset[] = ["NEAR", "SOL", "ETH", "BNB"];
 const cache = new Map<NativeAsset, { price: number; at: number }>();
 
 /** Exposed strictly for tests to clear native price oracle cache. */
 export function resetNativePriceCacheForTests(): void {
   cache.clear();
+}
+
+/** Synchronous read of cached native USD price when fresh (< maxAgeMs, default 60s). */
+export function getCachedNativeUsdPrice(asset: NativeAsset, maxAgeMs = 60_000): number | null {
+  const cached = cache.get(asset);
+  if (cached && Date.now() - cached.at < maxAgeMs) return cached.price;
+  return null;
+}
+
+/** Pre-warms all 4 native asset prices in parallel (eliminates cold quote spikes). */
+export async function warmNativeUsdPrices(jupApiKey?: string): Promise<void> {
+  await Promise.allSettled(ALL_NATIVE_ASSETS.map((asset) => getLiveNativeUsdPrice(asset, jupApiKey)));
 }
 
 /**

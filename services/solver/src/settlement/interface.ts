@@ -13,7 +13,6 @@ export interface FinalizedPayment {
   readonly amountOut: string;
 }
 
-/** Pluggable settlement rail transport (Gear 1: 1Click HTTP -> Gear 2: Solver Bus WS). */
 export interface PreparedPaymentIntent {
   readonly quoteId: string;
   readonly depositAddress: string;
@@ -21,6 +20,14 @@ export interface PreparedPaymentIntent {
   readonly amountIn: string;
 }
 
+export interface SubmittedPrivateCredit {
+  readonly intentId: string;
+  readonly depositAddress: string;
+  readonly ackMs: number;
+  readonly waitForFinality: () => Promise<FinalizedPayment>;
+}
+
+/** Pluggable settlement rail transport (1Click CONFIDENTIAL_INTENTS HTTP). */
 export interface SettlementTransport {
   readonly mode: "oneclick-far-http" | "solver-bus-ws";
   preparePaymentForQuote?(req: {
@@ -32,7 +39,7 @@ export interface SettlementTransport {
   waitForFinality(
     intentId: string,
     depositAddress: string,
-    options: { readonly timeoutMs: number; readonly allowOptimisticDemoAck?: boolean },
+    options: { readonly timeoutMs: number; readonly allowOptimisticDemoAck?: false },
   ): Promise<FinalizedPayment>;
   creditUserPrivateBalance(
     userFarId: string,
@@ -40,4 +47,14 @@ export interface SettlementTransport {
     amount: bigint,
     onBeforeSubmit?: (refundDepositAddress: string) => void,
   ): Promise<FinalizedPayment>;
+  /**
+   * Fast-ACK sell credit: prepares, signs, journals via `onBeforeSubmit`, and submits to `/v0/submit-intent`,
+   * returning immediately on ACK with a background `waitForFinality()` handle so sell responses don't block 1.5–2.5 s.
+   */
+  submitUserPrivateCredit?(
+    userFarId: string,
+    assetId: string,
+    amount: bigint,
+    onBeforeSubmit?: (refundDepositAddress: string) => void,
+  ): Promise<SubmittedPrivateCredit>;
 }

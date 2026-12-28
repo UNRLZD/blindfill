@@ -55,6 +55,8 @@ export interface RailStatusSnapshot {
   readonly status: "PENDING_DEPOSIT" | "KNOWN_DEPOSIT_TX" | "PROCESSING" | "SUCCESS" | "REFUNDED" | "FAILED" | string;
   readonly intentHash?: string;
   readonly destinationTxHashes: readonly string[];
+  readonly amountIn?: string;
+  readonly amountOut?: string;
   readonly amountInFormatted?: string;
   readonly amountOutFormatted?: string;
   readonly updatedAt?: string;
@@ -114,6 +116,8 @@ export interface TxReceipt {
   readonly status: "SUCCESS" | "REFUNDED" | "FAILED";
   readonly intentHash?: string;
   readonly destinationTxHashes: readonly string[];
+  readonly amountIn?: string;
+  readonly amountOut?: string;
   readonly settlementMs: number;
 }
 
@@ -214,6 +218,7 @@ export interface SolverFillResponse {
   readonly recipientW: string;
   readonly creditedIntentHash?: string;
   readonly creditedUsd?: number;
+  readonly creditStatus?: "settled" | "settling";
   readonly traceSteps: readonly TraceStep[];
 }
 
@@ -221,6 +226,7 @@ export type FillEvent =
   | { readonly state: "INTENT_SUBMITTED" | "PAID" | "BUY_STARTED"; readonly at: number }
   | { readonly state: "BUY_BROADCAST"; readonly txHash: string; readonly at: number }
   | { readonly state: "FILLED"; readonly fill: SolverFillResponse; readonly at: number }
+  | { readonly state: "CREDIT_SETTLED"; readonly creditedIntentHash?: string; readonly creditedUsd?: number; readonly at: number }
   | { readonly state: "REFUND_SUBMITTED" | "REFUNDED"; readonly code?: string; readonly at: number }
   | { readonly state: "FAILED"; readonly code?: string; readonly at: number }
   | { readonly state: "UNCERTAIN"; readonly txHash: string | null; readonly at: number };

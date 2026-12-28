@@ -2,23 +2,22 @@ import { createHmac } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { CHAIN_DEFAULTS, loadConfigFromEnv } from "./config.js";
+import { ExternalPassVerifier } from "./auth/pass-verifier.js";
 import { BetaAuthGuard } from "./beta-auth.js";
-import { initCodexBudgetPersistence } from "./codex.js";
+import { CHAIN_DEFAULTS, loadConfigFromEnv } from "./config.js";
 import { DemoGuard } from "./demo-guard.js";
 import { EvmExecutor } from "./executors/evm.js";
 import { NearExecutor } from "./executors/near.js";
+import { warmNativeUsdPrices } from "./executors/price-cache.js";
 import { SolanaExecutor } from "./executors/solana.js";
+import { AsyncKeyedMutex } from "./fs-atomic.js";
 import { FeeLedger } from "./ledger/fee-ledger.js";
 import { FloatLedger } from "./ledger/float-ledger.js";
-import { AsyncKeyedMutex } from "./fs-atomic.js";
 import { AutoRebalancer } from "./rebalancer/auto-rebalancer.js";
 import { createSolverServer } from "./server.js";
-import { DstackAttestationProvider } from "./tee/dstack.js";
-import { fetchTokenCandles } from "./candles.js";
-import { getLiveTokenCatalog } from "./tokens.js";
-import { OneClickFarTransport } from "./settlement/oneclick-far.js";
 import { SettlementHealthMonitor } from "./settlement/health-monitor.js";
+import { OneClickFarTransport } from "./settlement/oneclick-far.js";
+import { DstackAttestationProvider } from "./tee/dstack.js";
 
 function loadOptionalKeysFromCtDir() {
   const ctDir = join(homedir(), ".confidential-trenches");
@@ -33,6 +32,13 @@ function loadOptionalKeysFromCtDir() {
       }
     }
   }
+}
+
+function parseTrustProxyEnv(env: NodeJS.ProcessEnv): boolean {
+  const raw = env.BLINDFILL_TRUST_PROXY ?? env.TRUST_PROXY;
+  if (raw === undefined) return true;
+  const clean = raw.trim().toLowerCase();
+  return clean !== "false" && clean !== "0" && clean !== "no";
 }
 
 async function main() {
@@ -87,6 +93,7 @@ async function main() {
             rpcs: config.baseRpcs,
             dustWei: CHAIN_DEFAULTS.base.gasDustWei!,
             relayApiKey: secrets.relayApiKey,
+            enableSyncReceipt: true,
           }),
         }
       : {}),
@@ -111,12 +118,11 @@ async function main() {
             rpcs: config.bnbRpcs,
             dustWei: CHAIN_DEFAULTS.bnb.gasDustWei!,
             relayApiKey: secrets.relayApiKey,
+            enableSyncReceipt: true,
           }),
         }
       : {}),
   };
-
-  initCodexBudgetPersistence(config.journalDir);
 
   // Derive stable HMAC disk salt from permanent solver identity key (or explicit LEDGER_DISK_SALT),
   // NEVER from rotatable DEMO_MASTER_SECRET, so invite secret rotation never orphans open positions.
@@ -148,6 +154,9 @@ async function main() {
     persistDebounceMs: 250,
     journalDir: config.journalDir,
   });
+  const passVerifier = process.env.OPS_AUTH_PUBKEY_HEX?.trim()
+    ? new ExternalPassVerifier(process.env.OPS_AUTH_PUBKEY_HEX)
+    : undefined;
 
   const chainMutex = new AsyncKeyedMutex();
   const autoRebalancer = new AutoRebalancer({
@@ -173,7 +182,6 @@ async function main() {
     config,
     oneClickApiKey: secrets.oneClickApiKey,
     jupiterApiKey: secrets.jupiterApiKey,
-    codexApiKey: secrets.codexApiKey,
     relayApiKey: secrets.relayApiKey,
     founderAdminToken: process.env.FOUNDER_ADMIN_TOKEN,
     demoModeOnly: process.env.DEMO_MODE_ONLY !== "false",
@@ -184,29 +192,39 @@ async function main() {
     feeLedger,
     demoGuard,
     betaAuth,
+    passVerifier,
     executors,
     chainMutex,
     autoRebalancer,
     attestationProvider,
     settlementHealthMonitor,
-    trustProxy: process.env.TRUST_PROXY !== "false" && process.env.TRUST_PROXY !== "0",
+    trustProxy: parseTrustProxyEnv(process.env),
   });
 
-  await refreshFloats();
+  await Promise.all([refreshFloats(), warmNativeUsdPrices(secrets.jupiterApiKey).catch(() => {})]);
   settlementHealthMonitor.start();
   if (config.rebalance.enabled) {
     autoRebalancer.start();
   }
-  server.on("close", () => {
-    betaAuth.flush();
-    settlementHealthMonitor.stop();
-    autoRebalancer.stop();
-  });
+
+  const priceWarmTimer = setInterval(() => {
+    void warmNativeUsdPrices(secrets.jupiterApiKey).catch(() => {});
+  }, 20_000);
+  priceWarmTimer.unref();
+
   const timer = setInterval(() => {
     refreshFloats().catch(() => {});
     settlement.reconcilePending(false).catch(() => {});
   }, 60_000);
   timer.unref();
+
+  server.on("close", () => {
+    clearInterval(priceWarmTimer);
+    clearInterval(timer);
+    betaAuth.flush();
+    settlementHealthMonitor.stop();
+    autoRebalancer.stop();
+  });
 
   server.listen(config.port, config.host, () => {
     console.log(
@@ -219,28 +237,16 @@ async function main() {
         solverFarId: settlement.getSolverFarId(),
         chains: Object.keys(executors),
         rebalanceEnabled: config.rebalance.enabled,
+        externalPassEnabled: Boolean(passVerifier),
         teeMode: attestationProvider.isAvailable() ? "phase2-intel-tdx" : "phase1-non-tee",
       }),
     );
-    // Gently pre-warm catalog + 15m candles for top curated tokens (staggered 2.5s apart to respect GeckoTerminal 30 rpm)
-    void (async () => {
-      try {
-        const list = await getLiveTokenCatalog(secrets.jupiterApiKey);
-        const top = list.slice(0, 6);
-        for (const t of top) {
-          // Never spend Codex CUs in boot pre-warming (free sources only)
-          await fetchTokenCandles(
-            { chain: t.chain, address: t.address, tf: "15m" },
-            { jupiterApiKey: secrets.jupiterApiKey, allowCodex: false },
-          ).catch(() => {});
-          await new Promise((r) => setTimeout(r, 2_500));
-        }
-      } catch {}
-    })();
   });
 }
 
 main().catch((e) => {
-  console.error(JSON.stringify({ t: new Date().toISOString(), level: 60, svc: "blindfill-solver", msg: "fatal", err: (e as Error).message }));
+  console.error(
+    JSON.stringify({ t: new Date().toISOString(), level: 60, svc: "blindfill-solver", msg: "fatal", err: (e as Error).message }),
+  );
   process.exit(1);
 });

@@ -1906,6 +1906,12 @@ export class NearExecutor implements ChainExecutor {
     }
 
     const expiresAtMs = Date.now() + 25_000;
+    if (this.pendingSells.size > 100) {
+      const now = Date.now();
+      for (const [k, v] of this.pendingSells) {
+        if (now > v.expiresAtMs) this.pendingSells.delete(k);
+      }
+    }
     this.pendingSells.set(req.quoteId, {
       routeKind: rt.kind,
       ...(rt.kind === "rhea-dcl" ? { dclPoolIds: rt.poolIds } : {}),
@@ -1944,7 +1950,7 @@ export class NearExecutor implements ChainExecutor {
     };
   }
 
-  async submitSell(req: SellSubmitRequest): Promise<ExecutedSellResult> {
+  async submitSell(req: SellSubmitRequest, onBroadcast?: (txHash: string) => void): Promise<ExecutedSellResult> {
     return this.floatMutex.runExclusive("near", async () => {
     if (req.signedPayload.kind !== "near-delegate") throw new Error("Expected near-delegate signedPayload");
     const pending = this.pendingSells.get(req.quoteId);
@@ -2015,6 +2021,7 @@ export class NearExecutor implements ChainExecutor {
           [A.signedDelegate({ delegateAction: da, signature: sigObj }) as unknown as ReturnType<typeof A.functionCall>],
           relayTxParams,
         );
+      onBroadcast?.(relayTxHash);
 
       const delKey = `${pending.walletW}:${pending.walletPubKey}`;
       const prevDelNonce = this.lastDelegateNonces.get(delKey) ?? 0n;
@@ -2131,6 +2138,7 @@ export class NearExecutor implements ChainExecutor {
       [A.signedDelegate({ delegateAction: da, signature: sigObj }) as unknown as ReturnType<typeof A.functionCall>],
       sellTxParams,
     );
+    onBroadcast?.(txHash);
 
     const delKey = `${pending.walletW}:${pending.walletPubKey}`;
     const prevDelNonce = this.lastDelegateNonces.get(delKey) ?? 0n;

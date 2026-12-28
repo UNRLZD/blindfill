@@ -298,7 +298,6 @@ export class DemoGuard {
       const expBuf = Buffer.from(expected, "utf8");
       if (givenBuf.length === expBuf.length && timingSafeEqual(givenBuf, expBuf)) {
         matchedId = id;
-        break;
       }
     }
     if (!matchedId) throw new Error("Invalid invite password");
@@ -349,9 +348,7 @@ export class DemoGuard {
         return refreshed;
       }
 
-      const sessionToken = createHmac("sha256", this.masterSecret)
-        .update(`session:${matchedId}:${normalizedClientId}:${nowMs}`)
-        .digest("hex");
+      const sessionToken = randomBytes(32).toString("hex");
       const session: DemoSession = {
         sessionToken,
         inviteId: matchedId,

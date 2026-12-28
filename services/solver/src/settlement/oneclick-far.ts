@@ -9,13 +9,14 @@ import {
 } from "@unrlzd/blindfill";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { atomicWriteJson, readJsonSafe } from "../fs-atomic.js";
-import type { FinalizedPayment, PreparedPaymentIntent, SettlementSubmitResult, SettlementTransport } from "./interface.js";
+import type { FinalizedPayment, PreparedPaymentIntent, SettlementSubmitResult, SettlementTransport, SubmittedPrivateCredit } from "./interface.js";
 
 export type ObligationState =
   | "INTENT_SUBMITTED"
   | "PAID"
   | "BUY_STARTED"
   | "BUY_BROADCAST"
+  | "SELL_BROADCAST"
   | "REFUND_SUBMITTED"
   | "SELL_CREDIT_PENDING";
 
@@ -26,6 +27,7 @@ export interface JournalObligation {
   readonly refundToFarId: string;
   readonly amount: string;
   readonly state: ObligationState;
+  readonly originState?: "PAID" | "SELL_CREDIT_PENDING";
   readonly refundDepositAddress?: string;
   readonly broadcastTxHash?: string;
   readonly createdAtMs?: number;
@@ -162,6 +164,7 @@ export class OneClickFarTransport implements SettlementTransport {
   private readonly solverPubB58: string;
   private readonly solverPriv32: Uint8Array;
   private readonly inFlight = new Map<string, JournalObligation>();
+  private reconciling = false;
   private readonly journalPath?: string;
 
   constructor(opts: {
@@ -218,19 +221,44 @@ export class OneClickFarTransport implements SettlementTransport {
   }
 
   recordObligation(ob: JournalObligation): void {
-    this.inFlight.set(ob.id, { ...ob, createdAtMs: ob.createdAtMs ?? Date.now() });
+    const inferredOrigin =
+      ob.originState ??
+      (ob.state === "SELL_CREDIT_PENDING" ? "SELL_CREDIT_PENDING" : ob.state === "PAID" ? "PAID" : undefined);
+    this.inFlight.set(ob.id, {
+      ...ob,
+      ...(inferredOrigin ? { originState: inferredOrigin } : {}),
+      createdAtMs: ob.createdAtMs ?? Date.now(),
+    });
     this.persistJournal();
   }
 
   transitionObligation(id: string, patch: Partial<JournalObligation>): void {
     const cur = this.inFlight.get(id);
     if (!cur) return;
-    this.inFlight.set(id, { ...cur, ...patch });
+    const nextOrigin =
+      patch.originState ??
+      cur.originState ??
+      (cur.state === "SELL_CREDIT_PENDING"
+        ? "SELL_CREDIT_PENDING"
+        : cur.state === "PAID"
+          ? "PAID"
+          : patch.state === "SELL_CREDIT_PENDING"
+            ? "SELL_CREDIT_PENDING"
+            : patch.state === "PAID"
+              ? "PAID"
+              : undefined);
+    this.inFlight.set(id, { ...cur, ...patch, ...(nextOrigin ? { originState: nextOrigin } : {}) });
     this.persistJournal();
   }
 
   markBroadcastUncertain(id: string, broadcastTxHash?: string): void {
-    this.transitionObligation(id, { state: "BUY_BROADCAST", broadcastTxHash });
+    const cur = this.inFlight.get(id);
+    if (!cur) return;
+    const nextState =
+      cur.state === "SELL_BROADCAST" || cur.originState === "SELL_CREDIT_PENDING"
+        ? "SELL_BROADCAST"
+        : "BUY_BROADCAST";
+    this.transitionObligation(id, { state: nextState, broadcastTxHash });
   }
 
   clearObligation(id: string): void {
@@ -248,54 +276,79 @@ export class OneClickFarTransport implements SettlementTransport {
     return this.reconcilePending(true);
   }
 
-  /** Reconciles pending journal rows safely at boot or on runtime timer (idempotent, never blind-refunds buys in flight). */
+  /** Reconciles pending journal rows safely at boot or on runtime timer (single-flight, CAS-checked, never blind-refunds buys in flight). */
   async reconcilePending(isBoot = false): Promise<number> {
-    if (this.inFlight.size === 0) return 0;
+    if (this.reconciling || this.inFlight.size === 0) return 0;
+    this.reconciling = true;
     let recovered = 0;
     const ageMs = (ob: JournalObligation) => Date.now() - (ob.createdAtMs ?? 0);
-    for (const ob of [...this.inFlight.values()]) {
-      if (ob.state === "BUY_STARTED" || ob.state === "BUY_BROADCAST") {
-        // Crash/timeout mid-executeBuy: NEVER blindly refund to prevent double-spend
-        continue;
-      }
-      if (!isBoot && ageMs(ob) < 60_000) continue; // Wait 60s before runtime reconciler touches active flows
-      try {
-        if (ob.state === "REFUND_SUBMITTED" && ob.refundDepositAddress) {
-          const rec = await this.rail.waitForStatus(ob.refundDepositAddress, 5_000);
-          if (rec.status === "SUCCESS") {
-            this.inFlight.delete(ob.id);
-            recovered += 1;
-          } else if (rec.status === "FAILED" || rec.status === "REFUNDED") {
-            // Re-submit cleanly under a fresh refund deposit if prior refund failed explicitly
-            this.inFlight.set(ob.id, { ...ob, state: "PAID", refundDepositAddress: undefined });
+    try {
+      for (const snapshot of [...this.inFlight.values()]) {
+        const cur = this.inFlight.get(snapshot.id);
+        if (!cur) continue;
+        if (cur.state === "BUY_STARTED" || cur.state === "BUY_BROADCAST" || cur.state === "SELL_BROADCAST") {
+          continue;
+        }
+        if (!isBoot && ageMs(cur) < 60_000) continue;
+        try {
+          if (cur.state === "REFUND_SUBMITTED" && cur.refundDepositAddress) {
+            const rec = await this.rail.waitForStatus(cur.refundDepositAddress, 5_000);
+            const latest = this.inFlight.get(cur.id);
+            if (!latest || latest.state !== "REFUND_SUBMITTED") continue;
+            if (rec.status === "SUCCESS") {
+              this.inFlight.delete(cur.id);
+              recovered += 1;
+            } else if (rec.status === "FAILED" || rec.status === "REFUNDED") {
+              this.inFlight.set(cur.id, {
+                ...latest,
+                state: latest.originState ?? "PAID",
+                refundDepositAddress: undefined,
+              });
+            }
+            continue;
           }
-          continue;
+          if (cur.state === "SELL_CREDIT_PENDING") {
+            const latestBefore = this.inFlight.get(cur.id);
+            if (!latestBefore || latestBefore.state !== "SELL_CREDIT_PENDING") continue;
+            await this.creditUserPrivateBalance(latestBefore.refundToFarId, latestBefore.assetId, BigInt(latestBefore.amount), (refDep) => {
+              this.transitionObligation(cur.id, {
+                state: "REFUND_SUBMITTED",
+                originState: "SELL_CREDIT_PENDING",
+                refundDepositAddress: refDep,
+              });
+            });
+            this.inFlight.delete(cur.id);
+            recovered += 1;
+            continue;
+          }
+          // INTENT_SUBMITTED or PAID: re-check live state AFTER waitForStatus to prevent refunding an actively executing buy.
+          const rec = await this.rail.waitForStatus(cur.depositAddress, 5_000);
+          const latest = this.inFlight.get(cur.id);
+          if (!latest || (latest.state !== "INTENT_SUBMITTED" && latest.state !== "PAID")) {
+            continue;
+          }
+          if (rec.status === "SUCCESS") {
+            await this.creditUserPrivateBalance(latest.refundToFarId, latest.assetId, BigInt(latest.amount), (refDep) => {
+              this.transitionObligation(cur.id, {
+                state: "REFUND_SUBMITTED",
+                originState: "PAID",
+                refundDepositAddress: refDep,
+              });
+            });
+            this.inFlight.delete(cur.id);
+            recovered += 1;
+          } else if (rec.status === "REFUNDED" || rec.status === "FAILED") {
+            this.inFlight.delete(cur.id);
+          }
+        } catch {
+          // Keep unresolved row in journal safely
         }
-        if (ob.state === "SELL_CREDIT_PENDING") {
-          await this.creditUserPrivateBalance(ob.refundToFarId, ob.assetId, BigInt(ob.amount), (refDep) => {
-            this.transitionObligation(ob.id, { state: "REFUND_SUBMITTED", refundDepositAddress: refDep });
-          });
-          this.inFlight.delete(ob.id);
-          recovered += 1;
-          continue;
-        }
-        // INTENT_SUBMITTED or PAID
-        const rec = await this.rail.waitForStatus(ob.depositAddress, 5_000);
-        if (rec.status === "SUCCESS") {
-          await this.creditUserPrivateBalance(ob.refundToFarId, ob.assetId, BigInt(ob.amount), (refDep) => {
-            this.transitionObligation(ob.id, { state: "REFUND_SUBMITTED", refundDepositAddress: refDep });
-          });
-          this.inFlight.delete(ob.id);
-          recovered += 1;
-        } else if (rec.status === "REFUNDED" || rec.status === "FAILED") {
-          this.inFlight.delete(ob.id);
-        }
-      } catch {
-        // Keep unresolved row in journal safely
       }
+      this.persistJournal();
+      return recovered;
+    } finally {
+      this.reconciling = false;
     }
-    this.persistJournal();
-    return recovered;
   }
 
   async preparePaymentForQuote(req: {
@@ -327,32 +380,25 @@ export class OneClickFarTransport implements SettlementTransport {
     depositAddress: string,
     options: { readonly timeoutMs: number; readonly allowOptimisticDemoAck?: boolean },
   ): Promise<FinalizedPayment> {
-    // Optimistic firing is disabled in production (allowOptimisticDemoAck must be false)
     if (options.allowOptimisticDemoAck) {
-      return {
-        intentId,
-        status: "SUCCESS",
-        settlementMs: 0,
-        amountIn: "0",
-        amountOut: "0",
-      };
+      throw new Error("Optimistic demo ACK is permanently disabled — strict intents.far finality is mandatory");
     }
     const rec = await this.rail.waitForStatus(depositAddress, options.timeoutMs);
     return {
-      intentId,
+      intentId: rec.intentHash ?? intentId,
       status: rec.status,
       settlementMs: rec.settlementMs,
-      amountIn: "0",
-      amountOut: "0",
+      amountIn: rec.amountIn ?? "0",
+      amountOut: rec.amountOut ?? "0",
     };
   }
 
-  async creditUserPrivateBalance(
+  async submitUserPrivateCredit(
     userFarId: string,
     assetId: string,
     amount: bigint,
     onBeforeSubmit?: (refundDepositAddress: string) => void,
-  ): Promise<FinalizedPayment> {
+  ): Promise<SubmittedPrivateCredit> {
     if (amount <= 0n) throw new Error(`Credit amount must be > 0 (got ${amount})`);
     const unsigned = await this.rail.createPaymentIntent({
       from: {
@@ -367,17 +413,34 @@ export class OneClickFarTransport implements SettlementTransport {
     const signed = this.signSolverPayload(unsigned.payload);
     onBeforeSubmit?.(unsigned.depositAddress);
     const sub = await this.rail.submitPaymentIntent(signed);
-    const final = await this.rail.waitForStatus(unsigned.depositAddress, 30_000);
-    if (final.status !== "SUCCESS") {
-      throw new Error(`Solver private credit to ${userFarId} ended ${final.status} (deposit ${unsigned.depositAddress})`);
-    }
     return {
       intentId: sub.intentHash,
-      status: final.status,
-      settlementMs: sub.ackMs + final.settlementMs,
-      amountIn: unsigned.amountIn,
-      amountOut: unsigned.amountOut,
+      depositAddress: unsigned.depositAddress,
+      ackMs: sub.ackMs,
+      waitForFinality: async () => {
+        const final = await this.rail.waitForStatus(unsigned.depositAddress, 30_000);
+        if (final.status !== "SUCCESS") {
+          throw new Error(`Solver private credit to ${userFarId} ended ${final.status} (deposit ${unsigned.depositAddress})`);
+        }
+        return {
+          intentId: sub.intentHash,
+          status: final.status,
+          settlementMs: sub.ackMs + final.settlementMs,
+          amountIn: final.amountIn ?? unsigned.amountIn,
+          amountOut: final.amountOut ?? unsigned.amountOut,
+        };
+      },
     };
+  }
+
+  async creditUserPrivateBalance(
+    userFarId: string,
+    assetId: string,
+    amount: bigint,
+    onBeforeSubmit?: (refundDepositAddress: string) => void,
+  ): Promise<FinalizedPayment> {
+    const submitted = await this.submitUserPrivateCredit(userFarId, assetId, amount, onBeforeSubmit);
+    return submitted.waitForFinality();
   }
 
   async getSolverPrivateUsdcBalance(usdcAssetId: string): Promise<bigint> {

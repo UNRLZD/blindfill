@@ -62,3 +62,9 @@ export {
   type BlindFillClientOptions,
   type IndependentPriceOracle,
 } from "./solver/client.js";
+export {
+  verifyTdxQuoteDcap,
+  type TdxCheckId,
+  type TdxDcapVerificationResult,
+  type TdxPinConfig,
+} from "./tee/dcap.js";

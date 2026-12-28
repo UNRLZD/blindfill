@@ -52,6 +52,8 @@ export interface PreparedBuyStorage {
   readonly floatRegistered: boolean;
   readonly storageSubmitted?: boolean;
   readonly wrapBufferReady?: boolean;
+  /** Optional chain-specific pre-staged execution payload prepared strictly read-only during intents.far finality. */
+  readonly prestaged?: unknown;
 }
 
 export interface ChainExecutor {
@@ -75,5 +77,5 @@ export interface ChainExecutor {
     readonly walletPublicKeyW?: string;
     readonly slippageBps: number;
   }): Promise<SellPrepareResponse>;
-  submitSell(req: SellSubmitRequest): Promise<ExecutedSellResult>;
+  submitSell(req: SellSubmitRequest, onBroadcast?: (txHash: string) => void): Promise<ExecutedSellResult>;
 }

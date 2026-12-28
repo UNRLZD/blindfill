@@ -196,10 +196,13 @@ const REFERRAL_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const RESERVED_REFERRAL_CODES = new Set(["UNRLZD", "ADMIN", "SUPPORT", "MOON"]);
 const CUSTOM_REFERRAL_CODE_RE = /^[A-Z0-9-]{3,24}$/;
 
-export function deriveAutoReferralCode(farAccountId: string): string {
+export function deriveAutoReferralCode(farAccountId: string, secret?: string): string {
   const clean = farAccountId.trim().toLowerCase();
+  const sourceHex = secret
+    ? createHmac("sha256", secret).update(`blindfill-auto-ref:${clean}`).digest("hex")
+    : clean;
   return Array.from({ length: 6 }, (_, i) => {
-    const n = Number.parseInt(clean.slice(i * 4, i * 4 + 4), 16);
+    const n = Number.parseInt(sourceHex.slice(i * 4, i * 4 + 4), 16);
     return REFERRAL_CODE_ALPHABET[(Number.isNaN(n) ? i : n) % REFERRAL_CODE_ALPHABET.length]!;
   }).join("");
 }
@@ -433,7 +436,7 @@ export class BetaAuthGuard {
           const autoCode =
             typeof rec.autoCode === "string" && rec.autoCode.trim()
               ? rec.autoCode.trim().toUpperCase()
-              : deriveAutoReferralCode(farId);
+              : deriveAutoReferralCode(farId, this.masterSecret);
           const oldCodes = Array.isArray(rec.oldCodes)
             ? rec.oldCodes.filter(
                 (o): o is UserReferralOldCode =>
@@ -781,7 +784,7 @@ export class BetaAuthGuard {
     if (!profile) {
       profile = {
         farAccountId: clean,
-        autoCode: deriveAutoReferralCode(clean),
+        autoCode: deriveAutoReferralCode(clean, this.masterSecret),
         oldCodes: [],
         referredAccountHashes: [],
       };

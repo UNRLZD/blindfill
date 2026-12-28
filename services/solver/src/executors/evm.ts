@@ -148,6 +148,17 @@ interface PendingEvmSell {
   readonly expiresAtMs: number;
 }
 
+interface PrestagedEvmBuy {
+  readonly routeKind: EvmBuyContext["routeKind"];
+  readonly preTokBal: bigint;
+  readonly to: `0x${string}`;
+  readonly value: bigint;
+  readonly data: `0x${string}`;
+  readonly estGas: bigint;
+  readonly feeParams: { readonly baseFee: bigint; readonly prio: bigint; readonly maxFeePerGas: bigint };
+  readonly createdAtMs: number;
+}
+
 /**
  * Uniform parameterized EVM executor powering Base (8453), Robinhood Chain (4663), and BNB Chain (56).
  * Uses Multicall3.aggregate3Value for Relay/PancakeSwap atomic 1-tx buys, and direct TokenManager2.buyTokenAMAP
@@ -166,6 +177,10 @@ export class EvmExecutor implements ChainExecutor {
   private readonly gasPriceFloorWei: bigint;
   private readonly pendingSells = new Map<string, PendingEvmSell>();
   private readonly floatMutex = new AsyncKeyedMutex();
+  private readonly enableSyncReceipt: boolean;
+  private cachedFeeParams: { readonly baseFee: bigint; readonly prio: bigint; readonly maxFeePerGas: bigint; readonly at: number } | null = null;
+  private cachedEoaNonce: { readonly next: number; readonly syncedAtMs: number } | null = null;
+  private readonly syncUnsupportedRpcs = new Set<string>();
 
   constructor(opts: {
     readonly chain: "base" | "robinhood" | "bnb";
@@ -174,6 +189,7 @@ export class EvmExecutor implements ChainExecutor {
     readonly rpcs: readonly [string, string];
     readonly dustWei: bigint;
     readonly relayApiKey?: string;
+    readonly enableSyncReceipt?: boolean;
   }) {
     this.chain = opts.chain;
     this.chainId = opts.chainId;
@@ -182,6 +198,7 @@ export class EvmExecutor implements ChainExecutor {
     this.rpcs = opts.rpcs;
     this.dustWei = opts.dustWei;
     this.relayApiKey = opts.relayApiKey?.trim() || undefined;
+    this.enableSyncReceipt = Boolean(opts.enableSyncReceipt);
     const params = EVM_CHAIN_PARAMS[opts.chain];
     this.nativeSymbol = params.nativeSymbol;
     this.maxGasTopupWei = params.maxGasTopupWei;
@@ -258,13 +275,13 @@ export class EvmExecutor implements ChainExecutor {
 
     const txHash = await this.floatMutex.runExclusive("float", async () => {
       let bal: bigint;
-      let nonceHex: string;
+      let nonce: number;
       let feeParams: { baseFee: bigint; prio: bigint; maxFeePerGas: bigint };
       let estimatedGasHex: string | null = null;
       try {
-        [bal, nonceHex, feeParams, estimatedGasHex] = await Promise.all([
+        [bal, nonce, feeParams, estimatedGasHex] = await Promise.all([
           this.getFloatBalance(),
-          this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]),
+          this.acquireSolverNonce(),
           this.readGasFeeParams(),
           this.rpc<string>("eth_estimateGas", [
             { from: this.account.address, to: trimmed, value: `0x${amountRaw.toString(16)}` },
@@ -286,7 +303,7 @@ export class EvmExecutor implements ChainExecutor {
       const rawSigned = await this.account.signTransaction({
         type: "eip1559",
         chainId: this.chainId,
-        nonce: Number(BigInt(nonceHex)),
+        nonce,
         to: trimmed as `0x${string}`,
         value: amountRaw,
         data: "0x",
@@ -295,8 +312,11 @@ export class EvmExecutor implements ChainExecutor {
         maxPriorityFeePerGas: feeParams.prio,
       });
       try {
-        return await this.sendRawTxSafe(rawSigned);
+        const sent = await this.sendRawTxSafe(rawSigned);
+        this.advanceSolverNonce(nonce);
+        return sent;
       } catch (e) {
+        this.resetSolverNonce();
         const msg = (e as Error).message ?? String(e);
         if (
           /insufficient funds|nonce too low|intrinsic gas too low|gas required exceeds allowance|replacement transaction underpriced/i.test(
@@ -325,7 +345,15 @@ export class EvmExecutor implements ChainExecutor {
     return getLiveNativeUsdPrice(this.nativeSymbol);
   }
 
-  private async readGasFeeParams(): Promise<{ baseFee: bigint; prio: bigint; maxFeePerGas: bigint }> {
+  private async readGasFeeParams(forceFresh = false): Promise<{ baseFee: bigint; prio: bigint; maxFeePerGas: bigint }> {
+    const now = Date.now();
+    if (!forceFresh && this.cachedFeeParams && now - this.cachedFeeParams.at < 3_000) {
+      return {
+        baseFee: this.cachedFeeParams.baseFee,
+        prio: this.cachedFeeParams.prio,
+        maxFeePerGas: this.cachedFeeParams.maxFeePerGas,
+      };
+    }
     const [block, prioHex, gasPriceHex] = await Promise.all([
       this.rpc<{ baseFeePerGas?: string }>("eth_getBlockByNumber", ["latest", false]),
       this.rpc<string>("eth_maxPriorityFeePerGas", []).catch(() => "0x0"),
@@ -347,7 +375,28 @@ export class EvmExecutor implements ChainExecutor {
       (a, b) => (b > a ? b : a),
       0n,
     );
+    this.cachedFeeParams = { baseFee, prio, maxFeePerGas, at: now };
     return { baseFee, prio, maxFeePerGas };
+  }
+
+  /** Allocates the next Solver EOA nonce inside `floatMutex` (resyncs from RPC after 15s idle or on error). */
+  private async acquireSolverNonce(): Promise<number> {
+    const now = Date.now();
+    if (this.cachedEoaNonce && now - this.cachedEoaNonce.syncedAtMs < 15_000) {
+      return this.cachedEoaNonce.next;
+    }
+    const nonceHex = await this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]);
+    const n = Number(BigInt(nonceHex));
+    this.cachedEoaNonce = { next: n, syncedAtMs: now };
+    return n;
+  }
+
+  private advanceSolverNonce(usedNonce: number): void {
+    this.cachedEoaNonce = { next: usedNonce + 1, syncedAtMs: Date.now() };
+  }
+
+  private resetSolverNonce(): void {
+    this.cachedEoaNonce = null;
   }
 
   private async relayQuote(user: string, recipient: string, originCurrency: string, destinationCurrency: string, amountWei: bigint, slippageBps: number) {
@@ -384,8 +433,18 @@ export class EvmExecutor implements ChainExecutor {
     return j;
   }
 
-  private async tokenBalance(token: string, owner: string): Promise<bigint> {
+  private async tokenBalance(token: string, owner: string, blockNumber?: number | null): Promise<bigint> {
     const data = encodeFunctionData({ abi: ERC20_ABI, functionName: "balanceOf", args: [owner as `0x${string}`] });
+    if (typeof blockNumber === "number" && Number.isInteger(blockNumber) && blockNumber > 0) {
+      const hexTag = `0x${blockNumber.toString(16)}`;
+      try {
+        const hex = await this.rpc<string>("eth_call", [{ to: token, data }, hexTag]);
+        const bal = BigInt(hex || "0x0");
+        if (bal > 0n) return bal;
+      } catch {
+        // Fallback to "latest" if RPC rejects historical/brand-new block tag
+      }
+    }
     const hex = await this.rpc<string>("eth_call", [{ to: token, data }, "latest"]);
     return BigInt(hex || "0x0");
   }
@@ -561,10 +620,10 @@ export class EvmExecutor implements ChainExecutor {
     return false;
   }
 
-  private async sendRawTxSafe(rawSigned: string): Promise<string> {
+  private async sendRawTxSafe(rawSigned: string, initialAmbiguous = false): Promise<string> {
     const computedHash = keccak256(rawSigned as `0x${string}`);
     const candidates = this.rpcs[1] && this.rpcs[1] !== this.rpcs[0] ? [this.rpcs[0], this.rpcs[1]] : [this.rpcs[0]];
-    let hadAmbiguousSend = false;
+    let hadAmbiguousSend = initialAmbiguous;
     let lastErr: unknown;
 
     for (let idx = 0; idx < candidates.length; idx++) {
@@ -699,11 +758,11 @@ export class EvmExecutor implements ChainExecutor {
       throw new Error(`${this.chain} sell gas top-up (${amountWei} wei) exceeds safety cap (${this.maxGasTopupWei} wei)`);
     }
     const txHash = await this.floatMutex.runExclusive("float", async () => {
-      const nonceHex = await this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]);
+      const nonce = await this.acquireSolverNonce();
       const rawSigned = await this.account.signTransaction({
         type: "eip1559",
         chainId: this.chainId,
-        nonce: Number(BigInt(nonceHex)),
+        nonce,
         to: walletW as `0x${string}`,
         value: amountWei,
         data: "0x",
@@ -711,32 +770,125 @@ export class EvmExecutor implements ChainExecutor {
         maxFeePerGas,
         maxPriorityFeePerGas: prio,
       });
-      return this.sendRawTxSafe(rawSigned);
+      try {
+        const sent = await this.sendRawTxSafe(rawSigned);
+        this.advanceSolverNonce(nonce);
+        return sent;
+      } catch (e) {
+        this.resetSolverNonce();
+        throw e;
+      }
     });
     const blockNumber = await this.waitReceiptPrimary(txHash);
     return { txHash, blockNumber };
   }
 
-  async executeBuy(
-    quote: BuyQuoteResult,
-    recipientW: string,
-    _preparedStorage?: PreparedBuyStorage,
+  /**
+   * Fast EIP-7966 `eth_sendRawTransactionSync` broadcast + receipt confirmation in ONE RPC round-trip
+   * (supported live on BSC publicnode/binance and Base publicnode/mainnet/Flashblocks).
+   * Falls back seamlessly to `sendRawTxSafe` + `verifyFinality` if an RPC returns -32601 (unsupported)
+   * or times out, strictly preserving `BroadcastError` semantics so an uncertain tx is NEVER blind-refunded.
+   */
+  private async sendAndConfirmRawTx(
+    rawSigned: string,
     onBroadcast?: (txHash: string) => void,
-  ): Promise<ExecutedBuyResult> {
-    const t0 = performance.now();
+  ): Promise<{ txHash: string; checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }> }> {
+    const computedHash = keccak256(rawSigned as `0x${string}`);
+    const primaryUrl = this.rpcs[0];
+    let syncAmbiguous = false;
+    if (this.enableSyncReceipt && (this.chain === "bnb" || this.chain === "base") && !this.syncUnsupportedRpcs.has(primaryUrl)) {
+      try {
+        const r = await fetch(primaryUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransactionSync", params: [rawSigned] }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (r.ok) {
+          const j = (await r.json()) as {
+            result?: { transactionHash?: string; status?: string; blockNumber?: string } | string;
+            error?: { code?: number; message?: string };
+          };
+          if (j.result && typeof j.result === "object" && typeof j.result.status === "string") {
+            const txHash = typeof j.result.transactionHash === "string" && j.result.transactionHash.startsWith("0x")
+              ? j.result.transactionHash
+              : computedHash;
+            onBroadcast?.(txHash);
+            return {
+              txHash,
+              checks: [{
+                rpc: redactRpcUrl(primaryUrl),
+                ok: j.result.status === "0x1",
+                blockNumber: j.result.blockNumber ? Number(j.result.blockNumber) : null,
+              }],
+            };
+          }
+          if (j.error) {
+            const msg = j.error.message ?? JSON.stringify(j.error);
+            if (j.error.code === -32601 || /method not found|not supported|unknown method/i.test(msg)) {
+              this.syncUnsupportedRpcs.add(primaryUrl);
+            } else if (/already known|known transaction/i.test(msg)) {
+              onBroadcast?.(computedHash);
+              const checks = await this.verifyFinality(computedHash);
+              return { txHash: computedHash, checks };
+            } else if (/insufficient funds|nonce too low|invalid sender|execution reverted|intrinsic gas too low/i.test(msg)) {
+              this.resetSolverNonce();
+              throw this.sanitizeRpcError(new Error(`eth_sendRawTransactionSync (${redactRpcUrl(primaryUrl)}): ${msg}`));
+            } else {
+              syncAmbiguous = true;
+            }
+          }
+        } else if (r.status >= 500) {
+          syncAmbiguous = true;
+        }
+      } catch (e) {
+        if ((e as Error)?.message?.startsWith("eth_sendRawTransactionSync (")) {
+          throw e;
+        }
+        syncAmbiguous = true;
+      }
+
+      if (syncAmbiguous) {
+        // Tx may have entered the mempool despite sync timeout/5xx: check chain before falling back to safe re-send
+        const candidates = this.rpcs[1] && this.rpcs[1] !== this.rpcs[0] ? [this.rpcs[0], this.rpcs[1]] : [this.rpcs[0]];
+        if (await this.isTxSeenOnChain(computedHash, candidates)) {
+          onBroadcast?.(computedHash);
+          const checks = await this.verifyFinality(computedHash);
+          return { txHash: computedHash, checks };
+        }
+      }
+    }
+
+    const txHash = await this.sendRawTxSafe(rawSigned, syncAmbiguous);
+    onBroadcast?.(txHash);
+    let checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }>;
+    try {
+      checks = await this.verifyFinality(txHash);
+    } catch (e) {
+      throw new BroadcastError((e as Error).message, txHash);
+    }
+    return { txHash, checks };
+  }
+
+  /**
+   * Read-only pre-staging executed IN PARALLEL with strict `intents.far` finality (zero on-chain spend before finality).
+   * Pre-fetches fresh DEX calldata, pre-buy token balance, gas fee params, and gas estimate so `executeBuy`
+   * signs and broadcasts < 50ms after `intents.far` returns `SUCCESS`.
+   */
+  async prepareBuyStorage(quote: BuyQuoteResult, recipientW: string): Promise<PreparedBuyStorage> {
     const ctx = quote.rawContext as EvmBuyContext;
     const dust = BigInt(ctx.gasDustWei);
+    const amountInWei = BigInt(quote.amountInNative);
+
+    let to: `0x${string}`;
+    let value: bigint;
+    let data: `0x${string}`;
+    let preTokBal: bigint;
+    let feeParams: { baseFee: bigint; prio: bigint; maxFeePerGas: bigint };
 
     if (this.chain === "bnb" && ctx.routeKind === "fourmeme") {
-      // Active Four.meme TokenManager2 refunds rounding dust to msg.sender, so execute directly from Solver EOA
-      // (Multicall3 lacks receive()), verify token delivery, then deliver gas dust to recipientW.
-      const fundsWei = BigInt(quote.amountInNative);
       const minOut = BigInt(quote.minAmountOut);
-      const [freshFm, preTokBal] = await Promise.all([
-        quoteFourMemeBuy(quote.tokenOut, fundsWei, recipientW, quote.slippageBps || 300, this.rpcBound),
-        this.tokenBalance(quote.tokenOut, recipientW),
-      ]);
-      const tm2BuyData = encodeFunctionData({
+      data = encodeFunctionData({
         abi: [{
           inputs: [
             { name: "token", type: "address" },
@@ -750,40 +902,186 @@ export class EvmExecutor implements ChainExecutor {
           type: "function",
         }],
         functionName: "buyTokenAMAP",
-        args: [quote.tokenOut as `0x${string}`, recipientW as `0x${string}`, fundsWei, minOut],
+        args: [quote.tokenOut as `0x${string}`, recipientW as `0x${string}`, amountInWei, minOut],
       });
-      void freshFm;
-
-      const buyTxHash = await this.floatMutex.runExclusive("float", async () => {
-        const [nonceHex, feeParams, estGasHex] = await Promise.all([
-          this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]),
+      to = FOURMEME_MANAGER_V2 as `0x${string}`;
+      value = amountInWei;
+      [preTokBal, feeParams] = await Promise.all([
+        this.tokenBalance(quote.tokenOut, recipientW),
+        this.readGasFeeParams(),
+      ]);
+    } else {
+      let swapTo: string;
+      let routerVal: bigint;
+      let swapData: string;
+      if (ctx.routeKind === "pancakeswap" && this.chain === "bnb") {
+        const [pcsFresh, bal, fp] = await Promise.all([
+          quotePancakeSwapBuy(quote.tokenOut, amountInWei, recipientW, quote.slippageBps || 300, this.rpcBound),
+          this.tokenBalance(quote.tokenOut, recipientW),
           this.readGasFeeParams(),
-          this.rpc<string>("eth_estimateGas", [
-            { from: this.account.address, to: FOURMEME_MANAGER_V2, value: `0x${fundsWei.toString(16)}`, data: tm2BuyData },
-          ]),
         ]);
-        const estGas = BigInt(estGasHex);
-        const rawSigned = await this.account.signTransaction({
+        preTokBal = bal;
+        feeParams = fp;
+        if (pcsFresh.expectedOut < BigInt(quote.minAmountOut)) {
+          throw new Error(
+            `PancakeSwap ${this.chain} buy re-quote shortfall before broadcast: expectedOut ${pcsFresh.expectedOut} < minAmountOut ${quote.minAmountOut}`,
+          );
+        }
+        swapTo = pcsFresh.to;
+        routerVal = pcsFresh.value;
+        swapData = pcsFresh.data;
+      } else {
+        const [freshQ, bal, fp] = await Promise.all([
+          this.relayQuote(
+            this.account.address,
+            recipientW,
+            NATIVE,
+            quote.tokenOut,
+            amountInWei,
+            quote.slippageBps || 300,
+          ),
+          this.tokenBalance(quote.tokenOut, recipientW),
+          this.readGasFeeParams(),
+        ]);
+        preTokBal = bal;
+        feeParams = fp;
+        const buyTxs = freshQ.steps!.flatMap(extractRelayStepTxs);
+        if (buyTxs.length !== 1) {
+          throw new Error(`Relay ${this.chain} buy re-quote returned ${buyTxs.length} tx steps (expected 1)`);
+        }
+        const freshOutStr = freshQ.details?.currencyOut?.amount;
+        if (freshOutStr && /^\d+$/.test(freshOutStr) && BigInt(freshOutStr) < BigInt(quote.minAmountOut)) {
+          throw new Error(
+            `Relay ${this.chain} buy re-quote shortfall before broadcast: expectedOut ${freshOutStr} < minAmountOut ${quote.minAmountOut}`,
+          );
+        }
+        const step = buyTxs[0]!;
+        const stepValStr = step.value !== undefined && step.value !== null && String(step.value).length > 0 ? String(step.value) : undefined;
+        swapTo = step.to;
+        routerVal = BigInt(stepValStr ?? quote.amountInNative);
+        if (routerVal !== amountInWei) {
+          throw new Error(`Relay ${this.chain} re-quote routerVal ${routerVal} != quoted amountInNative ${amountInWei}`);
+        }
+        swapData = step.data;
+      }
+      data = encodeFunctionData({
+        abi: MC_ABI,
+        functionName: "aggregate3Value",
+        args: [[
+          { target: swapTo as `0x${string}`, allowFailure: false, value: routerVal, callData: swapData as `0x${string}` },
+          { target: recipientW as `0x${string}`, allowFailure: false, value: dust, callData: "0x" },
+        ]],
+      });
+      to = MC3 as `0x${string}`;
+      value = routerVal + dust;
+    }
+
+    const estGasHex = await this.rpc<string>("eth_estimateGas", [
+      { from: this.account.address, to, value: `0x${value.toString(16)}`, data },
+    ]);
+    const prestaged: PrestagedEvmBuy = {
+      routeKind: ctx.routeKind,
+      preTokBal,
+      to,
+      value,
+      data,
+      estGas: BigInt(estGasHex),
+      feeParams,
+      createdAtMs: Date.now(),
+    };
+    return {
+      txHashes: [],
+      recipientRegistered: true,
+      floatRegistered: true,
+      prestaged,
+    };
+  }
+
+  async executeBuy(
+    quote: BuyQuoteResult,
+    recipientW: string,
+    preparedStorage?: PreparedBuyStorage,
+    onBroadcast?: (txHash: string) => void,
+  ): Promise<ExecutedBuyResult> {
+    const t0 = performance.now();
+    const ctx = quote.rawContext as EvmBuyContext;
+    const dust = BigInt(ctx.gasDustWei);
+    const amountInWei = BigInt(quote.amountInNative);
+
+    // Reuse fresh pre-staged payload if prepared during intents.far finality (< 12s old)
+    const rawPre = preparedStorage?.prestaged as PrestagedEvmBuy | undefined;
+    const pre =
+      rawPre &&
+      rawPre.routeKind === ctx.routeKind &&
+      Date.now() - rawPre.createdAtMs < 12_000
+        ? rawPre
+        : null;
+
+    if (this.chain === "bnb" && ctx.routeKind === "fourmeme") {
+      // Active Four.meme TokenManager2 refunds rounding dust to msg.sender, so execute directly from Solver EOA
+      // (Multicall3 lacks receive()), verify token delivery, then deliver gas dust asynchronously to recipientW.
+      const minOut = BigInt(quote.minAmountOut);
+      const tm2BuyData = pre
+        ? pre.data
+        : encodeFunctionData({
+            abi: [{
+              inputs: [
+                { name: "token", type: "address" },
+                { name: "to", type: "address" },
+                { name: "funds", type: "uint256" },
+                { name: "minAmount", type: "uint256" },
+              ],
+              name: "buyTokenAMAP",
+              outputs: [],
+              stateMutability: "payable",
+              type: "function",
+            }],
+            functionName: "buyTokenAMAP",
+            args: [quote.tokenOut as `0x${string}`, recipientW as `0x${string}`, amountInWei, minOut],
+          });
+
+      const preTokBal = pre ? pre.preTokBal : await this.tokenBalance(quote.tokenOut, recipientW);
+
+      let buyTxHash = "";
+      let checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }> = [];
+      const rawSigned = await this.floatMutex.runExclusive("float", async () => {
+        const [nonce, feeParams, estGas] = await Promise.all([
+          this.acquireSolverNonce(),
+          pre ? Promise.resolve(pre.feeParams) : this.readGasFeeParams(),
+          pre
+            ? Promise.resolve(pre.estGas)
+            : this.rpc<string>("eth_estimateGas", [
+                { from: this.account.address, to: FOURMEME_MANAGER_V2, value: `0x${amountInWei.toString(16)}`, data: tm2BuyData },
+              ]).then((h) => BigInt(h)),
+        ]);
+        const signed = await this.account.signTransaction({
           type: "eip1559",
           chainId: this.chainId,
-          nonce: Number(BigInt(nonceHex)),
+          nonce,
           to: FOURMEME_MANAGER_V2 as `0x${string}`,
-          value: fundsWei,
+          value: amountInWei,
           data: tm2BuyData,
           gas: (estGas * 130n) / 100n,
           maxFeePerGas: feeParams.maxFeePerGas,
           maxPriorityFeePerGas: feeParams.prio,
         });
-        return this.sendRawTxSafe(rawSigned);
+        this.advanceSolverNonce(nonce);
+        return signed;
       });
-      onBroadcast?.(buyTxHash);
-
-      let checks;
-      let postTokBal;
       try {
-        checks = await this.verifyFinality(buyTxHash);
+        const res = await this.sendAndConfirmRawTx(rawSigned, onBroadcast);
+        buyTxHash = res.txHash;
+        checks = res.checks;
+      } catch (e) {
+        this.resetSolverNonce();
+        throw e;
+      }
+
+      let postTokBal: bigint;
+      try {
         if (!checks.every((c) => c.ok)) throw new Error(`${this.chain} buy tx ${buyTxHash} failed on-chain finality verification`);
-        postTokBal = await this.tokenBalance(quote.tokenOut, recipientW);
+        const confirmedBlk = checks.find((c) => c.blockNumber !== null)?.blockNumber;
+        postTokBal = await this.tokenBalance(quote.tokenOut, recipientW, confirmedBlk);
       } catch (e) {
         throw new BroadcastError((e as Error).message, buyTxHash);
       }
@@ -793,19 +1091,22 @@ export class EvmExecutor implements ChainExecutor {
         throw new BroadcastError(`${this.chain} delivered delta ${deliveredDelta} < minAmountOut ${quote.minAmountOut}`, buyTxHash);
       }
 
+      // Broadcast calibrated gas-dust top-up using cached nonce + feeParams (~100ms), then confirm in background
+      // so the user receives FILLED without waiting a 2nd BSC block.
+      // (If the user sells immediately before dust lands, submitSell automatically covers missing gas via topUpWalletGas.)
       let dustTxHash: string | undefined;
       let sentDust = 0n;
       if (dust > 0n) {
         try {
           dustTxHash = await this.floatMutex.runExclusive("float", async () => {
-            const [nonceHex, feeParams] = await Promise.all([
-              this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]),
+            const [nonce, feeParams] = await Promise.all([
+              this.acquireSolverNonce(),
               this.readGasFeeParams(),
             ]);
-            const rawSigned = await this.account.signTransaction({
+            const rawDust = await this.account.signTransaction({
               type: "eip1559",
               chainId: this.chainId,
-              nonce: Number(BigInt(nonceHex)),
+              nonce,
               to: recipientW as `0x${string}`,
               value: dust,
               data: "0x",
@@ -813,15 +1114,13 @@ export class EvmExecutor implements ChainExecutor {
               maxFeePerGas: feeParams.maxFeePerGas,
               maxPriorityFeePerGas: feeParams.prio,
             });
-            return this.sendRawTxSafe(rawSigned);
+            this.advanceSolverNonce(nonce);
+            return this.sendRawTxSafe(rawDust);
           });
-          const dustChecks = await this.verifyFinality(dustTxHash);
-          if (dustChecks.every((c) => c.ok)) {
-            sentDust = dust;
-          } else {
-            dustTxHash = undefined;
-          }
+          sentDust = dust;
+          void this.verifyFinality(dustTxHash).catch(() => {});
         } catch {
+          this.resetSolverNonce();
           dustTxHash = undefined;
         }
       }
@@ -838,67 +1137,91 @@ export class EvmExecutor implements ChainExecutor {
     }
 
     // Relay v3 or PancakeSwap fallback via atomic Multicall3.aggregate3Value (recipient = W + gas dust)
-    let swapTo: string;
-    let routerVal: bigint;
-    let swapData: string;
+    let mcData: `0x${string}`;
+    let totalValue: bigint;
     let preTokBal: bigint;
 
-    if (ctx.routeKind === "pancakeswap" && this.chain === "bnb") {
-      const [pcsFresh, bal] = await Promise.all([
-        quotePancakeSwapBuy(quote.tokenOut, BigInt(quote.amountInNative), recipientW, quote.slippageBps || 300, this.rpcBound),
-        this.tokenBalance(quote.tokenOut, recipientW),
-      ]);
-      preTokBal = bal;
-      swapTo = pcsFresh.to;
-      routerVal = pcsFresh.value;
-      swapData = pcsFresh.data;
+    if (pre) {
+      mcData = pre.data;
+      totalValue = pre.value;
+      preTokBal = pre.preTokBal;
     } else {
-      const [freshQ, bal] = await Promise.all([
-        this.relayQuote(
-          this.account.address,
-          recipientW,
-          NATIVE,
-          quote.tokenOut,
-          BigInt(quote.amountInNative),
-          quote.slippageBps || 350,
-        ),
-        this.tokenBalance(quote.tokenOut, recipientW),
-      ]);
-      preTokBal = bal;
-      const buyTxs = freshQ.steps!.flatMap(extractRelayStepTxs);
-      if (buyTxs.length !== 1) {
-        throw new Error(`Relay ${this.chain} buy re-quote returned ${buyTxs.length} tx steps (expected 1)`);
+      let swapTo: string;
+      let routerVal: bigint;
+      let swapData: string;
+
+      if (ctx.routeKind === "pancakeswap" && this.chain === "bnb") {
+        const [pcsFresh, bal] = await Promise.all([
+          quotePancakeSwapBuy(quote.tokenOut, amountInWei, recipientW, quote.slippageBps || 300, this.rpcBound),
+          this.tokenBalance(quote.tokenOut, recipientW),
+        ]);
+        preTokBal = bal;
+        if (pcsFresh.expectedOut < BigInt(quote.minAmountOut)) {
+          throw new Error(
+            `PancakeSwap ${this.chain} buy re-quote shortfall before broadcast: expectedOut ${pcsFresh.expectedOut} < minAmountOut ${quote.minAmountOut}`,
+          );
+        }
+        swapTo = pcsFresh.to;
+        routerVal = pcsFresh.value;
+        swapData = pcsFresh.data;
+      } else {
+        const [freshQ, bal] = await Promise.all([
+          this.relayQuote(
+            this.account.address,
+            recipientW,
+            NATIVE,
+            quote.tokenOut,
+            amountInWei,
+            quote.slippageBps || 300,
+          ),
+          this.tokenBalance(quote.tokenOut, recipientW),
+        ]);
+        preTokBal = bal;
+        const buyTxs = freshQ.steps!.flatMap(extractRelayStepTxs);
+        if (buyTxs.length !== 1) {
+          throw new Error(`Relay ${this.chain} buy re-quote returned ${buyTxs.length} tx steps (expected 1)`);
+        }
+        const freshOutStr = freshQ.details?.currencyOut?.amount;
+        if (freshOutStr && /^\d+$/.test(freshOutStr) && BigInt(freshOutStr) < BigInt(quote.minAmountOut)) {
+          throw new Error(
+            `Relay ${this.chain} buy re-quote shortfall before broadcast: expectedOut ${freshOutStr} < minAmountOut ${quote.minAmountOut}`,
+          );
+        }
+        const step = buyTxs[0]!;
+        const stepValStr = step.value !== undefined && step.value !== null && String(step.value).length > 0 ? String(step.value) : undefined;
+        swapTo = step.to;
+        routerVal = BigInt(stepValStr ?? quote.amountInNative);
+        if (routerVal !== amountInWei) {
+          throw new Error(`Relay ${this.chain} re-quote routerVal ${routerVal} != quoted amountInNative ${amountInWei}`);
+        }
+        swapData = step.data;
       }
-      const step = buyTxs[0]!;
-      const stepValStr = step.value !== undefined && step.value !== null && String(step.value).length > 0 ? String(step.value) : undefined;
-      swapTo = step.to;
-      routerVal = BigInt(stepValStr ?? quote.amountInNative);
-      swapData = step.data;
+
+      mcData = encodeFunctionData({
+        abi: MC_ABI,
+        functionName: "aggregate3Value",
+        args: [[
+          { target: swapTo as `0x${string}`, allowFailure: false, value: routerVal, callData: swapData as `0x${string}` },
+          { target: recipientW as `0x${string}`, allowFailure: false, value: dust, callData: "0x" },
+        ]],
+      });
+      totalValue = routerVal + dust;
     }
 
-    const mcData = encodeFunctionData({
-      abi: MC_ABI,
-      functionName: "aggregate3Value",
-      args: [[
-        { target: swapTo as `0x${string}`, allowFailure: false, value: routerVal, callData: swapData as `0x${string}` },
-        { target: recipientW as `0x${string}`, allowFailure: false, value: dust, callData: "0x" },
-      ]],
-    });
-    const totalValue = routerVal + dust;
-
-    const txHash = await this.floatMutex.runExclusive("float", async () => {
-      const [nonceHex, feeParams, estGasHex] = await Promise.all([
-        this.rpc<string>("eth_getTransactionCount", [this.account.address, "pending"]),
-        this.readGasFeeParams(),
-        this.rpc<string>("eth_estimateGas", [
-          { from: this.account.address, to: MC3, value: `0x${totalValue.toString(16)}`, data: mcData },
-        ]),
+    const rawSigned = await this.floatMutex.runExclusive("float", async () => {
+      const [nonce, feeParams, estGas] = await Promise.all([
+        this.acquireSolverNonce(),
+        pre ? Promise.resolve(pre.feeParams) : this.readGasFeeParams(),
+        pre
+          ? Promise.resolve(pre.estGas)
+          : this.rpc<string>("eth_estimateGas", [
+              { from: this.account.address, to: MC3, value: `0x${totalValue.toString(16)}`, data: mcData },
+            ]).then((h) => BigInt(h)),
       ]);
-      const estGas = BigInt(estGasHex);
-      const rawSigned = await this.account.signTransaction({
+      const signed = await this.account.signTransaction({
         type: "eip1559",
         chainId: this.chainId,
-        nonce: Number(BigInt(nonceHex)),
+        nonce,
         to: MC3 as `0x${string}`,
         value: totalValue,
         data: mcData,
@@ -906,16 +1229,25 @@ export class EvmExecutor implements ChainExecutor {
         maxFeePerGas: feeParams.maxFeePerGas,
         maxPriorityFeePerGas: feeParams.prio,
       });
-
-      return this.sendRawTxSafe(rawSigned);
+      this.advanceSolverNonce(nonce);
+      return signed;
     });
-    onBroadcast?.(txHash);
-    let checks;
-    let postTokBal;
+
+    let txHash = "";
+    let checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }> = [];
     try {
-      checks = await this.verifyFinality(txHash);
+      const res = await this.sendAndConfirmRawTx(rawSigned, onBroadcast);
+      txHash = res.txHash;
+      checks = res.checks;
+    } catch (e) {
+      this.resetSolverNonce();
+      throw e;
+    }
+    let postTokBal: bigint;
+    try {
       if (!checks.every((c) => c.ok)) throw new Error(`${this.chain} buy tx ${txHash} failed on-chain finality verification`);
-      postTokBal = await this.tokenBalance(quote.tokenOut, recipientW);
+      const confirmedBlk = checks.find((c) => c.blockNumber !== null)?.blockNumber;
+      postTokBal = await this.tokenBalance(quote.tokenOut, recipientW, confirmedBlk);
     } catch (e) {
       throw new BroadcastError((e as Error).message, txHash);
     }
@@ -961,8 +1293,8 @@ export class EvmExecutor implements ChainExecutor {
     const [nativeUsd, nonceHex, feeParams, wBalWei] = await Promise.all([
       this.getNativeUsdPrice(),
       this.rpc<string>("eth_getTransactionCount", [req.walletAddressW, "pending"]),
-      this.readGasFeeParams(),
-      this.chain === "bnb"
+      this.readGasFeeParams(true),
+      isFullExit
         ? this.rpc<string>("eth_getBalance", [req.walletAddressW, "latest"]).then((h) => BigInt(h))
         : Promise.resolve(0n),
     ]);
@@ -1130,10 +1462,10 @@ export class EvmExecutor implements ChainExecutor {
           await appendStep("sweep-bonus", this.account.address, bonusWei, "0x", 25_000n, 25_000n, true);
         }
       }
-    } else if (this.chain === "bnb" && isFullExit) {
+    } else if (isFullExit) {
       const fullExitReserve = ((swapAndApproveGasWei + oneSweepGasWei) * 120n) / 100n + this.gasBufferWei;
-      const rawReclaim =
-        wBalWei > fullExitReserve + 10_000_000_000_000n ? wBalWei - fullExitReserve : 0n;
+      const minSweepDust = this.chain === "bnb" ? 10_000_000_000_000n : 2_000_000_000_000n;
+      const rawReclaim = wBalWei > fullExitReserve + minSweepDust ? wBalWei - fullExitReserve : 0n;
       reclaimedDustWei = rawReclaim > this.dustWei ? this.dustWei : rawReclaim;
       if (reclaimedDustWei > 0n) {
         await appendStep("sweep", this.account.address, reclaimedDustWei, "0x", 25_000n, 25_000n, true);
@@ -1182,7 +1514,7 @@ export class EvmExecutor implements ChainExecutor {
     };
   }
 
-  async submitSell(req: SellSubmitRequest): Promise<ExecutedSellResult> {
+  async submitSell(req: SellSubmitRequest, onBroadcast?: (txHash: string) => void): Promise<ExecutedSellResult> {
     if (req.signedPayload.kind !== "evm-steps") throw new Error("Expected evm-steps signedPayload");
     const pending = this.pendingSells.get(req.quoteId);
     if (!pending) throw new Error(`Unknown or expired ${this.chain} sell quote ${req.quoteId}`);
@@ -1219,6 +1551,9 @@ export class EvmExecutor implements ChainExecutor {
       if ((parsed.data ?? "0x").toLowerCase() !== exp.data) {
         throw new Error(`EVM sell tx calldata does not match prepared allowlisted swap`);
       }
+      if (parsed.gas !== exp.gasLimit || parsed.maxFeePerGas !== exp.maxFeePerGas) {
+        throw new Error(`EVM sell tx gas params do not match prepared allowlisted swap`);
+      }
     }
     // Strictly AFTER every signed tx is verified against expectedSteps & walletW:
     // top up W only if short of gas for this sell, capped at <= maxGasTopupWei and < minOutWei.
@@ -1241,6 +1576,7 @@ export class EvmExecutor implements ChainExecutor {
     const hashes: string[] = [];
     const proceedsBlocks: number[] = [];
     let sweptCurveWei = 0n;
+    let firstBroadcastHash = "";
 
     let checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }> = [];
     for (let i = 0; i < req.signedPayload.signedTxsHex.length; i++) {
@@ -1253,10 +1589,25 @@ export class EvmExecutor implements ChainExecutor {
         }
       }
       const rawHex = req.signedPayload.signedTxsHex[i]!;
-      const hash = await this.sendRawTxSafe(rawHex);
-      hashes.push(hash);
-      checks = await this.verifyFinality(hash);
-      if (!checks.every((c) => c.ok)) throw new Error(`${this.chain} sell step ${hash} failed on-chain finality check`);
+      try {
+        const res = await this.sendAndConfirmRawTx(rawHex, (h) => {
+          if (!firstBroadcastHash) {
+            firstBroadcastHash = h;
+            onBroadcast?.(h);
+          }
+        });
+        hashes.push(res.txHash);
+        checks = res.checks;
+        if (!checks.every((c) => c.ok)) {
+          throw new BroadcastError(`${this.chain} sell step ${res.txHash} failed on-chain finality check`, res.txHash);
+        }
+      } catch (e) {
+        if (e instanceof BroadcastError) throw e;
+        if (firstBroadcastHash) {
+          throw new BroadcastError((e as Error).message, firstBroadcastHash);
+        }
+        throw e;
+      }
       if (exp.isProceedsStep) {
         if (pending.isFourMemeCurveSell && (exp.stepId === "sweep" || exp.stepId === "sweep-bonus")) {
           sweptCurveWei += exp.value;
@@ -1287,9 +1638,14 @@ export class EvmExecutor implements ChainExecutor {
         const postBal = await this.getFloatBalance();
         delta = postBal > preBal ? postBal - preBal : 0n;
       }
+      // Cap credited delta against quote bounds so unrelated concurrent ETH/BNB inflows to the solver cannot inflate credit
+      const maxCreditedDelta = (pending.expectedOutWei * 115n) / 100n + (pending.reclaimedDustWei ?? 0n);
+      if (delta > maxCreditedDelta) {
+        delta = maxCreditedDelta;
+      }
     }
     if (delta < pending.minOutWei) {
-      throw new Error(`${this.chain} sell proceeds ${delta} below minOut ${pending.minOutWei}`);
+      throw new BroadcastError(`${this.chain} sell proceeds ${delta} below minOut ${pending.minOutWei}`, lastHash);
     }
 
     // Self-funding deduction: deduct any solver-advanced gas top-up from user's credited proceeds

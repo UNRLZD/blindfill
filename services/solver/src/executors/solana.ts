@@ -694,22 +694,105 @@ export class SolanaExecutor implements ChainExecutor {
     return new VersionedTransaction(msg);
   }
 
-  async executeBuy(
-    quote: BuyQuoteResult,
-    recipientW: string,
-    _preparedStorage?: PreparedBuyStorage,
+  private async sendAndConfirmWithMeta(
+    tx: VersionedTransaction,
     onBroadcast?: (txHash: string) => void,
-  ): Promise<ExecutedBuyResult> {
+  ): Promise<{
+    sig: string;
+    checks: { rpc: string; ok: boolean }[];
+    txMeta: { preBalances: number[]; postBalances: number[] };
+  }> {
+    const raw = tx.serialize();
+    const b64 = Buffer.from(raw).toString("base64");
+    const sig = bs58.encode(tx.signatures[0]!);
+    const hasBackup = Boolean(this.rpcs[1] && this.rpcs[1] !== this.rpcs[0]);
+    const backupConn = hasBackup ? new Connection(this.rpcs[1]!, "confirmed") : null;
+    let activeUrl = this.rpcs[0];
+    let activeConn = this.conn;
+    const sendOnce = () =>
+      Promise.allSettled([
+        activeConn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }),
+        fetch("https://mainnet.block-engine.jito.wtf/api/v1/transactions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "sendTransaction", params: [b64, { encoding: "base64" }] }),
+        }),
+      ]);
+    await sendOnce();
+    onBroadcast?.(sig);
+    const timer = setInterval(sendOnce, 2_000);
     const t0 = performance.now();
+    try {
+      while (performance.now() - t0 < 45_000) {
+        try {
+          // Race getTransaction directly alongside getSignatureStatuses so we get txMeta on the very first confirmed tick
+          const [txRes, statusRes] = await Promise.all([
+            activeConn.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 1 }).catch(() => null),
+            activeConn.getSignatureStatuses([sig]).catch(() => null),
+          ]);
+          const st = statusRes?.value?.[0];
+          if (st?.err != null) {
+            throw new BroadcastError(`Solana sell ${sig} failed on-chain: ${JSON.stringify(st.err)}`, sig);
+          }
+          if (txRes) {
+            if (txRes.meta?.err != null || !txRes.meta) {
+              throw new BroadcastError(`Solana sell ${sig} failed on-chain txMeta finality verification`, sig);
+            }
+            return {
+              sig,
+              checks: [{ rpc: this.rpcLabel(activeUrl), ok: true }],
+              txMeta: { preBalances: txRes.meta.preBalances, postBalances: txRes.meta.postBalances },
+            };
+          }
+        } catch (err) {
+          if (err instanceof BroadcastError) throw err;
+          if (backupConn && activeUrl === this.rpcs[0]) {
+            activeUrl = this.rpcs[1]!;
+            activeConn = backupConn;
+            continue;
+          }
+          throw err;
+        }
+        if (backupConn && activeUrl === this.rpcs[0] && performance.now() - t0 >= 8_000) {
+          activeUrl = this.rpcs[1]!;
+          activeConn = backupConn;
+          continue;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      throw new BroadcastError(`Solana sell ${sig} confirm timeout`, sig);
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
+  /**
+   * Read-only pre-staging executed IN PARALLEL with strict `intents.far` finality (zero SOL spent before finality).
+   * Builds and simulates the Jupiter v2 swap + reads pre-buy ATA balance so `executeBuy` broadcasts immediately.
+   */
+  async prepareBuyStorage(quote: BuyQuoteResult, recipientW: string): Promise<PreparedBuyStorage> {
     const ctx = quote.rawContext as { amountLamports: string; slippageBps: number };
     const mint = new PublicKey(quote.tokenOut);
     const tp = await this.getMintProgram(quote.tokenOut, mint);
     const wPub = new PublicKey(recipientW);
     const wAta = getAssociatedTokenAddressSync(mint, wPub, true, tp);
+    const { buyTx, preBal } = await this.buildAndSimulateBuyTx(quote, ctx, mint, tp, wPub, wAta);
+    return {
+      txHashes: [],
+      recipientRegistered: true,
+      floatRegistered: true,
+      prestaged: { buyTx, preBal, wAta, createdAtMs: Date.now() },
+    };
+  }
 
-    // Fetch pre-buy ATA balance and build + simulate Jupiter Swap v2 buy route.
-    // If on-chain pre-broadcast simulation fails inside a broken/stale AMM (e.g. Raydium CLMM 0x1780),
-    // automatically exclude the failing DEX and re-route (up to MAX_SIM_RETRY_ATTEMPTS).
+  private async buildAndSimulateBuyTx(
+    quote: BuyQuoteResult,
+    ctx: { amountLamports: string; slippageBps: number },
+    mint: PublicKey,
+    tp: PublicKey,
+    wPub: PublicKey,
+    wAta: PublicKey,
+  ): Promise<{ buyTx: VersionedTransaction; preBal: bigint }> {
     const preAtaPromise = this.conn
       .getAccountInfo(wAta, "confirmed")
       .then((value) => ({ ok: true as const, value }))
@@ -742,7 +825,6 @@ export class SolanaExecutor implements ChainExecutor {
           compileBuy,
         );
       } catch (e) {
-        // Single-venue guard: if TTL-cached exclusions hid the only pool, retry with attempt-only exclusions
         const attemptOnly = this.formatExcludeDexes(quote.tokenOut, attemptExcluded, false);
         if (excludeWithTtl && excludeWithTtl !== attemptOnly && isJupRouteUnavailableError(e)) {
           usedExclude = attemptOnly;
@@ -755,10 +837,9 @@ export class SolanaExecutor implements ChainExecutor {
         }
       }
 
-      // Pre-sign output guard: never sign or spend SOL on a rebuilt fallback route whose expected output is below quoted minAmountOut
-      if (BigInt(fitted.built.outAmount) < minQuotedOut) {
+      if (BigInt(fitted.built.otherAmountThreshold ?? fitted.built.outAmount) < minQuotedOut) {
         throw new Error(
-          `Solana buy route minAmountOut shortfall before broadcast: rebuilt outAmount ${fitted.built.outAmount} < quoted minAmountOut ${quote.minAmountOut}`,
+          `Solana buy route minAmountOut shortfall before broadcast: rebuilt minOut ${fitted.built.otherAmountThreshold ?? fitted.built.outAmount} < quoted minAmountOut ${quote.minAmountOut}`,
         );
       }
 
@@ -796,6 +877,38 @@ export class SolanaExecutor implements ChainExecutor {
     if (!preAtaRes.ok) throw preAtaRes.error;
     const preAtaInfo = preAtaRes.value;
     const preBal = preAtaInfo && preAtaInfo.data.length >= 72 ? preAtaInfo.data.readBigUInt64LE(64) : 0n;
+    return { buyTx, preBal };
+  }
+
+  async executeBuy(
+    quote: BuyQuoteResult,
+    recipientW: string,
+    preparedStorage?: PreparedBuyStorage,
+    onBroadcast?: (txHash: string) => void,
+  ): Promise<ExecutedBuyResult> {
+    const t0 = performance.now();
+    const ctx = quote.rawContext as { amountLamports: string; slippageBps: number };
+    const pre = preparedStorage?.prestaged as
+      | { readonly buyTx: VersionedTransaction; readonly preBal: bigint; readonly wAta: PublicKey; readonly createdAtMs: number }
+      | undefined;
+
+    let buyTx: VersionedTransaction;
+    let preBal: bigint;
+    let wAta: PublicKey;
+
+    if (pre && Date.now() - pre.createdAtMs < 15_000) {
+      buyTx = pre.buyTx;
+      preBal = pre.preBal;
+      wAta = pre.wAta;
+    } else {
+      const mint = new PublicKey(quote.tokenOut);
+      const tp = await this.getMintProgram(quote.tokenOut, mint);
+      const wPub = new PublicKey(recipientW);
+      wAta = getAssociatedTokenAddressSync(mint, wPub, true, tp);
+      const built = await this.buildAndSimulateBuyTx(quote, ctx, mint, tp, wPub, wAta);
+      buyTx = built.buyTx;
+      preBal = built.preBal;
+    }
     buyTx.sign([this.floatKp]);
     const rawSig = bs58.encode(buyTx.signatures[0]!);
     let sig: string;
@@ -984,6 +1097,12 @@ export class SolanaExecutor implements ChainExecutor {
     const expectedOutLamports = BigInt(built.outAmount) + rentLamports;
     const minOutLamports = BigInt(built.otherAmountThreshold) + rentLamports;
     const expiresAtMs = Date.now() + 25_000;
+    if (this.pendingSells.size > 100) {
+      const now = Date.now();
+      for (const [k, v] of this.pendingSells) {
+        if (now > v.expiresAtMs) this.pendingSells.delete(k);
+      }
+    }
     this.pendingSells.set(req.quoteId, {
       expectedMessageBytes: Buffer.from(unsignedTx.message.serialize()),
       tokenAddress: req.tokenAddress,
@@ -1013,7 +1132,7 @@ export class SolanaExecutor implements ChainExecutor {
     };
   }
 
-  async submitSell(req: SellSubmitRequest): Promise<ExecutedSellResult> {
+  async submitSell(req: SellSubmitRequest, onBroadcast?: (txHash: string) => void): Promise<ExecutedSellResult> {
     if (req.signedPayload.kind !== "solana-vtx") throw new Error("Expected solana-vtx signedPayload");
     const pending = this.pendingSells.get(req.quoteId);
     if (!pending) throw new Error(`Unknown or expired Solana sell quote ${req.quoteId}`);
@@ -1031,28 +1150,29 @@ export class SolanaExecutor implements ChainExecutor {
     }
 
     tx.sign([this.floatKp]);
-    const { sig } = await this.sendAndConfirm(tx);
-    const ver = await this.verifyFinality(sig, { requireMeta: true });
-    if (!ver.checks.every((c) => c.ok) || !ver.txMeta) throw new Error(`Solana sell ${sig} failed on-chain txMeta finality verification`);
+    const { sig, checks, txMeta } = await this.sendAndConfirmWithMeta(tx, onBroadcast);
 
-    const deltaLamports = BigInt(ver.txMeta.postBalances[0]! - ver.txMeta.preBalances[0]!);
+    const deltaLamports = BigInt(txMeta.postBalances[0]! - txMeta.preBalances[0]!);
     const minAccepted = pending.minOutLamports > 250_000n ? pending.minOutLamports - 250_000n : 1n;
     if (deltaLamports <= 0n || deltaLamports < minAccepted) {
-      throw new Error(`Solana sell credit mismatch: delta ${deltaLamports} < min ${pending.minOutLamports}`);
+      throw new BroadcastError(`Solana sell credit mismatch: delta ${deltaLamports} < min ${pending.minOutLamports}`, sig);
     }
-    const proceedsUsd = (Number(deltaLamports) / 1e9) * pending.solUsdPrice;
+    // Cap credited proceeds so extra SOL padded into a closed ATA cannot be laundered into untaxed private USDC.
+    const maxCappedProceeds = (pending.expectedOutLamports * 115n) / 100n + 2_039_280n;
+    const creditedLamports = deltaLamports > maxCappedProceeds ? maxCappedProceeds : deltaLamports;
+    const proceedsUsd = (Number(creditedLamports) / 1e9) * pending.solUsdPrice;
 
     return {
       txHash: sig,
       walletAddressW: pending.walletW,
       tokenAddress: pending.tokenAddress,
       soldAmount: pending.soldAmount,
-      proceedsNative: deltaLamports.toString(),
+      proceedsNative: creditedLamports.toString(),
       proceedsUsd: Number(proceedsUsd.toFixed(4)),
       ...(pending.isFullSell && pending.rentLamports > 0n ? { rentReclaimedNative: pending.rentLamports.toString() } : {}),
       explorerUrl: `${EXPLORER_TX_URL.solana}${sig}`,
       chainMs: Math.round(performance.now() - t0),
-      rpcChecks: ver.checks,
+      rpcChecks: checks,
     };
   }
 }

@@ -184,11 +184,16 @@ export function verifyRawTdxQuoteV4(rawQuoteHex, options = {}) {
   }
 
   // TD10 Report Body (48..632)
-  // TD_ATTRIBUTES is 8 bytes at body offset 120 (quote offset 168..176); bit 0 is TD debug mode.
+  // TD_ATTRIBUTES is 8 bytes at body offset 120 (quote offset 168..176):
+  //   bit 0 (byte 0 & 0x01) = TD debug mode
+  //   bit 29 (byte 3 & 0x20) = TD migratable mode (SEPT_VE_DISABLE/MIGRATABLE)
   const tdAttributes = raw.subarray(168, 176);
   const tdAttributesHex = tdAttributes.toString("hex");
   if ((tdAttributes[0] & 0x01) !== 0) {
     throw new Error("TDX quote verification failed: TD debug mode bit (TD_ATTRIBUTES bit 0) is enabled");
+  }
+  if ((tdAttributes[3] & 0x20) !== 0) {
+    throw new Error("TDX quote verification failed: TD migratable bit (TD_ATTRIBUTES bit 29) is enabled");
   }
   const mrtd = raw.subarray(184, 232).toString("hex");
   const rtmr0 = raw.subarray(376, 424).toString("hex");
@@ -241,6 +246,11 @@ export function verifyRawTdxQuoteV4(rawQuoteHex, options = {}) {
     throw new Error("TDX quote verification failed: truncated QE report certification data");
   }
   const qeReport = raw.subarray(certOff, certOff + QE_REPORT_LEN);
+  // QE SGX_FLAGS_DEBUG (offset 48, bit 1 = 0x02) must be OFF
+  if ((qeReport[48] & 0x02) !== 0) {
+    throw new Error("TDX quote verification failed: QE debug mode bit (SGX_FLAGS_DEBUG) is enabled");
+  }
+  const qeMrSigner = qeReport.subarray(128, 160).toString("hex");
   const qeReportData = qeReport.subarray(QE_REPORT_DATA_OFFSET, QE_REPORT_DATA_OFFSET + 64);
   const qeReportSig = raw.subarray(certOff + QE_REPORT_LEN, certOff + QE_REPORT_LEN + ECDSA_P256_SIG_LEN);
   const qeAuthDataSize = raw.readUInt16LE(certOff + QE_REPORT_LEN + ECDSA_P256_SIG_LEN);
@@ -324,6 +334,12 @@ export function verifyRawTdxQuoteV4(rawQuoteHex, options = {}) {
   const trustedRoots = options.trustedRootFingerprints ?? [INTEL_SGX_ROOT_CA_FINGERPRINT_256];
   const { root, intelRootCaVerified } = verifyCertChain(certs, nowMs, trustedRoots);
 
+  // Pin Intel QE mr_signer whenever verifying against the production Intel SGX Root CA
+  const INTEL_QE_MRSIGNER = "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5";
+  if (intelRootCaVerified && !constantTimeHexEqual(qeMrSigner, INTEL_QE_MRSIGNER)) {
+    throw new Error(`TDX quote verification failed: QE mr_signer (${qeMrSigner}) does not match Intel QE signer`);
+  }
+
   // Crypto Check 4: Verify QE Report signature with PCK leaf public key
   const qeSigValid = verify(
     "sha256",
@@ -352,6 +368,8 @@ export function verifyRawTdxQuoteV4(rawQuoteHex, options = {}) {
         `TDX quote verification failed: binary reportData (${reportData}) does not match expected reportData (${expectedReportData})`,
       );
     }
+  } else if (!timingSafeEqual(raw.subarray(600, 632), ZERO_32)) {
+    throw new Error("TDX quote verification failed: binary reportData[32..64] contains non-zero bytes");
   }
 
   if (options.expectedRtmrs !== undefined && options.expectedRtmrs !== null) {
