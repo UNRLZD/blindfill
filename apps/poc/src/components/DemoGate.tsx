@@ -84,10 +84,12 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
       props.onAuthenticated(session);
     } catch (err) {
       const msg = formatUserError(err).message;
-      setError(msg);
       if (/already linked to a different browser/i.test(msg)) {
         setShowImport(true);
+        setError("Linked to another browser — paste your session key or load backup .json below.");
         requestAnimationFrame(() => keyInputRef.current?.focus());
+      } else {
+        setError(msg);
       }
     } finally {
       setLoading(false);
@@ -128,8 +130,8 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
             <input
               ref={inputRef}
               className="eg-cmd-input"
-              type="text"
-              name="invite-code"
+              type="password"
+              name="password"
               placeholder="Enter invite code"
               value={code}
               onFocus={triggerPulse}
@@ -140,13 +142,7 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
                 setError(null);
               }}
               autoFocus
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              data-1p-ignore="true"
-              data-lpignore="true"
-              data-form-type="other"
+              autoComplete="current-password"
               aria-label="Invite code"
               aria-invalid={error !== null}
               aria-describedby="gate-note"
@@ -212,22 +208,6 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
           >
             {error ?? "Pre-funded accounts for whitelisted users. No sign-up or login required."}
           </p>
-          <button
-            type="button"
-            className="eg-key-toggle"
-            data-testid="gate-import-key-toggle"
-            onClick={() => {
-              setShowImport((v) => {
-                const next = !v;
-                if (!next) setRecoveryKey("");
-                else requestAnimationFrame(() => keyInputRef.current?.focus());
-                return next;
-              });
-              setError(null);
-            }}
-          >
-            {showImport ? "Hide session key import" : "Moving an invite from another browser? Import session key"}
-          </button>
         </form>
       </motion.div>
 

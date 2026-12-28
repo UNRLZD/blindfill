@@ -992,9 +992,22 @@ button .mvp-opt-val {
   padding: 0 4px;
   animation: lookIn 260ms var(--ease-out);
 }
+.mvp-stepper-end.is-failed {
+  align-items: flex-start;
+  min-height: 0;
+  margin: 10px 0 6px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: rgba(255, 93, 77, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(255, 93, 77, 0.22);
+}
 .mvp-stepper-end > svg {
   flex: none;
   color: var(--acc);
+}
+.mvp-stepper-end.is-failed > .mvp-stepper-err-ico {
+  margin-top: 2px;
+  color: #ff7b6e;
 }
 .mvp-stepper-status {
   font-size: 14px;
@@ -1005,9 +1018,19 @@ button .mvp-opt-val {
   white-space: nowrap;
 }
 .mvp-stepper-err {
-  color: var(--text-1);
+  flex: 1 1 auto;
+  min-width: 0;
+  color: #ffd6d1;
   font-size: 13px;
-  line-height: 16px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.mvp-stepper-end.is-failed .mvp-stepper-detbtn {
+  color: rgba(255, 214, 209, 0.72);
+}
+.mvp-stepper-end.is-failed .mvp-stepper-detbtn:hover {
+  color: #fff;
 }
 .mvp-stepper-detbtn,
 .mvp-stepper-links > * {
@@ -1139,6 +1162,8 @@ button .mvp-opt-val {
   border: 0;
   border-radius: 14px;
   font-size: 13px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* ---- your position, the token ---- */

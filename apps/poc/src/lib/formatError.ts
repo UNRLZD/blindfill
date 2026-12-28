@@ -105,6 +105,9 @@ function stripRawMarkupAndJson(input: string): string {
 
   return out
     .replace(/\bcorrelationId\s*[:=]\s*["']?[A-Za-z0-9_-]+["']?/gi, "")
+    .replace(/\bimt:[A-Za-z0-9_:-]{20,}\b/g, "[private-asset]")
+    .replace(/\b0x[0-9a-f]{24,}\b/gi, (m) => `${m.slice(0, 8)}…${m.slice(-4)}`)
+    .replace(/\b[0-9a-f]{40,}\b/gi, (m) => `${m.slice(0, 8)}…${m.slice(-4)}`)
     .replace(/\b1click\s+is\s+down\b/gi, "NEAR Intents private settlement is temporarily unavailable")
     .replace(/[:;,]\s*$/, "")
     .replace(/\s+/g, " ")
@@ -281,6 +284,19 @@ export function formatUserError(err: unknown, options?: FormatUserErrorOptions):
       message: "Trade amount is too low or invalid. Enter a larger amount and try again.",
       code: incomingCode ?? "SOLVER_ERROR",
       stage: incomingStage ?? "vault",
+    };
+  }
+
+  // 1c. Local pre-sign payment safety check (before signing/sending — never leak raw imt/hex tokens)
+  if (
+    /^(?:Local check refused|Intent attempts to move unexpected asset|Intent signer_id mismatch|Unexpected verifying_contract|Refusing non-transfer)/i.test(
+      rawText,
+    )
+  ) {
+    return {
+      message: "Local payment safety check blocked an unexpected quote payload. No funds were moved. Please try again.",
+      code: incomingCode ?? "LOCAL_SAFETY_CHECK",
+      stage: "vault",
     };
   }
 

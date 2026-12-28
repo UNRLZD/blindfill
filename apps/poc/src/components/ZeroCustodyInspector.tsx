@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, ChevronDown, Copy } from "lucide-react";
+import { Check, ChevronDown, Copy, Download } from "lucide-react";
 import { toast } from "sonner";
 import {
   deriveFarAccount,
@@ -51,6 +51,30 @@ export function ZeroCustodyInspector(props: {
   const root = hexToBytes(props.session.disposableRootHex);
   const far = deriveFarAccount(root);
   const sampleWallets = CHAINS.map((c) => deriveFreshWallet(root, c, Math.max(0, props.walletIndex - 1)));
+
+  function exportRecoveryKit() {
+    if (!props.session.disposableRootHex || !/^[0-9a-f]{64}$/i.test(props.session.disposableRootHex.trim())) return;
+    const payload = JSON.stringify(
+      {
+        version: 1,
+        product: "UNRLZD BlindFill",
+        farAccountId: far.account.accountId,
+        rootHex: props.session.disposableRootHex.trim().toLowerCase(),
+        nextWalletIndex: props.walletIndex,
+        exportedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    );
+    const blob = new Blob([payload], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `unrlzd-blindfill-recovery-${far.account.accountId.slice(0, 8)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast.success("Recovery kit downloaded locally");
+  }
 
   function copyValue(key: string, val: string, label: string) {
     navigator.clipboard?.writeText(val).then(() => {
@@ -297,19 +321,36 @@ export function ZeroCustodyInspector(props: {
           </ul>
 
           {props.session.disposableRootHex && /^[0-9a-f]{64}$/i.test(props.session.disposableRootHex.trim()) && (
-            <button
-              type="button"
-              className="zc-drawer-btn"
-              data-testid="inspector-copy-session-key-btn"
-              onClick={() => copyValue("session-key", props.session.disposableRootHex.trim(), "Session key (keep private)")}
-            >
-              <span>{copiedKey === "session-key" ? "Session key copied" : "Copy session key (move browser)"}</span>
-              {copiedKey === "session-key" ? (
-                <Check size={15} strokeWidth={2.2} aria-hidden="true" />
-              ) : (
-                <Copy size={15} strokeWidth={2} aria-hidden="true" />
-              )}
-            </button>
+            <div className="zc-portability">
+              <div className="zc-port-head">
+                <strong>Session Backup</strong>
+                <span>Move to another browser</span>
+              </div>
+              <div className="zc-port-btns">
+                <button
+                  type="button"
+                  className={`zc-port-btn${copiedKey === "session-key" ? " is-copied" : ""}`}
+                  data-testid="inspector-copy-session-key-btn"
+                  onClick={() => copyValue("session-key", props.session.disposableRootHex.trim(), "Session key (keep private)")}
+                >
+                  {copiedKey === "session-key" ? (
+                    <Check size={13} strokeWidth={2.2} aria-hidden="true" />
+                  ) : (
+                    <Copy size={13} strokeWidth={2} aria-hidden="true" />
+                  )}
+                  <span>{copiedKey === "session-key" ? "Copied" : "Copy Key"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="zc-port-btn"
+                  data-testid="inspector-export-recovery-btn"
+                  onClick={exportRecoveryKit}
+                >
+                  <Download size={13} strokeWidth={2} aria-hidden="true" />
+                  <span>Backup .json</span>
+                </button>
+              </div>
+            </div>
           )}
           <button
             type="button"

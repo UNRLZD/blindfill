@@ -42,14 +42,14 @@
   padding: 6px 6px 6px 20px;
   border: 0;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.34);
+  background: #0e0e10;
   overflow: hidden;
   box-shadow: inset 0 0 0 1px rgba(244, 244, 242, 0.1);
   transition: box-shadow 150ms ease;
 }
 .eg-cmd-bar:focus-within {
   border: 0;
-  background: rgba(0, 0, 0, 0.34);
+  background: #0e0e10;
   box-shadow: inset 0 0 0 1.5px rgba(244, 244, 242, 0.34);
 }
 .eg-cmd-bar[data-wrong="true"] {
@@ -72,26 +72,27 @@
 .eg-cmd-input {
   font: 500 16px/1 var(--font-ui);
   background: transparent;
-  -webkit-text-security: disc;
 }
 .eg-cmd-input::placeholder {
   color: var(--text-3);
 }
 .eg-key-bar {
-  height: 46px;
+  height: 48px;
   margin-top: 10px;
-  padding: 5px 6px 5px 16px;
+  padding: 5px 6px 5px 18px;
+  animation: lookIn 200ms var(--ease-out);
 }
 .eg-key-bar .eg-cmd-input {
   font-size: 14px;
+  -webkit-text-security: disc;
 }
 .eg-key-file {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
-  height: 34px;
-  padding: 0 12px;
+  height: 36px;
+  padding: 0 13px;
   border: 0;
   border-radius: 999px;
   background: rgba(244, 244, 242, 0.1);
@@ -102,23 +103,6 @@
 }
 .eg-key-file:hover {
   background: rgba(244, 244, 242, 0.18);
-  color: var(--text-1);
-}
-.eg-key-toggle {
-  display: inline-block;
-  margin: 4px auto 0;
-  padding: 4px 8px;
-  border: 0;
-  background: transparent;
-  color: var(--text-3);
-  font: 500 12.5px/1.3 var(--font-ui);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-  text-decoration-color: rgba(244, 244, 242, 0.22);
-  cursor: pointer;
-  transition: color 150ms ease;
-}
-.eg-key-toggle:hover {
   color: var(--text-1);
 }
 .eg-cmd-btn {

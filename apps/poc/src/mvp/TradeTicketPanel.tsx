@@ -171,11 +171,14 @@ export function VisualFillStepper(props: {
         {idle ? (
           props.children
         ) : (
-          <div className="mvp-stepper-end">
+          <div className={`mvp-stepper-end${isFailed ? " is-failed" : ""}`}>
             {isFailed ? (
-              <span className="mvp-stepper-err" role="alert">
-                {props.error}
-              </span>
+              <>
+                <AlertTriangle size={15} strokeWidth={2} aria-hidden="true" className="mvp-stepper-err-ico" />
+                <span className="mvp-stepper-err" role="alert">
+                  {props.error}
+                </span>
+              </>
             ) : (
               <>
                 {!props.running && <Check size={16} strokeWidth={2.6} aria-hidden="true" />}

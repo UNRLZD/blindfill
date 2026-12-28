@@ -227,16 +227,18 @@ body {
   box-shadow: var(--glass-rim), var(--shadow-float);
 }
 
-/* keep browser autofill transparent across all monochrome and glass inputs */
+/* keep browser password autofill dark and flush inside monochrome pills */
 input:-webkit-autofill,
 input:-webkit-autofill:hover,
 input:-webkit-autofill:focus,
 input:-webkit-autofill:active,
 input:autofill {
+  color-scheme: dark;
   -webkit-text-fill-color: var(--text-1, #f4f4f2) !important;
   caret-color: var(--text-1, #f4f4f2);
-  -webkit-box-shadow: 0 0 0 1000px transparent inset !important;
-  box-shadow: 0 0 0 1000px transparent inset !important;
-  background-color: transparent !important;
+  -webkit-box-shadow: 0 0 0 1000px #0e0e10 inset !important;
+  box-shadow: 0 0 0 1000px #0e0e10 inset !important;
+  background-color: #0e0e10 !important;
+  border-radius: 0;
   transition: background-color 999999s ease-in-out 0s;
 }
