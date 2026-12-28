@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowRight, Lock } from "lucide-react";
+import { ArrowRight, KeyRound, Lock, Upload } from "lucide-react";
 import { motion } from "motion/react";
 import { fetchSettlementHealth, loginInvite, type DemoAuthSession, type SettlementHealth } from "../api.js";
 import { formatUserError } from "../lib/formatError.js";
@@ -20,11 +20,15 @@ const CHAIN_MARKS = [
 
 export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void }) {
   const [code, setCode] = useState("");
+  const [recoveryKey, setRecoveryKey] = useState("");
+  const [showImport, setShowImport] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [settlementHealth, setSettlementHealth] = useState<SettlementHealth | null>(null);
   const [pulseKey, setPulseKey] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const keyInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -51,6 +55,19 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
     setPulseKey((k) => k + 1);
   }
 
+  async function handleFilePick(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setRecoveryKey(content.trim());
+      setError(null);
+    } catch {
+      setError("Could not read that recovery file.");
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (loading) return;
@@ -62,10 +79,16 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
     setLoading(true);
     setError(null);
     try {
-      const session = await loginInvite(code.trim());
+      const session = await loginInvite(code.trim(), showImport ? recoveryKey : undefined);
+      setRecoveryKey("");
       props.onAuthenticated(session);
     } catch (err) {
-      setError(formatUserError(err).message);
+      const msg = formatUserError(err).message;
+      setError(msg);
+      if (/already linked to a different browser/i.test(msg)) {
+        setShowImport(true);
+        requestAnimationFrame(() => keyInputRef.current?.focus());
+      }
     } finally {
       setLoading(false);
     }
@@ -139,6 +162,48 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
               {!loading && <ArrowRight size={14} strokeWidth={2.2} aria-hidden="true" />}
             </button>
           </div>
+          {showImport && (
+            <div className="eg-cmd-bar eg-key-bar">
+              <KeyRound className="eg-cmd-ico" size={15} strokeWidth={1.8} aria-hidden="true" />
+              <input
+                ref={keyInputRef}
+                className="eg-cmd-input"
+                type="text"
+                name="session-recovery-key"
+                placeholder="Paste session key or recovery JSON"
+                value={recoveryKey}
+                onChange={(e) => {
+                  setRecoveryKey(e.target.value);
+                  setError(null);
+                }}
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                data-1p-ignore="true"
+                data-lpignore="true"
+                data-form-type="other"
+                aria-label="Session key or recovery kit JSON"
+                data-testid="gate-recovery-key-input"
+              />
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleFilePick}
+                hidden
+              />
+              <button
+                type="button"
+                className="eg-key-file"
+                onClick={() => fileInputRef.current?.click()}
+                aria-label="Load Sovereign Recovery Kit JSON file"
+              >
+                <Upload size={13} strokeWidth={2} aria-hidden="true" />
+                <span>.json</span>
+              </button>
+            </div>
+          )}
           {/* the error takes the note's own lines, so nothing moves */}
           <p
             id="gate-note"
@@ -147,6 +212,22 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
           >
             {error ?? "Pre-funded accounts for whitelisted users. No sign-up or login required."}
           </p>
+          <button
+            type="button"
+            className="eg-key-toggle"
+            data-testid="gate-import-key-toggle"
+            onClick={() => {
+              setShowImport((v) => {
+                const next = !v;
+                if (!next) setRecoveryKey("");
+                else requestAnimationFrame(() => keyInputRef.current?.focus());
+                return next;
+              });
+              setError(null);
+            }}
+          >
+            {showImport ? "Hide session key import" : "Moving an invite from another browser? Import session key"}
+          </button>
         </form>
       </motion.div>
 

@@ -296,6 +296,21 @@ export function ZeroCustodyInspector(props: {
             })}
           </ul>
 
+          {props.session.disposableRootHex && /^[0-9a-f]{64}$/i.test(props.session.disposableRootHex.trim()) && (
+            <button
+              type="button"
+              className="zc-drawer-btn"
+              data-testid="inspector-copy-session-key-btn"
+              onClick={() => copyValue("session-key", props.session.disposableRootHex.trim(), "Session key (keep private)")}
+            >
+              <span>{copiedKey === "session-key" ? "Session key copied" : "Copy session key (move browser)"}</span>
+              {copiedKey === "session-key" ? (
+                <Check size={15} strokeWidth={2.2} aria-hidden="true" />
+              ) : (
+                <Copy size={15} strokeWidth={2} aria-hidden="true" />
+              )}
+            </button>
+          )}
           <button
             type="button"
             className="zc-drawer-btn"

@@ -1030,6 +1030,62 @@ export async function getOrCreateBrowserDemoSeed(
   return { storageKey, rootHex, farAccountId: far.account.accountId };
 }
 
+/**
+ * Extracts a normalized 64-character lowercase hex browser seed from either raw hex
+ * (optional 0x prefix) or a Sovereign Recovery Kit JSON export (`rootHex` / `disposableRootHex`).
+ */
+export function parseSessionRecoveryKey(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const direct = trimmed.replace(/^0x/i, "");
+  if (HEX_64_RE.test(direct)) return direct.toLowerCase();
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      for (const field of ["rootHex", "disposableRootHex"] as const) {
+        const val = typeof parsed?.[field] === "string" ? parsed[field].trim().replace(/^0x/i, "") : "";
+        if (HEX_64_RE.test(val)) return val.toLowerCase();
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function deriveImportedBrowserDemoSeed(
+  inviteCode: string,
+  rawKeyOrJson: string,
+): Promise<BrowserDemoSeed> {
+  const rootHex = parseSessionRecoveryKey(rawKeyOrJson);
+  if (!rootHex) {
+    throw new Error("Enter a valid 64-character session key or load a Sovereign Recovery Kit (.json).");
+  }
+  const hash = await sha256Hex(inviteCode.trim());
+  const storageKey = `${DEMO_SEED_PREFIX}${hash}`;
+  const far = deriveFarAccount(hexToBytes(rootHex));
+  return { storageKey, rootHex, farAccountId: far.account.accountId };
+}
+
+export function persistBrowserDemoSeed(
+  seed: BrowserDemoSeed,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  const store = storage === undefined ? (typeof localStorage !== "undefined" ? localStorage : null) : storage;
+  let persisted = false;
+  if (store) {
+    try {
+      store.setItem(seed.storageKey, seed.rootHex);
+      persisted = true;
+    } catch {
+      persisted = false;
+    }
+  }
+  if (!persisted) {
+    fallbackSeedMemory.set(seed.storageKey, seed.rootHex);
+  }
+}
+
 export function resolveDemoLoginSession(
   raw: DemoAuthSession & { readonly boundFarAccountId?: string },
   localSeed: BrowserDemoSeed,
@@ -1052,7 +1108,7 @@ export function resolveDemoLoginSession(
     (respFarId && respFarId !== localSeed.farAccountId)
   ) {
     throw new Error(
-      "This invite code is already linked to a different browser session (each browser/site needs its own unused code).",
+      "This invite code is already linked to a different browser session. Copy your session key from that browser's Zero-Custody tab and import it below.",
     );
   }
   return {
@@ -1063,9 +1119,12 @@ export function resolveDemoLoginSession(
   };
 }
 
-export async function loginInvite(inviteCode: string): Promise<DemoAuthSession> {
+export async function loginInvite(inviteCode: string, recoveryKeyOrJson?: string): Promise<DemoAuthSession> {
   const trimmed = inviteCode.trim();
-  const localSeed = await getOrCreateBrowserDemoSeed(trimmed);
+  const hasRecovery = Boolean(recoveryKeyOrJson && recoveryKeyOrJson.trim());
+  const localSeed = hasRecovery
+    ? await deriveImportedBrowserDemoSeed(trimmed, recoveryKeyOrJson!)
+    : await getOrCreateBrowserDemoSeed(trimmed);
   const r = await fetch(`${SOLVER_URL}/v1/demo/login`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -1088,7 +1147,11 @@ export async function loginInvite(inviteCode: string): Promise<DemoAuthSession> 
       stage: typeof j?.stage === "string" ? j.stage : undefined,
     });
   }
-  return resolveDemoLoginSession(j, localSeed, trimmed);
+  const resolved = resolveDemoLoginSession(j, localSeed, trimmed);
+  if (hasRecovery) {
+    persistBrowserDemoSeed(localSeed);
+  }
+  return resolved;
 }
 
 export function cleanTokenIcon(value: unknown): string | undefined {

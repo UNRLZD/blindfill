@@ -6,10 +6,13 @@ import {
   aggregateCandles,
   applySellFillToPosition,
   computeSellSliceRaw,
+  deriveImportedBrowserDemoSeed,
   getOrCreateBrowserDemoSeed,
   logoProxyUrl,
   normalizeTokenInsights,
+  parseSessionRecoveryKey,
   parseTokenStreamPayload,
+  persistBrowserDemoSeed,
   resolveDemoLoginSession,
   type CatalogToken,
   type PositionRecord,
@@ -358,6 +361,21 @@ describe("UNRLZD Confidential Trenches MVP", () => {
     );
     expect(legacy128.disposableRootHex).toBe(legacyRoot128);
     expect(legacy128.farAccountId).toBe("0xlegacyexpanded");
+
+    // Cross-browser recovery key import: accepts raw 64-hex & Recovery Kit JSON, reproduces identical farAccountId
+    expect(parseSessionRecoveryKey(`0x${m1.rootHex.toUpperCase()}`)).toBe(m1.rootHex);
+    expect(parseSessionRecoveryKey(JSON.stringify({ rootHex: m1.rootHex }))).toBe(m1.rootHex);
+    expect(parseSessionRecoveryKey("invalid")).toBeNull();
+    const imported = await deriveImportedBrowserDemoSeed("CODE-ALPHA", JSON.stringify({ rootHex: m1.rootHex }));
+    expect(imported.farAccountId).toBe(m1.farAccountId);
+    const mem2 = new Map<string, string>();
+    const s2 = {
+      getItem: (k: string) => mem2.get(k) ?? null,
+      setItem: (k: string, v: string) => void mem2.set(k, v),
+    };
+    persistBrowserDemoSeed(imported, s2);
+    const reloaded = await getOrCreateBrowserDemoSeed("CODE-ALPHA", s2);
+    expect(reloaded.farAccountId).toBe(m1.farAccountId);
   });
 
   it("links candles continuously, drops quiet zero-volume flat historical bars, and uses /chains/sol.png", () => {
