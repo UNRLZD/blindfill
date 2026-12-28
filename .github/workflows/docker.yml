@@ -3,6 +3,21 @@ name: Build & Push Solver Image (GHCR)
 on:
   push:
     branches: [main]
+    paths:
+      - "services/solver/src/**"
+      - "services/solver/package.json"
+      - "services/solver/tsconfig.json"
+      - "services/solver/Dockerfile"
+      - "packages/sdk/src/**"
+      - "packages/sdk/package.json"
+      - "packages/sdk/tsconfig.json"
+      - "package.json"
+      - "pnpm-workspace.yaml"
+      - "pnpm-lock.yaml"
+      - "tsconfig.base.json"
+      - ".github/workflows/docker.yml"
+      - "!services/solver/src/**/*.test.ts"
+      - "!packages/sdk/src/**/*.test.ts"
   workflow_dispatch:
 
 permissions:

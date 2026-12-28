@@ -175,7 +175,7 @@ export function syncRuntimeClients(pin, repos = SIBLING_REPOS) {
     }
   }
 
-  // 5. UNRLZD/blindfill-beta — apps/terminal/src/private/report.ts (RELEASE: mrtd, rtmr3, updatedAt)
+  // 5. UNRLZD/blindfill-beta — apps/terminal/src/private/report.ts (RELEASE: mrtd, composeHash, rtmr3, updatedAt)
   const betaReportPath = repos.beta ? join(repos.beta, "apps/terminal/src/private/report.ts") : null;
   if (betaReportPath && existsSync(betaReportPath)) {
     const orig = readFileSync(betaReportPath, "utf8");
@@ -185,6 +185,14 @@ export function syncRuntimeClients(pin, repos = SIBLING_REPOS) {
       `$1${pin.mrtd}$2`,
       "blindfill-beta/apps/terminal/src/private/report.ts mrtd",
     );
+    if (/composeHash:\s*"[0-9a-f]{64}"/.test(next)) {
+      next = replaceConstant(
+        next,
+        /(composeHash:\s*")[0-9a-f]{64}(")/,
+        `$1${pin.composeHash}$2`,
+        "blindfill-beta/apps/terminal/src/private/report.ts composeHash",
+      );
+    }
     next = replaceConstant(
       next,
       /(rtmr3:\s*")[0-9a-f]{96}(")/,

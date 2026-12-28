@@ -12,6 +12,7 @@ import {
   fetchRebalanceQuotes,
   fetchSettlementHealth,
   fetchTickers,
+  prewarmSolverConnection,
   readFarUsdcBalance,
   type CatalogToken,
   type DemoAuthSession,
@@ -202,6 +203,10 @@ export function App() {
   }, [session, appMode]);
 
   useEffect(() => {
+    prewarmSolverConnection();
+  }, []);
+
+  useEffect(() => {
     if (!session) return;
     setCatalogLoaded(false);
     setExtraPrices({});
@@ -354,6 +359,10 @@ export function App() {
     }, 1000);
     return () => clearInterval(id);
   }, [lastPollAt]);
+
+  useEffect(() => {
+    prewarmSolverConnection();
+  }, []);
 
   useEffect(() => {
     if (!session) return;

@@ -5,9 +5,6 @@ import {
   deriveFarAccount,
   deriveFreshWallet,
   planStealthSplit,
-  signEvmTransaction,
-  signNearDelegateAction,
-  signSolanaVersionedTx,
   verifyTdxAttestation,
   verifyTransferIntentPayload,
   type AttestationReport,
@@ -26,6 +23,8 @@ import {
 import { resolveLaunchpad, type Launchpad } from "./lib/launchpad.js";
 import { formatUserError, markPostSendError } from "./lib/formatError.js";
 import { createBackoffTracker } from "./lib/rateLimit.js";
+import { verifyAndSignSell } from "./lib/sellVerify.js";
+import { allChecksOk, inspect as inspectAttestationReport } from "./proof/report.js";
 
 const upstreamBackoff = createBackoffTracker();
 let lastGoodCatalogCache: CatalogToken[] = [];
@@ -1804,6 +1803,41 @@ export async function executeStealthSplitBuy(params: {
   return { positions, nextIndex: params.startWalletIndex + plan.sliceCount };
 }
 
+let verifiedAttestationCache: { readonly chainAddresses: Readonly<Record<string, string>>; readonly at: number } | null = null;
+const VERIFIED_ATTESTATION_TTL_MS = 60_000;
+
+/** Pre-warms keep-alive HTTPS connection to the Solver enclave on page load (saves ~700 ms cold TLS on first trade). */
+export function prewarmSolverConnection(): void {
+  if (typeof fetch !== "function") return;
+  void fetch(`${SOLVER_URL}/healthz`, { method: "GET", cache: "no-store", signal: AbortSignal.timeout(4_000) }).catch(
+    () => {},
+  );
+}
+
+/**
+ * Fetches and cryptographically verifies the Solver's live Intel TDX DCAP quote (WebCrypto, full cert chain
+ * + MRTD/RTMR0-3/composeHash/appId + report_data binding), returning the hardware-attested chain destination.
+ * Never falls back to untrusted localStorage position fields.
+ */
+async function getHardwareVerifiedChainAddress(chain: ChainId): Promise<string> {
+  const now = Date.now();
+  if (verifiedAttestationCache && now - verifiedAttestationCache.at < VERIFIED_ATTESTATION_TTL_MS) {
+    const cached = verifiedAttestationCache.chainAddresses[chain]?.trim();
+    if (cached) return cached;
+  }
+  const att = await fetchAttestation();
+  const report = await inspectAttestationReport(att);
+  if (!allChecksOk(report)) {
+    throw new Error("Refusing sell: live Intel TDX hardware attestation verification failed");
+  }
+  const addr = att.chainAddresses?.[chain]?.trim();
+  if (!addr) {
+    throw new Error(`Refusing sell: hardware-attested solver address missing for ${chain}`);
+  }
+  verifiedAttestationCache = { chainAddresses: { ...att.chainAddresses }, at: now };
+  return addr;
+}
+
 export async function executePrivateSell(params: {
   readonly session: DemoAuthSession;
   readonly position: PositionRecord;
@@ -1829,15 +1863,18 @@ export async function executePrivateSell(params: {
 
   const steps: TraceStep[] = [];
   const t0 = performance.now();
-  const prep = await client.prepareSell({
-    chain: position.chain,
-    tokenAddress: position.tokenAddress,
-    amountIn,
-    walletAddressW: w.address,
-    walletPublicKeyW: w.publicKey,
-    slippageBps: effectiveSlippageBps,
-    userFarId: far.account.accountId,
-  });
+  const [trustedDest, prep] = await Promise.all([
+    getHardwareVerifiedChainAddress(position.chain),
+    client.prepareSell({
+      chain: position.chain,
+      tokenAddress: position.tokenAddress,
+      amountIn,
+      walletAddressW: w.address,
+      walletPublicKeyW: w.publicKey,
+      slippageBps: effectiveSlippageBps,
+      userFarId: far.account.accountId,
+    }),
+  ]);
   steps.push({
     step: "sell-prepare",
     label: `Solver prepared allowlisted ${position.chain.toUpperCase()} sell`,
@@ -1847,161 +1884,13 @@ export async function executePrivateSell(params: {
   cb.onTraceUpdate([...steps]);
 
   const tSign = performance.now();
-  let signedPayload:
-    | { kind: "solana-vtx"; signedTxBase64: string }
-    | { kind: "near-delegate"; delegateActionBase64: string; signature: string }
-    | { kind: "evm-steps"; signedTxsHex: string[] };
-
-  if (prep.signingPayload.kind === "solana-vtx") {
-    signedPayload = {
-      kind: "solana-vtx",
-      signedTxBase64: signSolanaVersionedTx(prep.signingPayload.txBase64, w.address, w.privateKey),
-    };
-  } else if (prep.signingPayload.kind === "near-delegate") {
-    if (
-      position.solverChainAddress &&
-      (!prep.solverChainAddress ||
-        prep.solverChainAddress.toLowerCase() !== position.solverChainAddress.toLowerCase())
-    ) {
-      throw new Error(
-        `Refusing NEAR sell with solverChainAddress "${prep.solverChainAddress}" != attested position solver "${position.solverChainAddress}"`,
-      );
-    }
-    if (prep.signingPayload.receiverId.toLowerCase() !== position.tokenAddress.toLowerCase()) {
-      throw new Error(`Refusing NEAR sell targeting unexpected receiver ${prep.signingPayload.receiverId}`);
-    }
-    if (prep.signingPayload.actions.length !== 1) {
-      throw new Error(`Refusing NEAR DelegateAction with unexpected action count (${prep.signingPayload.actions.length})`);
-    }
-    const act = prep.signingPayload.actions[0]!;
-    if (act.methodName !== "ft_transfer_call" && act.methodName !== "ft_transfer") {
-      throw new Error(`Refusing NEAR DelegateAction with unexpected method "${act.methodName}"`);
-    }
-    if (String(act.deposit) !== "1") {
-      throw new Error(`Refusing NEAR ${act.methodName} with deposit "${act.deposit}" (expected "1")`);
-    }
-    let parsedArgs: { receiver_id?: unknown; amount?: unknown; msg?: unknown };
-    try {
-      parsedArgs = JSON.parse(act.argsJson) as { receiver_id?: unknown; amount?: unknown; msg?: unknown };
-    } catch {
-      throw new Error(`Refusing NEAR ${act.methodName} with non-JSON args`);
-    }
-    if (parsedArgs?.amount !== amountIn) {
-      throw new Error(`Refusing NEAR ${act.methodName} with amount "${String(parsedArgs?.amount)}" (expected "${amountIn}")`);
-    }
-    if (act.methodName === "ft_transfer_call") {
-      if (parsedArgs?.receiver_id !== "v2.ref-finance.near") {
-        throw new Error(`Refusing NEAR ft_transfer_call to unexpected router "${String(parsedArgs?.receiver_id)}"`);
-      }
-      if (typeof parsedArgs?.msg !== "string" || !parsedArgs.msg.trim().startsWith("{")) {
-        throw new Error("Refusing NEAR ft_transfer_call with missing or non-JSON swap msg");
-      }
-      let innerMsg: { swap_out_recipient?: unknown };
-      try {
-        innerMsg = JSON.parse(parsedArgs.msg) as { swap_out_recipient?: unknown };
-      } catch {
-        throw new Error("Refusing NEAR ft_transfer_call with malformed swap msg JSON");
-      }
-      if (
-        !prep.solverChainAddress ||
-        typeof innerMsg?.swap_out_recipient !== "string" ||
-        innerMsg.swap_out_recipient.toLowerCase() !== prep.solverChainAddress.toLowerCase()
-      ) {
-        throw new Error(
-          `Refusing NEAR sell swap_out_recipient "${String(innerMsg?.swap_out_recipient)}" != solver "${prep.solverChainAddress}"`,
-        );
-      }
-    } else {
-      if (
-        !prep.solverChainAddress ||
-        typeof parsedArgs?.receiver_id !== "string" ||
-        parsedArgs.receiver_id.toLowerCase() !== prep.solverChainAddress.toLowerCase()
-      ) {
-        throw new Error(
-          `Refusing NEAR ft_transfer to unexpected receiver "${String(parsedArgs?.receiver_id)}" (expected "${prep.solverChainAddress}")`,
-        );
-      }
-    }
-    const da = signNearDelegateAction(
-      {
-        senderId: w.address,
-        publicKey: w.publicKey,
-        nonce: BigInt(prep.signingPayload.nonce),
-        maxBlockHeight: BigInt(prep.signingPayload.maxBlockHeight),
-        receiverId: prep.signingPayload.receiverId,
-        actions: prep.signingPayload.actions.map((a) => ({
-          methodName: a.methodName,
-          argsJson: a.argsJson,
-          gas: BigInt(a.gas),
-          deposit: BigInt(a.deposit),
-        })),
-      },
-      w.privateKey,
-    );
-    signedPayload = { kind: "near-delegate", ...da };
-  } else {
-    if (
-      position.solverChainAddress &&
-      (!prep.solverChainAddress ||
-        prep.solverChainAddress.toLowerCase() !== position.solverChainAddress.toLowerCase())
-    ) {
-      throw new Error(
-        `Refusing EVM sell with solverChainAddress "${prep.solverChainAddress}" != attested position solver "${position.solverChainAddress}"`,
-      );
-    }
-    const { chainId, steps: evmSteps } = prep.signingPayload;
-    const expectedChainId = position.chain === "base" ? 8453 : position.chain === "bnb" ? 56 : 4663;
-    const maxSteps = position.chain === "bnb" ? 5 : 3;
-    if (chainId !== expectedChainId || evmSteps.length === 0 || evmSteps.length > maxSteps) {
-      throw new Error(`Refusing EVM sell with unexpected chainId ${chainId} or step count ${evmSteps.length}`);
-    }
-    const allowedBnbRouters = new Set([
-      "0x5567954cd026cebfe486062cb75848e0f1c12e58",
-      "0xf5042e6ffac5a625d4e7848e0b01373d8eb9e222",
-      "0x5c952063c7fc8610ffdb798152d69f0b9550762b",
-      "0x10ed43c718714eb63d5aa57b78b54704e256024e",
-      "0x13f4ea83d0bd40e75c8222255bc855a974568dd4",
-    ]);
-    const maxStepValueWei = position.chain === "bnb" ? 5_000_000_000_000_000_000n : 100_000_000_000_000n;
-    const solverSweepTo = position.chain === "bnb" ? prep.solverChainAddress?.trim().toLowerCase() : undefined;
-    for (const s of evmSteps) {
-      const val = BigInt(s.value);
-      const targetLower = s.to.trim().toLowerCase();
-      const dataLower = (s.data ?? "0x").toLowerCase();
-      if (val > 0n) {
-        if (solverSweepTo && (s.stepId === "sweep" || s.stepId === "sweep-bonus")) {
-          if (targetLower !== solverSweepTo || (dataLower !== "0x" && dataLower !== "") || val > maxStepValueWei) {
-            throw new Error(`Refusing unverified BNB sweep step to ${s.to}`);
-          }
-          continue;
-        }
-        if (val > 100_000_000_000_000n) {
-          throw new Error(`Refusing EVM sell step with unexpectedly large ETH value ${s.value}`);
-        }
-      }
-      if (position.chain === "bnb" && targetLower !== position.tokenAddress.toLowerCase() && !allowedBnbRouters.has(targetLower)) {
-        throw new Error(`Refusing BNB sell step targeting unallowlisted contract ${s.to}`);
-      }
-    }
-    signedPayload = {
-      kind: "evm-steps",
-      signedTxsHex: evmSteps.map((s) =>
-        signEvmTransaction(
-          {
-            chainId,
-            nonce: s.nonce,
-            maxPriorityFeePerGas: BigInt(s.maxPriorityFeePerGas),
-            maxFeePerGas: BigInt(s.maxFeePerGas),
-            gasLimit: BigInt(s.gasLimit),
-            to: s.to,
-            value: BigInt(s.value),
-            data: s.data,
-          },
-          w.privateKey,
-        ),
-      ),
-    };
-  }
+  const signedPayload = verifyAndSignSell(prep, {
+    chain: position.chain,
+    tokenAddress: position.tokenAddress,
+    amountIn,
+    wallet: w,
+    expectedDestination: trustedDest,
+  });
 
   steps.push({
     step: "sell-sign",
