@@ -69,31 +69,13 @@ describe("429 backoff circuit breaker & browser proxy routing", () => {
       if (url.startsWith("/api/")) {
         return new Response("too many requests", { status: 429, headers: { "retry-after": "120" } });
       }
-      if (url.includes("/v1/tokens")) {
-        return Response.json({
-          tokens: [
-            {
-              chain: "bnb",
-              address: "0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82",
-              symbol: "CAKE",
-              name: "PancakeSwap",
-              decimals: 18,
-              priceUsd: 1.5,
-              liquidityUsd: 100_000,
-              change24hPct: 0,
-              venue: "PancakeSwap",
-            },
-          ],
-        });
-      }
       return new Response("{}", { status: 404 });
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    // First call hits /api/catalog (429) -> falls back to solver /v1/tokens, omits fake 0 change24hPct
+    // First call hits /api/catalog (429) -> backs off cleanly without hitting solver or direct vendor APIs
     const first = await fetchCatalog();
-    expect(first[0]?.symbol).toBe("CAKE");
-    expect(first[0]?.change24hPct).toBeUndefined();
+    expect(first).toEqual([]);
 
     // Idle subsequent polls MUST NOT re-hit /api/catalog during backoff
     const catalogCallsBefore = fetchMock.mock.calls.filter(([u]) => String(u) === "/api/catalog").length;
@@ -157,7 +139,7 @@ describe("catalog change24hPct enrichment (CAKE / ASTER / NENE) & '--' formattin
     resetUpstreamStateForTests();
   });
 
-  it("enriches solver 0% tokens from DexScreener and omits change24hPct when unknown so UI renders '--'", async () => {
+  it("enriches edge catalog missing 24h changes from DexScreener and omits change24hPct when unknown so UI renders '--'", async () => {
     const cake = "0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82";
     const aster = "0x000ae314e2a2172a039b26378814c252734f556a";
     const nene = "nene-2250.meme-cooking.near";
@@ -166,12 +148,28 @@ describe("catalog change24hPct enrichment (CAKE / ASTER / NENE) & '--' formattin
       "fetch",
       vi.fn(async (input: string | URL | Request) => {
         const url = String(input);
-        if (url === "https://solver.unrealized.trade/v1/tokens") {
+        if (url.includes("/networks/bsc/trending_pools")) {
+          return Response.json({
+            data: [
+              {
+                attributes: { base_token_price_usd: "1.5", reserve_in_usd: "500000", volume_usd: { h24: "100000" } },
+                relationships: { base_token: { data: { id: "bsc_cake" } }, dex: { data: { id: "pancakeswap" } } },
+              },
+              {
+                attributes: { base_token_price_usd: "0.39", reserve_in_usd: "200000", volume_usd: { h24: "50000" } },
+                relationships: { base_token: { data: { id: "bsc_aster" } }, dex: { data: { id: "pancakeswap" } } },
+              },
+            ],
+            included: [
+              { id: "bsc_cake", type: "token", attributes: { address: cake, symbol: "CAKE", name: "PancakeSwap", decimals: 18, image_url: "https://cdn.example.com/cake.png" } },
+              { id: "bsc_aster", type: "token", attributes: { address: aster, symbol: "ASTER", name: "Aster", decimals: 18, image_url: "https://cdn.example.com/aster.png" } },
+            ],
+          });
+        }
+        if (url.includes("api.unrealized.trade/api/tokens")) {
           return Response.json({
             tokens: [
-              { chain: "bnb", address: cake, symbol: "CAKE", name: "PancakeSwap", decimals: 18, priceUsd: 1.5, liquidityUsd: 500_000, change24hPct: 0, icon: "https://cdn.example.com/cake.png", venue: "PancakeSwap" },
-              { chain: "bnb", address: aster, symbol: "ASTER", name: "Aster", decimals: 18, priceUsd: 0.39, liquidityUsd: 200_000, change24hPct: 0, icon: "https://cdn.example.com/aster.png", venue: "PancakeSwap" },
-              { chain: "near", address: nene, symbol: "NENE", name: "Nene", decimals: 18, priceUsd: 0.000002, liquidityUsd: 50_000, change24hPct: 0, icon: "https://cdn.example.com/nene.png", venue: "Rhea Pool" },
+              { address: nene, symbol: "NENE", name: "Nene", decimals: 18, priceUsd: 0.000002, liquidityUsd: 50_000, icon: "https://cdn.example.com/nene.png" },
             ],
           });
         }

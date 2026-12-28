@@ -441,22 +441,6 @@ export async function fetchCandles(
   signal?: AbortSignal,
 ): Promise<CandleBar[]> {
   try {
-    const url = `${SOLVER_URL}/v1/candles?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=${encodeURIComponent(tf)}`;
-    const r = await fetch(url, { signal });
-    if (r.ok) {
-      const j: unknown = await r.json();
-      const bars = normalizeCandles(j);
-      if (bars.length > 0) return bars;
-    }
-    if (tf === "4H" || tf === "1D") {
-      const fallbackUrl = `${SOLVER_URL}/v1/candles?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=1H`;
-      const fr = await fetch(fallbackUrl, { signal });
-      if (fr.ok) {
-        const fj: unknown = await fr.json();
-        const agg = aggregateCandles(normalizeCandles(fj), tf === "4H" ? 14_400 : 86_400);
-        if (agg.length > 0) return agg;
-      }
-    }
     if (isLiveBrowserEnv()) {
       const key = "/api/candles";
       if (upstreamBackoff.isBlocked(key)) return [];
@@ -473,6 +457,16 @@ export async function fetchCandles(
           upstreamBackoff.recordSuccess(key);
           const bars = normalizeCandles(await edgeRes.json());
           if (bars.length > 0) return bars;
+        }
+        if (tf === "4H" || tf === "1D") {
+          const fr = await fetch(
+            `/api/candles?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=1H`,
+            { signal },
+          );
+          if (fr.ok && isJsonContentType(fr)) {
+            const agg = aggregateCandles(normalizeCandles(await fr.json()), tf === "4H" ? 14_400 : 86_400);
+            if (agg.length > 0) return agg;
+          }
         }
       } catch {
         // Stay quiet in browser mode; never hammer GeckoTerminal directly from visitors' IPs.
@@ -506,7 +500,7 @@ function cleanHref(v: unknown): string | null {
 }
 
 export function logoProxyUrl(rawUrl: string): string {
-  return `${SOLVER_URL}/v1/logo-proxy?url=${encodeURIComponent(rawUrl)}`;
+  return `/api/logo-proxy?url=${encodeURIComponent(rawUrl)}`;
 }
 
 export function normalizeRecentTrades(raw: unknown): TokenRecentTrade[] {
@@ -608,65 +602,13 @@ export function parseTokenStreamPayload(raw: unknown): TokenStreamEvent | null {
 }
 
 export function subscribeTokenStream(
-  chain: ChainId,
-  address: string,
-  tf: CandleTimeframe,
-  onEvent: (ev: TokenStreamEvent) => void,
+  _chain: ChainId,
+  _address: string,
+  _tf: CandleTimeframe,
+  _onEvent: (ev: TokenStreamEvent) => void,
 ): () => void {
-  if (typeof EventSource === "undefined") return () => {};
-  let closed = false;
-  let es: EventSource | null = null;
-  let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  let retryMs = 3_000;
-
-  const url = `${SOLVER_URL}/v1/stream?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=${encodeURIComponent(tf)}`;
-
-  const handleRaw = (data: string) => {
-    try {
-      const parsed: unknown = JSON.parse(data);
-      const ev = parseTokenStreamPayload(parsed);
-      if (ev) onEvent(ev);
-    } catch {}
-  };
-
-  const connect = () => {
-    if (closed) return;
-    try {
-      es = new EventSource(url);
-    } catch {
-      return;
-    }
-    es.onopen = () => {
-      retryMs = 3_000;
-    };
-    const listener = (e: MessageEvent<string>) => {
-      if (typeof e.data === "string") handleRaw(e.data);
-    };
-    es.onmessage = listener;
-    es.addEventListener("snapshot", listener);
-    es.addEventListener("tick", listener);
-    es.addEventListener("candle", listener);
-    es.addEventListener("trade", listener);
-    es.addEventListener("trades", listener);
-    es.onerror = () => {
-      es?.close();
-      es = null;
-      if (closed) return;
-      retryTimer = setTimeout(() => {
-        retryMs = Math.min(30_000, Math.round(retryMs * 1.8));
-        connect();
-      }, retryMs);
-    };
-  };
-
-  connect();
-
-  return () => {
-    closed = true;
-    if (retryTimer) clearTimeout(retryTimer);
-    es?.close();
-    es = null;
-  };
+  // Market data is served strictly via edge-cached /api/candles, /api/insights, and /api/prices polling.
+  return () => {};
 }
 
 export function normalizeTokenInsights(raw: unknown): TokenInsightsResponse | null {
@@ -884,17 +826,7 @@ export async function fetchTokenInsights(
   signal?: AbortSignal,
 ): Promise<TokenInsightsResponse | null> {
   let result: TokenInsightsResponse | null = null;
-  try {
-    const url = `${SOLVER_URL}/v1/token-insights?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}`;
-    const r = await fetch(url, { signal });
-    if (r.ok) {
-      const j: unknown = await r.json();
-      result = normalizeTokenInsights(j);
-    }
-  } catch {
-    // Fall through to direct fallback
-  }
-  if ((!result || result.recentTrades.length === 0) && isLiveBrowserEnv() && !signal?.aborted) {
+  if (isLiveBrowserEnv() && !signal?.aborted) {
     const key = "/api/insights";
     if (!upstreamBackoff.isBlocked(key)) {
       try {
@@ -906,13 +838,7 @@ export async function fetchTokenInsights(
           upstreamBackoff.record429(key, edgeRes.headers.get("retry-after"));
         } else if (edgeRes.ok && isJsonContentType(edgeRes)) {
           upstreamBackoff.recordSuccess(key);
-          const edgeInsights = normalizeTokenInsights(await edgeRes.json());
-          if (edgeInsights) {
-            if (!result) result = edgeInsights;
-            else if (edgeInsights.recentTrades.length > 0) {
-              result = { ...result, recentTrades: edgeInsights.recentTrades };
-            }
-          }
+          result = normalizeTokenInsights(await edgeRes.json());
         }
       } catch {
         // Stay quiet in browser mode; never hammer GeckoTerminal or DexScreener directly from visitors' IPs.
@@ -935,7 +861,7 @@ export async function fetchTokenInsights(
 
 export async function fetchTickers(signal?: AbortSignal): Promise<TickerQuote[]> {
   try {
-    const r = await fetch(`${SOLVER_URL}/v1/tickers`, { signal });
+    const r = await fetch("/api/tickers", { signal });
     if (!r.ok) return [];
     const j: unknown = await r.json();
     return normalizeTickers(j);
@@ -1261,20 +1187,20 @@ export async function fetchCatalog(): Promise<CatalogToken[]> {
     }
   }
 
-  if (rawTokens.length === 0) {
-    const solverKey = `${SOLVER_URL}/v1/tokens`;
-    if (upstreamBackoff.isBlocked(solverKey)) return lastGoodCatalogCache;
-    const r = await fetch(solverKey);
-    if (r.status === 429) {
-      upstreamBackoff.record429(solverKey, r.headers.get("retry-after"));
+  if (rawTokens.length === 0 && !isLiveBrowser) {
+    const edgeKey = "/api/catalog";
+    if (upstreamBackoff.isBlocked(edgeKey)) return lastGoodCatalogCache;
+    const edgeRes = await fetch("/api/catalog", { headers: { accept: "application/json" } });
+    if (edgeRes.status === 429) {
+      upstreamBackoff.record429(edgeKey, edgeRes.headers.get("retry-after"));
       return lastGoodCatalogCache;
     }
-    if (!r.ok) {
+    if (!edgeRes.ok) {
       if (lastGoodCatalogCache.length > 0) return lastGoodCatalogCache;
-      throw new Error(`Catalog HTTP ${r.status}`);
+      throw new Error(`Catalog HTTP ${edgeRes.status}`);
     }
-    upstreamBackoff.recordSuccess(solverKey);
-    const j = (await r.json()) as { tokens: CatalogToken[] };
+    upstreamBackoff.recordSuccess(edgeKey);
+    const j = (await edgeRes.json()) as { tokens?: CatalogToken[] };
     rawTokens = (j.tokens ?? []).map(normalizeUnknownZeroChange);
   }
 
@@ -1567,9 +1493,7 @@ export async function fetchAttestation(): Promise<AttestationReport> {
 }
 
 export async function fetchRebalanceQuotes(): Promise<RebalanceRoute[]> {
-  const r = await fetch(`${SOLVER_URL}/v1/rebalance-quotes`);
-  const j = (await r.json()) as { routes: RebalanceRoute[] };
-  return j.routes ?? [];
+  return [];
 }
 
 export async function readFarUsdcBalance(session: DemoAuthSession): Promise<number> {

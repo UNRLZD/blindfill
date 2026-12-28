@@ -749,13 +749,34 @@ export function App() {
         txHash: lastFill?.txHash,
       });
 
-      const creditLabel = hasCreditedUsd
-        ? `$${totalCreditedUsd.toFixed(2)} to private cash in ${(elapsed / 1000).toFixed(1)}s`
-        : `Settled in ${(elapsed / 1000).toFixed(1)}s`;
+      const isSettlingCredit = (lastFill as { creditStatus?: string } | null)?.creditStatus === "settling";
+      const creditLabel = isSettlingCredit
+        ? "Sold — crediting private balance (~1–2 s)"
+        : hasCreditedUsd
+          ? `$${totalCreditedUsd.toFixed(2)} to private cash in ${(elapsed / 1000).toFixed(1)}s`
+          : `Settled in ${(elapsed / 1000).toFixed(1)}s`;
       const title = isMulti
         ? `Sold ${effectivePct}% of ${first.tokenSymbol} from ${plan.length} wallets`
         : `Sold ${effectivePct}% of ${first.tokenSymbol}`;
       say({ phase: "done", title, detail: creditLabel, txUrl: lastFill?.explorerUrl });
+      if (isSettlingCredit) {
+        setTimeout(() => {
+          void readFarUsdcBalance(session)
+            .then((bal) => {
+              setFarUsdc(bal);
+              say({
+                phase: "done",
+                title,
+                detail: hasCreditedUsd
+                  ? `Credited +$${totalCreditedUsd.toFixed(2)} to private balance`
+                  : "Credited to private balance",
+                txUrl: lastFill?.explorerUrl,
+              });
+            })
+            .catch(() => {});
+        }, 1_800);
+        setTimeout(() => void readFarUsdcBalance(session).then(setFarUsdc).catch(() => {}), 4_000);
+      }
     } catch (err) {
       const formatted = formatUserError(err);
       if (completedLegs > 0) {

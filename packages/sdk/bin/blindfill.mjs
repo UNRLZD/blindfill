@@ -1741,7 +1741,9 @@ async function main() {
 
     // Step 4: Token Selection, Live Quote & Local Payload Verification
     log(`[4/5] Fetching live ${opts.chain} token & verifying buy quote ($${opts.usd.toFixed(2)})`);
-    const catalog = await fetchJson(`${opts.solver}/v1/tokens`, { method: "GET" }, 15_000);
+    const isLocalSolver = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(opts.solver);
+    const catalogUrl = isLocalSolver ? `${opts.solver}/v1/tokens` : "https://confidential.unrealized.trade/api/catalog";
+    const catalog = await fetchJson(catalogUrl, { method: "GET" }, 15_000);
     const token = selectToken(Array.isArray(catalog.tokens) ? catalog.tokens : [], opts.chain);
 
     const requestedRaw = BigInt(Math.round(opts.usd * 1_000_000));

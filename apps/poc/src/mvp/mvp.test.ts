@@ -262,7 +262,7 @@ describe("UNRLZD Confidential Trenches MVP", () => {
   it("parses SSE stream payloads, enforces 4 sell presets, crops wordmark without '$', and builds logo proxy URL", () => {
     expect(SELL_PCT_PRESETS).toEqual([25, 50, 75, 100]);
     expect(LOGO.sx).toBe(44);
-    expect(logoProxyUrl("https://cdn.example.com/tok.png")).toContain("/v1/logo-proxy?url=");
+    expect(logoProxyUrl("https://cdn.example.com/tok.png")).toContain("/api/logo-proxy?url=");
 
     const ev = parseTokenStreamPayload({
       candle: { t: 1_750_000_000, o: 1.1, h: 1.3, l: 1.0, c: 1.25, v: 500 },

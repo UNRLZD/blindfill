@@ -140,7 +140,7 @@ describe("token images", () => {
       { ...token, chain: "base", icon: "https://example.org/missing.png" },
     ];
     const fetchMock = vi.fn(async (url: string) => {
-      if (url.endsWith("/v1/tokens")) return Response.json({ tokens });
+      if (url.endsWith("/api/catalog")) return Response.json({ tokens });
       if (url.endsWith("0xFFFF")) throw new Error("offline");
       return Response.json({ data: { image: icon } });
     });

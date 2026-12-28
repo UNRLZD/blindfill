@@ -328,35 +328,22 @@ async function enrichMissingMetadataForChain(
   });
 }
 
-function normalizeSolverToken(raw: CatalogRow): CatalogRow {
-  const ch24 = optNum(raw.change24hPct);
-  const ch5m = optNum(raw.change5mPct);
-  return {
-    ...raw,
-    icon: cleanIcon(raw.icon),
-    // Solver /v1/tokens returns 0 when change feed is absent (e.g. CAKE, ASTER, NENE); mark undefined pending enrichment.
-    change24hPct: ch24 === 0 ? undefined : ch24,
-    change5mPct: ch5m === 0 ? undefined : ch5m,
-  };
-}
-
 export async function onRequest(context: { readonly request: Request; readonly env?: GeckoEnv }): Promise<Response> {
   if (context.request.method.toUpperCase() !== "GET") {
     return jsonResponse({ error: "Method not allowed" }, "no-store", 405);
   }
 
-  const cacheKeyUrl = "https://confidential.unrealized.trade/api/catalog?v=3";
+  const cacheKeyUrl = "https://confidential.unrealized.trade/api/catalog?v=4";
   const cached = await readEdgeCache(cacheKeyUrl);
   if (cached) return cached;
 
   const [
-    solverResp, nearExtra,
+    nearExtra,
     sol1, sol2, sol3,
     base1, base2, base3,
     bsc1, bsc2, bsc3,
     rh1, rh2, rh3, rh4, rh5,
   ] = await Promise.all([
-    safeJson<{ tokens?: CatalogRow[] }>("https://solver.unrealized.trade/v1/tokens", 5_000, undefined, 30_000),
     fetchNearTrending(),
     fetchGeckoJson<GeckoPoolResp>("/networks/solana/trending_pools?include=base_token&page=1", context.env, 4_500, 120_000),
     fetchGeckoJson<GeckoPoolResp>("/networks/solana/pools?include=base_token&sort=h24_volume_usd_desc&page=1", context.env, 4_500, 120_000),
@@ -418,9 +405,6 @@ export async function onRequest(context: { readonly request: Request; readonly e
     }
   };
 
-  for (const t of solverResp?.tokens ?? []) {
-    if (t.chain in buckets) add(normalizeSolverToken(t), true);
-  }
   for (const t of nearExtra) add(t);
   for (const t of [...parseGecko("solana", sol1), ...parseGecko("solana", sol2), ...parseGecko("solana", sol3)]) add(t);
   for (const t of [...parseGecko("base", base1), ...parseGecko("base", base2), ...parseGecko("base", base3)]) add(t);
