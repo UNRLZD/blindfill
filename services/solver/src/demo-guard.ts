@@ -152,7 +152,7 @@ export class DemoGuard {
   }) {
     this.masterSecret = opts.masterSecret;
     this.maxBudgetUsd = opts.maxBudgetUsd ?? 10;
-    this.maxSwapUsd = opts.maxSwapUsd ?? 2;
+    this.maxSwapUsd = opts.maxSwapUsd ?? 5;
     this.maxSwapsPerHour = opts.maxSwapsPerHour ?? 30;
     for (let i = 0; i < opts.inviteCodes.length; i++) {
       const code = opts.inviteCodes[i]!;

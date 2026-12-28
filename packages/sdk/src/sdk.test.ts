@@ -3,6 +3,7 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { describe, expect, it } from "vitest";
 import {
   BlindFillClient,
+  ConfidentialIntentsRail,
   b58Decode,
   b58Encode,
   buildVersionedNonce,
@@ -249,5 +250,235 @@ describe("@unrlzd/blindfill SDK", () => {
     expect(report.allDerivedCount).toBe(10);
     expect(report.nonZeroWallets.some((w) => w.address === target && w.nativeBalanceRaw === "10000")).toBe(true);
     expect(bytesToHex(keccak_256(new Uint8Array([1])))).toHaveLength(64);
+  });
+
+  it("passes depositMemo verbatim on FLEX_INPUT deposits and supports split withdraw helpers", async () => {
+    const far = deriveFarAccount(TEST_ROOT);
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+
+      if (u.endsWith("/v0/tokens")) {
+        return new Response(JSON.stringify([{ assetId: "nep141:xlm.omft.near", symbol: "XLM", decimals: 7, blockchain: "stellar" }]), { status: 200 });
+      }
+      if (u.endsWith("/v0/quote")) {
+        const reqBody = body as { swapType?: string; depositType?: string; amount?: string };
+        if (reqBody.depositType === "ORIGIN_CHAIN") {
+          return new Response(
+            JSON.stringify({
+              quote: {
+                depositAddress: "GABCDE12345STELLARADDR",
+                depositMemo: "987654321",
+                timeEstimate: 45,
+                deadline: new Date(Date.now() + 1_800_000).toISOString(),
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            correlationId: "wcorr-1",
+            quote: {
+              depositAddress: "1click-withdraw-dep.near",
+              amountIn: reqBody.amount,
+              amountOut: "9950000",
+              minAmountOut: "9900000",
+              timeEstimate: 20,
+              deadline: new Date(Date.now() + 900_000).toISOString(),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/v0/generate-intent")) {
+        const payload = JSON.stringify({
+          signer_id: far.account.accountId,
+          verifying_contract: "intents.far",
+          deadline: new Date(Date.now() + 600_000).toISOString(),
+          nonce: "123456",
+          intents: [{ intent: "transfer", receiver_id: "1click-withdraw-dep.near", tokens: { "nep141:usdc": "10000000" } }],
+        });
+        return new Response(JSON.stringify({ intent: { standard: "raw_ed25519", payload } }), { status: 200 });
+      }
+      if (u.endsWith("/v0/submit-intent")) {
+        return new Response(JSON.stringify({ intentHash: "ih_withdraw_1" }), { status: 200 });
+      }
+      if (u.includes("/v0/status")) {
+        return new Response(
+          JSON.stringify({
+            status: "SUCCESS",
+            swapDetails: { intentHashes: ["ih_withdraw_1"], destinationChainTxHashes: [{ hash: "0xdest1" }] },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const rail = new ConfidentialIntentsRail({ baseUrl: "https://solver.local/v1/rail", fetchFn: mockFetch });
+    const tokens = await rail.getRailTokens();
+    expect(tokens).toHaveLength(1);
+    expect(tokens[0]!.symbol).toBe("XLM");
+
+    const dep = await rail.getDepositInstructions({
+      account: far.account,
+      originAsset: "nep141:xlm.omft.near",
+      destinationAsset: "nep141:usdc",
+      amount: "0",
+      swapType: "FLEX_INPUT",
+      refundType: "CONFIDENTIAL_INTENTS",
+    });
+    expect(dep.depositAddress).toBe("GABCDE12345STELLARADDR");
+    expect(dep.depositMemo).toBe("987654321");
+
+    const prepared = await rail.prepareWithdraw({
+      from: far.account,
+      originAsset: "nep141:usdc",
+      destinationAsset: "nep141:base-usdc",
+      amount: "10000000",
+      recipientAddress: "0x1111111111111111111111111111111111111111",
+    });
+    expect(prepared.depositAddress).toBe("1click-withdraw-dep.near");
+    const signed = far.signRawPayload(prepared.payload);
+    const sub = await rail.submitWithdraw(signed);
+    expect(sub.intentHash).toBe("ih_withdraw_1");
+    const st = await rail.getRailStatus(prepared.depositAddress);
+    expect(st.status).toBe("SUCCESS");
+    expect(st.destinationTxHashes).toEqual(["0xdest1"]);
+  });
+
+  it("rejects payTotal quotes exceeding requested payTotal and streams SSE fill events cleanly", async () => {
+    const encoder = new TextEncoder();
+    const mockFetch: typeof fetch = async (url) => {
+      const u = String(url);
+      if (u.endsWith("/v1/quote")) {
+        return new Response(
+          JSON.stringify({
+            quoteId: "q_over",
+            chain: "solana",
+            side: "buy",
+            tokenIn: "USDC",
+            tokenOut: "MINT",
+            solverFarId: "a".repeat(64),
+            solverChainAddress: "11111111111111111111111111111111",
+            payAsset: "USDC",
+            payAmount: "25000001",
+            payAmountUsd: 25.000001,
+            expectedOut: "1000",
+            minAmountOut: "950",
+            expectedOutUsd: 24.5,
+            solverSpreadBps: 150,
+            builderFeeBps: 0,
+            refundableOverhead: { nativeAmount: "0", nativeSymbol: "SOL", usdEstimate: 0.01, description: "ata" },
+            gasIncluded: true,
+            expiresAtMs: Date.now() + 15_000,
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/v1/fills/q1/events")) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ state: "INTENT_SUBMITTED", at: 1 })}\n\n`));
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ state: "BUY_BROADCAST", txHash: "0xabc", at: 2 })}\n\n`));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (u.endsWith("/v1/fills/q1")) {
+        return new Response(
+          JSON.stringify({ quoteId: "q1", state: "BUY_BROADCAST", events: [{ state: "BUY_BROADCAST", txHash: "0xabc", at: 2 }], updatedAtMs: 2 }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const client = new BlindFillClient({ solverUrl: "https://solver.local", betaToken: "btok", fetchFn: mockFetch });
+    await expect(
+      client.quote({ chain: "solana", side: "buy", tokenIn: "USDC", tokenOut: "MINT", payTotal: "25000000", slippageBps: 300 }),
+    ).rejects.toThrow(/exceeds requested payTotal/);
+
+    const events: string[] = [];
+    await client.subscribeFillEvents("q1", (ev) => events.push(ev.state));
+    expect(events).toEqual(["INTENT_SUBMITTED", "BUY_BROADCAST"]);
+    const snap = await client.getFillStatus("q1");
+    expect(snap.state).toBe("BUY_BROADCAST");
+  });
+
+  it("scans token-only zero-gas wallets across Solana, EVM, and NEAR via rpcProxyBaseUrl", async () => {
+    const solW = deriveFreshWallet(TEST_ROOT, "solana", 0).address;
+    const baseW = deriveFreshWallet(TEST_ROOT, "base", 1).address;
+    const nearW = deriveFreshWallet(TEST_ROOT, "near", 0).address;
+    const seenUrls: string[] = [];
+
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url);
+      seenUrls.push(u);
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: unknown };
+      if (u.endsWith("/solana") && body.method === "getParsedTokenAccountsByOwner") {
+        const [owner, filter] = body.params as [string, { programId?: string }];
+        if (owner === solW && filter?.programId === "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { value: [{ account: { data: { parsed: { info: { mint: "BONKMINT", tokenAmount: { amount: "555000" } } } } } }] },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [] } }), { status: 200 });
+      }
+      if (u.endsWith("/base") && body.method === "eth_call") {
+        const [callObj] = body.params as [{ to: string; data: string }];
+        if (callObj.data.toLowerCase().endsWith(baseW.slice(2).toLowerCase())) {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x00000000000000000000000000000000000000000000000000000000000f4240" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x0" }), { status: 200 });
+      }
+      if (u.endsWith("/near") && body.method === "query") {
+        const params = body.params as { request_type: string; method_name?: string; args_base64?: string };
+        if (params.request_type === "call_function" && params.method_name === "ft_balance_of") {
+          const decoded = JSON.parse(Buffer.from(params.args_base64 ?? "", "base64").toString("utf8")) as { account_id: string };
+          if (decoded.account_id === nearW) {
+            return new Response(
+              JSON.stringify({ jsonrpc: "2.0", id: 1, result: { result: [...Buffer.from(JSON.stringify("77777"))] } }),
+              { status: 200 },
+            );
+          }
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { amount: "0" } }), { status: 200 });
+      }
+      if (body.method === "getBalance") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: 0 } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x0" }), { status: 200 });
+    };
+
+    const report = await scanDerivedWallets(TEST_ROOT, {
+      maxIndex: 2,
+      chains: ["solana", "base", "near"],
+      rpcProxyBaseUrl: "https://solver.local/v1/rpc-proxy",
+      headers: { "x-beta-token": "btok" },
+      knownTokens: {
+        base: ["0x0000000000000000000000000000000000001234"],
+        near: ["token.rhealab.near"],
+      },
+      fetchFn: mockFetch,
+    });
+
+    expect(seenUrls.every((u) => u.startsWith("https://solver.local/v1/rpc-proxy/"))).toBe(true);
+    expect(report.nonZeroWallets.find((w) => w.chain === "solana" && w.address === solW)?.tokenBalances).toEqual([
+      { tokenAddress: "BONKMINT", balanceRaw: "555000" },
+    ]);
+    expect(report.nonZeroWallets.find((w) => w.chain === "base" && w.address === baseW)?.tokenBalances).toEqual([
+      { tokenAddress: "0x0000000000000000000000000000000000001234", balanceRaw: "1000000" },
+    ]);
+    expect(report.nonZeroWallets.find((w) => w.chain === "near" && w.address === nearW)?.tokenBalances).toEqual([
+      { tokenAddress: "token.rhealab.near", balanceRaw: "77777" },
+    ]);
   });
 });

@@ -132,6 +132,18 @@ export interface KolTelemetrySnapshot {
   readonly accruedShareUsd: number;
 }
 
+export interface KolInviteWeekBucket {
+  readonly startIso: string;
+  readonly feesCents: number;
+  readonly earnedCents: number;
+}
+
+export interface KolInviteEarningsSnapshot {
+  readonly weeks: readonly KolInviteWeekBucket[];
+  readonly paidCents: number;
+  readonly nextPayoutCents: number;
+}
+
 export interface BuilderTelemetrySnapshot {
   readonly fillCount: number;
   readonly volumeUsd: number;
@@ -168,6 +180,16 @@ interface KolAccumulator {
   fillCount: number;
   volumeMicroUsdc: bigint;
   accruedShareMicroUsdc: bigint;
+}
+
+interface KolWeekAccumulator {
+  feesMicroUsdc: bigint;
+  shareMicroUsdc: bigint;
+}
+
+interface KolDailyAccumulator {
+  dayIso: string;
+  shareMicroUsdc: bigint;
 }
 
 interface BuilderAccumulator {
@@ -221,6 +243,23 @@ interface PersistedFeeLedgerState {
       accruedShareMicroUsdc: string;
     }
   >;
+  kolWeekly?: Record<
+    string,
+    Record<
+      string,
+      {
+        feesMicroUsdc: string;
+        shareMicroUsdc: string;
+      }
+    >
+  >;
+  kolDaily?: Record<
+    string,
+    {
+      dayIso: string;
+      shareMicroUsdc: string;
+    }
+  >;
   byBuilder: Record<
     string,
     {
@@ -256,6 +295,22 @@ function usdToMicroUsdc(usd: number): bigint {
 
 function microUsdcToUsd(micro: bigint): number {
   return Number(micro) / MICRO_USDC_SCALE;
+}
+
+function microUsdcToCents(micro: bigint): number {
+  return Number(roundDivBigInt(micro, 10_000n));
+}
+
+function utcDayIso(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function utcMondayIso(ms: number): string {
+  const d = new Date(ms);
+  const utcDay = d.getUTCDay(); // 0=Sun..6=Sat
+  const offsetDays = (utcDay + 6) % 7; // 0 for Mon .. 6 for Sun
+  const mondayMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - offsetDays);
+  return new Date(mondayMs).toISOString().slice(0, 10);
 }
 
 function roundDivBigInt(numerator: bigint, denominator: bigint): bigint {
@@ -581,6 +636,8 @@ export class FeeLedger {
   private readonly cumulative: MicroTotals = createEmptyTotals();
   private readonly byChain = new Map<ChainId, ChainAccumulator>();
   private readonly byKol = new Map<string, KolAccumulator>();
+  private readonly kolWeekly = new Map<string, Map<string, KolWeekAccumulator>>();
+  private readonly kolDaily = new Map<string, KolDailyAccumulator>();
   private readonly byBuilder = new Map<string, BuilderAccumulator>();
   private recentFills: RecentFillEntry[] = [];
 
@@ -650,6 +707,33 @@ export class FeeLedger {
       }
     }
 
+    if (saved.kolWeekly && typeof saved.kolWeekly === "object") {
+      for (const [kolId, weeksObj] of Object.entries(saved.kolWeekly)) {
+        const cleanKol = kolId.trim();
+        if (!cleanKol || !weeksObj || typeof weeksObj !== "object") continue;
+        const weekMap = new Map<string, KolWeekAccumulator>();
+        for (const [weekIso, rec] of Object.entries(weeksObj)) {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(weekIso) || !rec || typeof rec !== "object") continue;
+          weekMap.set(weekIso, {
+            feesMicroUsdc: parseNonNegBigInt(rec.feesMicroUsdc),
+            shareMicroUsdc: parseNonNegBigInt(rec.shareMicroUsdc),
+          });
+        }
+        if (weekMap.size > 0) this.kolWeekly.set(cleanKol, weekMap);
+      }
+    }
+
+    if (saved.kolDaily && typeof saved.kolDaily === "object") {
+      for (const [kolId, rec] of Object.entries(saved.kolDaily)) {
+        const cleanKol = kolId.trim();
+        if (!cleanKol || !rec || typeof rec !== "object" || typeof rec.dayIso !== "string") continue;
+        this.kolDaily.set(cleanKol, {
+          dayIso: rec.dayIso,
+          shareMicroUsdc: parseNonNegBigInt(rec.shareMicroUsdc),
+        });
+      }
+    }
+
     if (saved.byBuilder && typeof saved.byBuilder === "object") {
       for (const [builderCode, row] of Object.entries(saved.byBuilder)) {
         const cleanBuilder = builderCode.trim();
@@ -713,6 +797,26 @@ export class FeeLedger {
       };
     }
 
+    const kolWeeklyObj: NonNullable<PersistedFeeLedgerState["kolWeekly"]> = {};
+    for (const [kolId, weekMap] of this.kolWeekly.entries()) {
+      const inner: Record<string, { feesMicroUsdc: string; shareMicroUsdc: string }> = {};
+      for (const [weekIso, acc] of weekMap.entries()) {
+        inner[weekIso] = {
+          feesMicroUsdc: acc.feesMicroUsdc.toString(),
+          shareMicroUsdc: acc.shareMicroUsdc.toString(),
+        };
+      }
+      kolWeeklyObj[kolId] = inner;
+    }
+
+    const kolDailyObj: NonNullable<PersistedFeeLedgerState["kolDaily"]> = {};
+    for (const [kolId, rec] of this.kolDaily.entries()) {
+      kolDailyObj[kolId] = {
+        dayIso: rec.dayIso,
+        shareMicroUsdc: rec.shareMicroUsdc.toString(),
+      };
+    }
+
     const byBuilderObj: PersistedFeeLedgerState["byBuilder"] = {};
     for (const [builderCode, acc] of this.byBuilder.entries()) {
       byBuilderObj[builderCode] = {
@@ -737,6 +841,8 @@ export class FeeLedger {
       },
       byChain: byChainObj,
       byKol: byKolObj,
+      kolWeekly: kolWeeklyObj,
+      kolDaily: kolDailyObj,
       byBuilder: byBuilderObj,
       recentFills: this.recentFills.map((entry) => ({
         fillHash: entry.fillHash,
@@ -827,6 +933,32 @@ export class FeeLedger {
       kolAcc.volumeMicroUsdc += volumeMicroUsdc;
       kolAcc.accruedShareMicroUsdc += kolShareMicroUsdc;
       this.byKol.set(cleanKol, kolAcc);
+
+      const weekIso = utcMondayIso(nowMs);
+      let weekMap = this.kolWeekly.get(cleanKol);
+      if (!weekMap) {
+        weekMap = new Map<string, KolWeekAccumulator>();
+        this.kolWeekly.set(cleanKol, weekMap);
+      }
+      const wAcc = weekMap.get(weekIso) ?? { feesMicroUsdc: 0n, shareMicroUsdc: 0n };
+      wAcc.feesMicroUsdc += totalFeeMicroUsdc;
+      wAcc.shareMicroUsdc += kolShareMicroUsdc;
+      weekMap.set(weekIso, wAcc);
+      if (weekMap.size > 26) {
+        const sortedWeeks = [...weekMap.keys()].sort();
+        while (sortedWeeks.length > 26) {
+          const oldest = sortedWeeks.shift();
+          if (oldest) weekMap.delete(oldest);
+        }
+      }
+
+      const dayIso = utcDayIso(nowMs);
+      const prevDaily = this.kolDaily.get(cleanKol);
+      if (prevDaily && prevDaily.dayIso === dayIso) {
+        prevDaily.shareMicroUsdc += kolShareMicroUsdc;
+      } else {
+        this.kolDaily.set(cleanKol, { dayIso, shareMicroUsdc: kolShareMicroUsdc });
+      }
     }
 
     const cleanBuilder = input.builderCode?.trim() || undefined;
@@ -933,6 +1065,40 @@ export class FeeLedger {
       byChain,
       byKol,
       byBuilder,
+    };
+  }
+
+  /**
+   * Returns 24 Monday-aligned UTC weeks of referral/KOL earnings + cumulative paid vs today's accrued payout.
+   */
+  getKolInviteEarnings(kolId: string, nowMs = this.now()): KolInviteEarningsSnapshot {
+    const cleanKol = kolId.trim();
+    const weekMap = cleanKol ? this.kolWeekly.get(cleanKol) : undefined;
+    const totalAcc = cleanKol ? this.byKol.get(cleanKol) : undefined;
+    const daily = cleanKol ? this.kolDaily.get(cleanKol) : undefined;
+    const todayIso = utcDayIso(nowMs);
+
+    const currentMondayIso = utcMondayIso(nowMs);
+    const currentMondayMs = Date.parse(`${currentMondayIso}T00:00:00.000Z`);
+    const WEEK_MS = 7 * ONE_DAY_MS;
+    const weeks: KolInviteWeekBucket[] = [];
+    for (let i = 23; i >= 0; i--) {
+      const startIso = new Date(currentMondayMs - i * WEEK_MS).toISOString().slice(0, 10);
+      const rec = weekMap?.get(startIso);
+      weeks.push({
+        startIso,
+        feesCents: rec ? microUsdcToCents(rec.feesMicroUsdc) : 0,
+        earnedCents: rec ? microUsdcToCents(rec.shareMicroUsdc) : 0,
+      });
+    }
+
+    const totalShareMicro = totalAcc?.accruedShareMicroUsdc ?? 0n;
+    const todayShareMicro = daily && daily.dayIso === todayIso ? daily.shareMicroUsdc : 0n;
+    const paidMicro = totalShareMicro > todayShareMicro ? totalShareMicro - todayShareMicro : 0n;
+    return {
+      weeks,
+      paidCents: microUsdcToCents(paidMicro),
+      nextPayoutCents: microUsdcToCents(todayShareMicro),
     };
   }
 }

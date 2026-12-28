@@ -4,6 +4,8 @@ import {
   type AttestationReport,
   type BuilderConfig,
   type ChainId,
+  type FillEvent,
+  type FillStatusSnapshot,
   type SolverFillRequest,
   type SolverFillResponse,
   type SolverQuoteRequest,
@@ -179,6 +181,9 @@ export class BlindFillClient implements BlindFillSolverTransport {
     if (BigInt(q.minAmountOut) > BigInt(q.expectedOut)) {
       throw new Error("Solver quote minAmountOut exceeds expectedOut");
     }
+    if (req.payTotal && /^[1-9]\d*$/.test(req.payTotal) && BigInt(q.payAmount) > BigInt(req.payTotal)) {
+      throw new Error(`Solver quote payAmount ${q.payAmount} exceeds requested payTotal ${req.payTotal}`);
+    }
     if (att) {
       if (q.solverFarId !== att.solverFarId || q.solverChainAddress !== att.chainAddresses[req.chain]) {
         throw new Error("Solver quote identity does not match attested TEE report");
@@ -237,5 +242,80 @@ export class BlindFillClient implements BlindFillSolverTransport {
       throw new Error("Solver submitSell address does not match attested TEE report");
     }
     return res;
+  }
+
+  private authHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (this.demoToken) headers["x-demo-token"] = this.demoToken;
+    if (this.betaToken) headers["x-beta-token"] = this.betaToken;
+    return headers;
+  }
+
+  async getFillStatus(quoteId: string): Promise<FillStatusSnapshot> {
+    const r = await this.fetchFn(`${this.solverUrl}/v1/fills/${encodeURIComponent(quoteId)}`, {
+      method: "GET",
+      headers: this.authHeaders(),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await r.text();
+    let j: FillStatusSnapshot & { error?: string; code?: string; stage?: string };
+    try {
+      j = JSON.parse(text) as FillStatusSnapshot & { error?: string; code?: string; stage?: string };
+    } catch {
+      throw new SolverApiError(`Solver /v1/fills HTTP ${r.status}: ${text.slice(0, 200)}`, { status: r.status });
+    }
+    if (!r.ok) {
+      throw new SolverApiError(j.error ?? `Solver /v1/fills failed (${r.status})`, {
+        status: r.status,
+        code: typeof j.code === "string" ? j.code : undefined,
+        stage: typeof j.stage === "string" ? j.stage : undefined,
+      });
+    }
+    return j;
+  }
+
+  async subscribeFillEvents(
+    quoteId: string,
+    onEvent: (ev: FillEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const r = await this.fetchFn(`${this.solverUrl}/v1/fills/${encodeURIComponent(quoteId)}/events`, {
+      method: "GET",
+      headers: { ...this.authHeaders(), accept: "text/event-stream" },
+      signal,
+    });
+    if (!r.ok) {
+      const text = await r.text().catch(() => "");
+      throw new SolverApiError(text.slice(0, 200) || `Fill SSE failed (${r.status})`, { status: r.status });
+    }
+    if (!r.body) return;
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sepIdx = buffer.indexOf("\n\n");
+        while (sepIdx >= 0) {
+          const chunk = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          for (const line of chunk.split("\n")) {
+            if (!line.startsWith("data:")) continue;
+            const payload = line.slice(5).trim();
+            if (!payload) continue;
+            try {
+              onEvent(JSON.parse(payload) as FillEvent);
+            } catch {
+              // Ignore malformed heartbeat/comment lines
+            }
+          }
+          sepIdx = buffer.indexOf("\n\n");
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
 }

@@ -13,6 +13,8 @@ import {
   type AttestationReport,
   type ChainId,
   type FeeBreakdownSummary,
+  type FillEvent,
+  type FillStatusSnapshot,
   type SignedFarIntent,
   type SolverFillRequest,
   type SolverFillResponse,
@@ -222,7 +224,11 @@ export interface SolverDependencies {
     markBroadcastUncertain?: (id: string, txHash?: string) => void;
     clearObligation?: (id: string) => void;
   };
-  readonly demoFaucetTransport?: OneClickFarTransport;
+  readonly demoFaucetTransport?: Pick<
+    OneClickFarTransport,
+    "getSolverFarId" | "getSolverPrivateUsdcBalance" | "creditUserPrivateBalance"
+  > &
+    Partial<Pick<OneClickFarTransport, "createAdminDepositQuote" | "getDepositStatus">>;
   readonly ledger: FloatLedger;
   readonly feeLedger?: FeeLedger;
   readonly demoGuard: DemoGuard;
@@ -365,12 +371,81 @@ type RailDepositOwner = { readonly kind: "solver" } | { readonly kind: "beta"; r
 const MAX_ALLOWED_RAIL_DEPOSITS = 10_000;
 const BETA_CHALLENGE_RATE_LIMIT_MAX = 20;
 const BETA_CHALLENGE_RATE_WINDOW_MS = 10 * 60_000;
+const CHECK_CODE_MISS_LIMIT = 5;
+const CHECK_CODE_MISS_WINDOW_MS = 30_000;
+const RPC_BROADCAST_RATE_LIMIT_MAX = 20;
+const RPC_BROADCAST_RATE_WINDOW_MS = 60_000;
+const FILL_TRACKER_TTL_MS = 15 * 60_000;
+const FILL_TRACKER_MAX_ENTRIES = 2_000;
+const RAIL_TOKENS_CACHE_TTL_MS = 5 * 60_000;
+
+interface TrackedFillRecord {
+  readonly quoteId: string;
+  readonly farAccountId: string;
+  readonly events: FillEvent[];
+  fill?: SolverFillResponse;
+  updatedAtMs: number;
+  readonly subscribers: Set<(ev: FillEvent) => void>;
+}
+
+const TERMINAL_FILL_STATES = new Set<FillEvent["state"]>(["FILLED", "REFUNDED", "UNCERTAIN"]);
+
+const RPC_READ_METHODS_BY_CHAIN: Readonly<Record<ChainId, ReadonlySet<string>>> = {
+  solana: new Set([
+    "getBalance",
+    "getAccountInfo",
+    "getTokenAccountsByOwner",
+    "getParsedTokenAccountsByOwner",
+    "getTokenAccountBalance",
+    "getLatestBlockhash",
+  ]),
+  near: new Set(["query", "tx"]),
+  base: new Set([
+    "eth_getBalance",
+    "eth_call",
+    "eth_gasPrice",
+    "eth_estimateGas",
+    "eth_getTransactionCount",
+    "eth_feeHistory",
+    "eth_getTransactionReceipt",
+  ]),
+  bnb: new Set([
+    "eth_getBalance",
+    "eth_call",
+    "eth_gasPrice",
+    "eth_estimateGas",
+    "eth_getTransactionCount",
+    "eth_feeHistory",
+    "eth_getTransactionReceipt",
+  ]),
+  robinhood: new Set([
+    "eth_getBalance",
+    "eth_call",
+    "eth_gasPrice",
+    "eth_estimateGas",
+    "eth_getTransactionCount",
+    "eth_feeHistory",
+    "eth_getTransactionReceipt",
+  ]),
+};
+
+const RPC_BROADCAST_METHODS_BY_CHAIN: Readonly<Record<ChainId, ReadonlySet<string>>> = {
+  solana: new Set(["sendTransaction"]),
+  near: new Set(["broadcast_tx_commit", "broadcast_tx_async"]),
+  base: new Set(["eth_sendRawTransaction"]),
+  bnb: new Set(["eth_sendRawTransaction"]),
+  robinhood: new Set(["eth_sendRawTransaction"]),
+};
 
 export function createSolverServer(deps: SolverDependencies): { server: Server; refreshFloats: () => Promise<void> } {
   const buyQuotes = new Map<string, StoredBuyQuote>();
   const sellQuotes = new Map<string, StoredSellQuote>();
+  const fillTracker = new Map<string, TrackedFillRecord>();
   const allowedRailDeposits = new Map<string, RailDepositOwner>();
   const betaChallengeHitsByIp = new Map<string, number[]>();
+  const checkCodeMissesByIp = new Map<string, number[]>();
+  const rpcBroadcastHitsBySession = new Map<string, number[]>();
+  let railTokensCache: { readonly text: string; readonly fetchedAtMs: number } | null = null;
   const activeStreams = new Set<() => void>();
   const activeStreamsByIp = new Map<string, number>();
   const chainMutex = deps.chainMutex ?? new AsyncKeyedMutex();
@@ -391,11 +466,16 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
     }
   }
 
-  function checkBetaChallengeRateLimit(req: IncomingMessage): boolean {
-    const ip =
+  function clientIpOf(req: IncomingMessage): string {
+    return (
       (typeof req.headers["x-forwarded-for"] === "string" ? req.headers["x-forwarded-for"].split(",")[0]?.trim() : undefined) ||
       req.socket.remoteAddress ||
-      "unknown";
+      "unknown"
+    );
+  }
+
+  function checkBetaChallengeRateLimit(req: IncomingMessage): boolean {
+    const ip = clientIpOf(req);
     const nowMs = Date.now();
     const recent = (betaChallengeHitsByIp.get(ip) ?? []).filter((t) => nowMs - t < BETA_CHALLENGE_RATE_WINDOW_MS);
     if (recent.length >= BETA_CHALLENGE_RATE_LIMIT_MAX) {
@@ -410,6 +490,109 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       }
     }
     return true;
+  }
+
+  function getCheckCodeRateLimitRetrySec(req: IncomingMessage, nowMs = Date.now()): number {
+    const ip = clientIpOf(req);
+    const recent = (checkCodeMissesByIp.get(ip) ?? []).filter((t) => nowMs - t < CHECK_CODE_MISS_WINDOW_MS);
+    checkCodeMissesByIp.set(ip, recent);
+    if (recent.length < CHECK_CODE_MISS_LIMIT) return 0;
+    const oldest = recent[0]!;
+    return Math.max(1, Math.ceil((oldest + CHECK_CODE_MISS_WINDOW_MS - nowMs) / 1_000));
+  }
+
+  function recordCheckCodeMiss(req: IncomingMessage, nowMs = Date.now()): void {
+    const ip = clientIpOf(req);
+    const recent = (checkCodeMissesByIp.get(ip) ?? []).filter((t) => nowMs - t < CHECK_CODE_MISS_WINDOW_MS);
+    recent.push(nowMs);
+    checkCodeMissesByIp.set(ip, recent);
+    if (checkCodeMissesByIp.size > 2_000) {
+      for (const [k, v] of checkCodeMissesByIp.entries()) {
+        if (!v.some((t) => nowMs - t < CHECK_CODE_MISS_WINDOW_MS)) checkCodeMissesByIp.delete(k);
+      }
+    }
+  }
+
+  function checkRpcBroadcastRateLimit(sessionKey: string, nowMs = Date.now()): boolean {
+    const recent = (rpcBroadcastHitsBySession.get(sessionKey) ?? []).filter(
+      (t) => nowMs - t < RPC_BROADCAST_RATE_WINDOW_MS,
+    );
+    if (recent.length >= RPC_BROADCAST_RATE_LIMIT_MAX) {
+      rpcBroadcastHitsBySession.set(sessionKey, recent);
+      return false;
+    }
+    recent.push(nowMs);
+    rpcBroadcastHitsBySession.set(sessionKey, recent);
+    if (rpcBroadcastHitsBySession.size > 2_000) {
+      for (const [k, v] of rpcBroadcastHitsBySession.entries()) {
+        if (!v.some((t) => nowMs - t < RPC_BROADCAST_RATE_WINDOW_MS)) rpcBroadcastHitsBySession.delete(k);
+      }
+    }
+    return true;
+  }
+
+  function pruneFillTracker(nowMs = Date.now()): void {
+    for (const [qid, rec] of fillTracker.entries()) {
+      if (rec.subscribers.size === 0 && nowMs - rec.updatedAtMs > FILL_TRACKER_TTL_MS) {
+        fillTracker.delete(qid);
+      }
+    }
+    while (fillTracker.size > FILL_TRACKER_MAX_ENTRIES) {
+      const oldest = fillTracker.keys().next().value;
+      if (oldest === undefined) break;
+      fillTracker.delete(oldest);
+    }
+  }
+
+  function registerTrackedFill(quoteId: string, farAccountId?: string): void {
+    if (!farAccountId) return;
+    const nowMs = Date.now();
+    pruneFillTracker(nowMs);
+    if (!fillTracker.has(quoteId)) {
+      fillTracker.set(quoteId, {
+        quoteId,
+        farAccountId: farAccountId.trim().toLowerCase(),
+        events: [],
+        updatedAtMs: nowMs,
+        subscribers: new Set(),
+      });
+    }
+  }
+
+  function emitFillEvent(quoteId: string, ev: FillEvent, farAccountId?: string): void {
+    let rec = fillTracker.get(quoteId);
+    if (!rec) {
+      if (!farAccountId) return;
+      rec = {
+        quoteId,
+        farAccountId: farAccountId.trim().toLowerCase(),
+        events: [],
+        updatedAtMs: Date.now(),
+        subscribers: new Set(),
+      };
+      fillTracker.set(quoteId, rec);
+    }
+    rec.events.push(ev);
+    if (ev.state === "FILLED") rec.fill = ev.fill;
+    rec.updatedAtMs = Date.now();
+    for (const fn of [...rec.subscribers]) {
+      try {
+        fn(ev);
+      } catch {
+        // Ignore individual listener write failures
+      }
+    }
+  }
+
+  function toFillStatusSnapshot(rec: TrackedFillRecord): FillStatusSnapshot {
+    const last = rec.events[rec.events.length - 1];
+    return {
+      quoteId: rec.quoteId,
+      state: last?.state ?? "INTENT_SUBMITTED",
+      events: rec.events,
+      ...(rec.fill ? { fill: rec.fill } : {}),
+      updatedAtMs: rec.updatedAtMs,
+    };
   }
 
   function registerRailDeposit(depositAddress: string, owner: RailDepositOwner): void {
@@ -820,7 +1003,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             : "existing-session";
         if (deps.demoFaucetTransport && demoGuard.tryBeginFunding(session.inviteId, session.farAccountId)) {
           let ok = false;
-          const targetUsd = Math.min(session.budgetCapUsd, deps.demoInitialFundUsd ?? 4);
+          const targetUsd = Math.min(session.budgetCapUsd, deps.demoInitialFundUsd ?? 10);
           const units = BigInt(Math.round(targetUsd * 1_000_000));
           try {
             const avail = await deps.demoFaucetTransport.getSolverPrivateUsdcBalance(config.farUsdcAssetId);
@@ -848,6 +1031,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             budgetCapUsd: cur.budgetCapUsd,
             maxSwapUsd: cur.maxSwapUsd,
             remainingUsd: cur.remainingUsd,
+            fundedInitialUsd: cur.fundedInitialUsd,
             fundedNote: fundedMsg,
           },
           cors,
@@ -882,6 +1066,155 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         const body = await readBody<{ challengeId?: string; signature?: string }>(req);
         const session = deps.betaAuth.verifyChallenge(body.challengeId ?? "", body.signature ?? "");
         sendJson(res, 200, session, cors);
+        return;
+      }
+
+      if (req.method === "POST" && path === "/v1/beta/check-code") {
+        if (!deps.betaAuth) {
+          sendJson(res, 503, { error: "Private beta auth is not configured on this solver" }, cors);
+          return;
+        }
+        const retryAfterSec = getCheckCodeRateLimitRetrySec(req);
+        if (retryAfterSec > 0) {
+          sendJson(res, 429, { error: "Too many invalid invite attempts", retryAfterSec }, cors);
+          return;
+        }
+        const body = await readBody<{ code?: string }>(req);
+        const status = deps.betaAuth.checkInviteCodeStatus(body.code ?? "");
+        if (status === "wrong") {
+          recordCheckCodeMiss(req);
+        }
+        sendJson(res, 200, { status }, cors);
+        return;
+      }
+
+      if (req.method === "GET" && path === "/v1/beta/me/invites") {
+        if (!deps.betaAuth) {
+          sendJson(res, 503, { error: "Private beta auth is not configured on this solver" }, cors);
+          return;
+        }
+        const { betaSession, invalidBetaToken } = resolveSession(req);
+        if (invalidBetaToken || !betaSession) {
+          sendJson(res, 401, { error: "Invalid or expired beta session" }, cors);
+          return;
+        }
+        const profile = deps.betaAuth.getUserInviteProfile(betaSession.farAccountId);
+        const earnings = deps.feeLedger?.getKolInviteEarnings(betaSession.farAccountId) ?? {
+          weeks: [],
+          paidCents: 0,
+          nextPayoutCents: 0,
+        };
+        sendJson(
+          res,
+          200,
+          {
+            autoCode: profile.autoCode,
+            link: profile.link,
+            linkAtMs: profile.linkAtMs,
+            oldLinks: profile.oldLinks,
+            friendsCount: profile.friendsCount,
+            canRenameAtMs: profile.canRenameAtMs,
+            weeks: earnings.weeks,
+            paidCents: earnings.paidCents,
+            nextPayoutCents: earnings.nextPayoutCents,
+          },
+          cors,
+        );
+        return;
+      }
+
+      if (req.method === "POST" && path === "/v1/beta/me/invite-code") {
+        if (!deps.betaAuth) {
+          sendJson(res, 503, { error: "Private beta auth is not configured on this solver" }, cors);
+          return;
+        }
+        const { betaSession, invalidBetaToken } = resolveSession(req);
+        if (invalidBetaToken || !betaSession) {
+          sendJson(res, 401, { error: "Invalid or expired beta session" }, cors);
+          return;
+        }
+        const body = await readBody<{ code?: string }>(req);
+        const updated = deps.betaAuth.setUserCustomInviteCode(betaSession.farAccountId, body.code ?? "");
+        sendJson(res, 200, updated, cors);
+        return;
+      }
+
+      // Live fill progress SSE + reload-recovery JSON snapshot (strictly owner-scoped)
+      if (req.method === "GET" && path.startsWith("/v1/fills/")) {
+        const { betaSession, demoSession: sess, invalidBetaToken } = resolveSession(req);
+        if (invalidBetaToken || (!betaSession && !sess)) {
+          sendJson(res, 401, { error: "Valid demo or beta session required" }, cors);
+          return;
+        }
+        const callerFarId = (betaSession?.farAccountId ?? sess!.farAccountId).trim().toLowerCase();
+        const rest = path.slice("/v1/fills/".length);
+        const isEventsStream = rest.endsWith("/events");
+        const quoteId = decodeURIComponent(isEventsStream ? rest.slice(0, -"/events".length) : rest).trim();
+        if (!quoteId || quoteId.includes("/")) {
+          sendJson(res, 404, { error: "Fill not found" }, cors);
+          return;
+        }
+        const record = fillTracker.get(quoteId);
+        if (!record) {
+          sendJson(res, 404, { error: "Unknown or expired fill" }, cors);
+          return;
+        }
+        if (record.farAccountId !== callerFarId) {
+          sendJson(res, 403, { error: "Forbidden: fill belongs to another account" }, cors);
+          return;
+        }
+
+        if (!isEventsStream) {
+          sendJson(res, 200, toFillStatusSnapshot(record), cors);
+          return;
+        }
+
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+          ...(cors ? { "access-control-allow-origin": cors, vary: "Origin" } : {}),
+        });
+        let closed = false;
+        let pingTimer: ReturnType<typeof setInterval> | null = null;
+        let listener: ((ev: FillEvent) => void) | null = null;
+        const cleanup = () => {
+          if (closed) return;
+          closed = true;
+          if (pingTimer) clearInterval(pingTimer);
+          if (listener) record.subscribers.delete(listener);
+          activeStreams.delete(cleanup);
+          try {
+            res.end();
+          } catch {}
+        };
+        activeStreams.add(cleanup);
+        req.on("close", cleanup);
+        res.on("close", cleanup);
+
+        // Replay prior events first
+        let sawTerminal = false;
+        for (const ev of record.events) {
+          res.write(`data: ${JSON.stringify(ev)}\n\n`);
+          if (TERMINAL_FILL_STATES.has(ev.state)) sawTerminal = true;
+        }
+        if (sawTerminal) {
+          cleanup();
+          return;
+        }
+
+        listener = (ev: FillEvent) => {
+          if (closed) return;
+          res.write(`data: ${JSON.stringify(ev)}\n\n`);
+          if (TERMINAL_FILL_STATES.has(ev.state)) {
+            cleanup();
+          }
+        };
+        record.subscribers.add(listener);
+        pingTimer = setInterval(() => {
+          if (!closed) res.write(": ping\n\n");
+        }, 20_000);
         return;
       }
 
@@ -1265,10 +1598,11 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           sendJson(res, 400, { error: "Valid depositAddress is required" }, cors);
           return;
         }
+        const faucetGetStatus = deps.demoFaucetTransport?.getDepositStatus;
         const getStatus = deps.settlement.getDepositStatus
           ? (addr: string) => deps.settlement.getDepositStatus!(addr)
-          : deps.demoFaucetTransport?.getDepositStatus
-            ? (addr: string) => deps.demoFaucetTransport!.getDepositStatus(addr)
+          : faucetGetStatus
+            ? (addr: string) => faucetGetStatus.call(deps.demoFaucetTransport, addr)
             : null;
         if (!getStatus) {
           sendJson(res, 400, { error: "Deposit status is unavailable on this transport" }, cors);
@@ -1310,7 +1644,37 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
       // 1Click proxy keeping ONECLICK_API_KEY strictly server-side, locked in Demo Mode,
       // and strictly session-scoped to self-funded deposits/withdrawals in Private Beta Mode.
       if (path.startsWith("/v1/rail/")) {
-        const ocPath = path.replace(/^\/v1\/rail/, "");
+        const rawOcPath = path.replace(/^\/v1\/rail/, "");
+        const ocPath = rawOcPath === "/tokens" ? "/v0/tokens" : rawOcPath;
+        if (req.method === "GET" && ocPath === "/v0/tokens") {
+          const nowMs = Date.now();
+          if (railTokensCache && nowMs - railTokensCache.fetchedAtMs < RAIL_TOKENS_CACHE_TTL_MS) {
+            res.writeHead(200, {
+              "content-type": "application/json",
+              "cache-control": "public, max-age=300",
+              ...(cors ? { "access-control-allow-origin": cors, vary: "Origin" } : {}),
+            });
+            res.end(railTokensCache.text);
+            return;
+          }
+          const hdrs: Record<string, string> = { accept: "application/json" };
+          if (deps.oneClickApiKey) hdrs.authorization = `Bearer ${deps.oneClickApiKey}`;
+          const r = await fetch("https://1click.chaindefuser.com/v0/tokens", {
+            method: "GET",
+            headers: hdrs,
+            signal: AbortSignal.timeout(15_000),
+          });
+          const text = await r.text();
+          if (r.ok) {
+            railTokensCache = { text, fetchedAtMs: nowMs };
+          }
+          res.writeHead(r.status, {
+            "content-type": "application/json",
+            ...(cors ? { "access-control-allow-origin": cors, vary: "Origin" } : {}),
+          });
+          res.end(text);
+          return;
+        }
         const allowed = ["/v0/auth/authenticate", "/v0/account/balances", "/v0/quote", "/v0/generate-intent", "/v0/submit-intent", "/v0/status"];
         if (!allowed.includes(ocPath)) {
           sendJson(res, 404, { error: "Unsupported rail proxy path" }, cors);
@@ -1459,7 +1823,8 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         return;
       }
 
-      // RPC proxy for privacy-preserving W_i reads (prevents single browser IP clustering on public RPCs)
+      // RPC proxy for privacy-preserving W_i reads and authenticated client-signed broadcasts
+      // (prevents single browser IP clustering on public RPCs)
       if (req.method === "POST" && path.startsWith("/v1/rpc-proxy/")) {
         const chain = path.split("/").pop() as ChainId;
         const rpcMap: Record<ChainId, string> = {
@@ -1476,10 +1841,23 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         }
         const body = await readBody<Record<string, unknown>>(req);
         const method = String(body.method ?? "");
-        const allowedReadMethods = new Set(["query", "getBalance", "getAccountInfo", "getTokenAccountsByOwner", "eth_getBalance", "eth_call"]);
-        if (!allowedReadMethods.has(method)) {
-          sendJson(res, 403, { error: `RPC proxy only permits read methods (${method} blocked)` }, cors);
+        const isAllowedRead = RPC_READ_METHODS_BY_CHAIN[chain].has(method);
+        const isAllowedBroadcast = RPC_BROADCAST_METHODS_BY_CHAIN[chain].has(method);
+        if (!isAllowedRead && !isAllowedBroadcast) {
+          sendJson(res, 403, { error: `RPC proxy blocked method (${method}) on ${chain}` }, cors);
           return;
+        }
+        if (isAllowedBroadcast) {
+          const { betaSession, demoSession: sess, invalidBetaToken } = resolveSession(req);
+          if (invalidBetaToken || (!betaSession && !sess)) {
+            sendJson(res, 401, { error: "Valid session required for RPC broadcast" }, cors);
+            return;
+          }
+          const sessionKey = betaSession?.farAccountId ?? sess!.farAccountId;
+          if (!checkRpcBroadcastRateLimit(sessionKey)) {
+            sendJson(res, 429, { error: "RPC broadcast rate limit exceeded — try again shortly" }, cors);
+            return;
+          }
         }
         let r: Response;
         try {
@@ -1530,40 +1908,114 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         const body = await readBody<SolverQuoteRequest>(req);
         const ex = executors[body.chain];
         if (!ex) throw new Error(`Executor for ${body.chain} not configured`);
-        if (!/^[1-9]\d*$/.test(String(body.amountIn ?? ""))) throw new Error("Invalid positive integer amountIn");
 
-        const usdAmount = Number(body.amountIn) / 1_000_000;
-        if (!Number.isFinite(usdAmount) || usdAmount <= 0) throw new Error("Swap amount must be positive");
+        const hasPayTotal = body.payTotal !== undefined && String(body.payTotal).trim() !== "";
+        const hasAmountIn = body.amountIn !== undefined && String(body.amountIn).trim() !== "";
+        if (!hasPayTotal && !hasAmountIn) {
+          throw new Error("Invalid positive integer amountIn or payTotal");
+        }
+        if (hasPayTotal && !/^[1-9]\d*$/.test(String(body.payTotal))) {
+          throw new Error("Invalid positive integer payTotal");
+        }
+        if (!hasPayTotal && !/^[1-9]\d*$/.test(String(body.amountIn))) {
+          throw new Error("Invalid positive integer amountIn");
+        }
+
+        const feeMode: TradeFeeMode = betaSession ? "terminal" : sess ? "demo" : "partner_sdk";
+        const isDiscounted = betaSession ? betaSession.isFoundingBeta || Boolean(betaSession.kolId) : false;
+        const demoBuySpreadBps = config.fees.buyFeeBps;
+        const computeBuyFeeFor = (swapUsd: number) =>
+          computeTradeFee(
+            {
+              mode: feeMode,
+              side: "buy",
+              usdAmount: swapUsd,
+              isDiscounted,
+              kolId: betaSession?.kolId,
+              builderCode: body.builderCode,
+              builderFeeBps: body.builderFeeBps,
+              demoSpreadBps: demoBuySpreadBps,
+            },
+            config.fees,
+          );
+
+        const capCheckUsd = hasPayTotal
+          ? Number(body.payTotal) / 1_000_000
+          : Number(body.amountIn) / 1_000_000;
+        if (!Number.isFinite(capCheckUsd) || capCheckUsd <= 0) throw new Error("Swap amount must be positive");
         if (betaSession) {
-          deps.betaAuth!.assertSwapAllowed(betaSession, usdAmount);
-        } else if (sess && usdAmount > sess.maxSwapUsd + 0.05) {
-          throw new Error(`Demo swap cap $${sess.maxSwapUsd.toFixed(2)} exceeded ($${usdAmount.toFixed(2)})`);
+          deps.betaAuth!.assertSwapAllowed(betaSession, capCheckUsd);
+        } else if (sess && capCheckUsd > sess.maxSwapUsd + 0.05) {
+          throw new Error(`Demo swap cap $${sess.maxSwapUsd.toFixed(2)} exceeded ($${capCheckUsd.toFixed(2)})`);
         }
 
         const tokenOut = validateChainTokenAddress(body.chain, body.tokenOut);
         const tok = await resolveVerifiedCatalogToken(body.chain, tokenOut, deps.jupiterApiKey);
 
-        const bq = await ex.quoteBuy(tokenOut, usdAmount, body.slippageBps || 300, tok?.priceUsd ?? 0);
+        let bq: BuyQuoteResult;
+        let feeBreakdown: ReturnType<typeof computeTradeFee>;
+        let payUnits: bigint;
+
+        if (hasPayTotal) {
+          const payTotalMicro = BigInt(body.payTotal!);
+          const probeRateBps = computeBuyFeeFor(100).totalFeeBps;
+          const probeSwapUsd = Math.max(0.05, (Number(payTotalMicro) / 1_000_000) / (1 + probeRateBps / 10_000));
+          const probeQuote = await ex.quoteBuy(tokenOut, probeSwapUsd, body.slippageBps || 300, tok?.priceUsd ?? 0);
+          const overheadMicro = BigInt(Math.max(0, Math.round(probeQuote.refundableOverhead.usdEstimate * 1_000_000)));
+          if (payTotalMicro <= overheadMicro) {
+            throw new Error(
+              `Amount ($${(Number(payTotalMicro) / 1e6).toFixed(2)}) is too small to cover refundable gas deposit ($${probeQuote.refundableOverhead.usdEstimate.toFixed(2)})`,
+            );
+          }
+
+          let swapMicro = ((payTotalMicro - overheadMicro) * 10_000n) / BigInt(10_000 + probeRateBps);
+          if (swapMicro <= 0n) {
+            throw new Error("Swap amount after fee and gas deposit must be positive");
+          }
+          feeBreakdown = computeBuyFeeFor(Number(swapMicro) / 1_000_000);
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const candidatePay = swapMicro + overheadMicro + feeBreakdown.totalFeeMicroUsdc;
+            if (candidatePay <= payTotalMicro) break;
+            const excess = candidatePay - payTotalMicro;
+            if (swapMicro <= excess) {
+              throw new Error("Swap amount after fee and gas deposit must be positive");
+            }
+            swapMicro -= excess;
+            feeBreakdown = computeBuyFeeFor(Number(swapMicro) / 1_000_000);
+          }
+
+          const netSwapUsd = Number(swapMicro) / 1_000_000;
+          bq =
+            Math.abs(netSwapUsd - probeSwapUsd) < 0.000001
+              ? probeQuote
+              : await ex.quoteBuy(tokenOut, netSwapUsd, body.slippageBps || 300, tok?.priceUsd ?? 0);
+          const finalOverheadMicro = BigInt(Math.max(0, Math.round(bq.refundableOverhead.usdEstimate * 1_000_000)));
+          payUnits = swapMicro + finalOverheadMicro + feeBreakdown.totalFeeMicroUsdc;
+          if (payUnits > payTotalMicro) {
+            const overflow = payUnits - payTotalMicro;
+            if (swapMicro <= overflow) {
+              throw new Error("Swap amount after fee and gas deposit must be positive");
+            }
+            swapMicro -= overflow;
+            feeBreakdown = computeBuyFeeFor(Number(swapMicro) / 1_000_000);
+            bq = await ex.quoteBuy(tokenOut, Number(swapMicro) / 1_000_000, body.slippageBps || 300, tok?.priceUsd ?? 0);
+            const clampedOverheadMicro = BigInt(Math.max(0, Math.round(bq.refundableOverhead.usdEstimate * 1_000_000)));
+            payUnits = swapMicro + clampedOverheadMicro + feeBreakdown.totalFeeMicroUsdc;
+            if (payUnits > payTotalMicro) {
+              payUnits = payTotalMicro;
+            }
+          }
+        } else {
+          const usdAmount = Number(body.amountIn) / 1_000_000;
+          bq = await ex.quoteBuy(tokenOut, usdAmount, body.slippageBps || 300, tok?.priceUsd ?? 0);
+          feeBreakdown = computeBuyFeeFor(usdAmount);
+          const basePayUnits = BigInt(Math.round((usdAmount + bq.refundableOverhead.usdEstimate) * 1_000_000));
+          payUnits = basePayUnits + feeBreakdown.totalFeeMicroUsdc;
+        }
+
         const quoteId = `q_${randomUUID().slice(0, 12)}`;
         const reserveAmt = BigInt(bq.amountInNative) + BigInt(bq.refundableOverhead.nativeAmount);
         ledger.reserve(quoteId, body.chain, reserveAmt, 15_000);
-
-        const feeMode: TradeFeeMode = betaSession ? "terminal" : sess ? "demo" : "partner_sdk";
-        const feeBreakdown = computeTradeFee(
-          {
-            mode: feeMode,
-            side: "buy",
-            usdAmount,
-            isDiscounted: betaSession ? betaSession.isFoundingBeta || Boolean(betaSession.kolId) : false,
-            kolId: betaSession?.kolId,
-            builderCode: body.builderCode,
-            builderFeeBps: body.builderFeeBps,
-            demoSpreadBps: config.solverSpreadBps,
-          },
-          config.fees,
-        );
-        const basePayUnits = BigInt(Math.round((usdAmount + bq.refundableOverhead.usdEstimate) * 1_000_000));
-        const payUnits = basePayUnits + feeBreakdown.totalFeeMicroUsdc;
         const payUsd = Number(payUnits) / 1_000_000;
 
         let expectedDepositAddress: string | undefined;
@@ -1629,6 +2081,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           ...(body.builderCode?.trim() ? { builderCode: body.builderCode.trim() } : {}),
           createdAtMs: Date.now(),
         });
+        registerTrackedFill(quoteId, expectedUserFarId);
         sendJson(res, 200, response, cors);
         return;
       }
@@ -1703,6 +2156,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             amount: stored.response.payAmount,
             state: "INTENT_SUBMITTED",
           });
+          emitFillEvent(body.quoteId, { state: "INTENT_SUBMITTED", at: Date.now() }, verifiedSignerId);
           let sub: { readonly intentId: string; readonly ackMs: number };
           try {
             sub = await settlement.submitUserPayment(body.signedPaymentIntent, depositAddress);
@@ -1765,6 +2219,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             throw new Error(`Settled payment ${fin.amountIn} < quoted ${stored.response.payAmount}`);
           }
           settlement.transitionObligation?.(depositAddress, { state: "PAID" });
+          emitFillEvent(body.quoteId, { state: "PAID", at: Date.now() }, verifiedSignerId);
           traceSteps.push({
             step: "far-finality",
             label: "intents.far Private Shard finality confirmed",
@@ -1776,17 +2231,31 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           try {
             const preparedStorage = await storagePrepPromise;
             settlement.transitionObligation?.(depositAddress, { state: "BUY_STARTED" });
+            emitFillEvent(body.quoteId, { state: "BUY_STARTED", at: Date.now() }, verifiedSignerId);
             bought = await chainMutex.runExclusive(stored.response.chain, () =>
-              ex.executeBuy(stored.buyQuote, body.recipientW, preparedStorage),
+              ex.executeBuy(stored.buyQuote, body.recipientW, preparedStorage, (txHash) => {
+                emitFillEvent(body.quoteId, { state: "BUY_BROADCAST", txHash, at: Date.now() }, verifiedSignerId);
+              }),
             );
           } catch (err) {
             if (err instanceof BroadcastError) {
               // On-chain tx was ALREADY broadcast: record uncertain state and never blind-refund
               settlement.markBroadcastUncertain?.(depositAddress, err.broadcastTxHash);
+              emitFillEvent(
+                body.quoteId,
+                { state: "UNCERTAIN", txHash: err.broadcastTxHash || null, at: Date.now() },
+                verifiedSignerId,
+              );
               throw new Error(`Buy broadcast ${err.broadcastTxHash} uncertain — queued for reconciliation before any refund`);
             }
             // Proven pre-broadcast failure: transition to idempotent REFUND_SUBMITTED before crediting
+            const classifiedBuyErr = classifySolverError(err);
             settlement.transitionObligation?.(depositAddress, { state: "PAID" });
+            emitFillEvent(
+              body.quoteId,
+              { state: "REFUND_SUBMITTED", code: classifiedBuyErr.code, at: Date.now() },
+              verifiedSignerId,
+            );
             try {
               const cred = await settlement.creditUserPrivateBalance(
                 verifiedSignerId,
@@ -1797,11 +2266,17 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
               if (cred.status === "SUCCESS") {
                 deps.settlementHealthMonitor?.recordSuccess();
                 settlement.clearObligation?.(depositAddress);
+                emitFillEvent(
+                  body.quoteId,
+                  { state: "REFUNDED", code: classifiedBuyErr.code, at: Date.now() },
+                  verifiedSignerId,
+                );
               }
             } catch (credErr) {
               deps.settlementHealthMonitor?.recordFailure(credErr);
               const credMsg = redactErrorText(credErr);
               if (isUpstreamSettlementUnavailable(credErr) || /timed?\s*out|timeout/i.test(credMsg)) {
+                emitFillEvent(body.quoteId, { state: "UNCERTAIN", txHash: null, at: Date.now() }, verifiedSignerId);
                 throw new SolverClassifiedError(
                   "Settlement confirmation is delayed while NEAR Intents recovers. Your transaction is tracked for automatic recovery — do not retry.",
                   "SETTLEMENT_PENDING",
@@ -1869,6 +2344,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             recipientW: body.recipientW,
             traceSteps,
           };
+          emitFillEvent(body.quoteId, { state: "FILLED", fill: resp, at: Date.now() }, verifiedSignerId);
           sendJson(res, 200, resp, cors);
           return;
         } catch (err) {
@@ -1942,18 +2418,28 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
                   },
                   config.fees,
                 )
-              : undefined;
+              : computeTradeFee(
+                  {
+                    mode: "demo",
+                    side: "sell",
+                    usdAmount: prep.expectedOutUsd,
+                    demoSpreadBps: config.fees.sellFeeBps,
+                  },
+                  config.fees,
+                );
+        const sellOwnerFarId = betaSession?.farAccountId ?? sess?.farAccountId ?? body.userFarId;
         sellQuotes.set(sellQuoteId, {
           chain: body.chain,
           tokenAddress,
           amountIn: body.amountIn,
           walletAddressW: body.walletAddressW,
-          userFarId: betaSession?.farAccountId ?? sess?.farAccountId ?? body.userFarId,
+          userFarId: sellOwnerFarId,
           feeMode: sellFeeMode,
           isDiscounted: sellIsDiscounted,
           ...(betaSession?.kolId ? { kolId: betaSession.kolId } : {}),
           expiresAtMs: prep.expiresAtMs,
         });
+        registerTrackedFill(sellQuoteId, sellOwnerFarId);
         const prepResp: SellPrepareResponse = estSellFee
           ? {
               ...prep,
@@ -2000,6 +2486,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
 
         const tStart = performance.now();
         const traceSteps: TraceStep[] = [];
+        emitFillEvent(body.quoteId, { state: "BUY_STARTED", at: Date.now() }, sq.userFarId);
         // Run closed-loop balance check, on-chain sell execution, receipt claim, and position decrement
         // atomically inside chainMutex so concurrent partial sells on the same W can never race.
         const { sold, remainingPos } = await chainMutex.runExclusive(sq.chain, async () => {
@@ -2007,6 +2494,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
             throw new Error("Closed-loop compliance guard: W position no longer held");
           }
           const soldRes = await ex.submitSell(body);
+          emitFillEvent(body.quoteId, { state: "BUY_BROADCAST", txHash: soldRes.txHash, at: Date.now() }, sq.userFarId);
           const hashes = [soldRes.txHash, ...(soldRes.additionalTxHashes ?? [])];
           ledger.claimSellReceipt(sq.chain, body.quoteId, hashes);
           const rem = ledger.consumeSellPosition(sq.chain, soldRes.walletAddressW, soldRes.tokenAddress, BigInt(soldRes.soldAmount));
@@ -2054,13 +2542,13 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
                     mode: "demo",
                     side: "sell",
                     usdAmount: taxableProceedsUsd,
-                    demoSpreadBps: 0,
+                    demoSpreadBps: config.fees.sellFeeBps,
                   },
                   config.fees,
                 );
         const grossCreditUnits = BigInt(Math.max(1, Math.round(sold.proceedsUsd * 1_000_000)));
         const creditUnits =
-          sq.feeMode !== "demo" && grossCreditUnits > sellFee.totalFeeMicroUsdc
+          grossCreditUnits > sellFee.totalFeeMicroUsdc
             ? grossCreditUnits - sellFee.totalFeeMicroUsdc
             : grossCreditUnits;
 
@@ -2084,6 +2572,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           );
         } catch (credErr) {
           deps.settlementHealthMonitor?.recordFailure(credErr);
+          emitFillEvent(body.quoteId, { state: "UNCERTAIN", txHash: sold.txHash, at: Date.now() }, sq.userFarId);
           throw new SolverClassifiedError(
             "On-chain sell succeeded, but private USDC credit is delayed while NEAR Intents recovers. Your credit is journaled for automatic recovery — do not retry.",
             "CREDIT_PENDING",
@@ -2145,6 +2634,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           creditedUsd: Number((Number(creditUnits) / 1e6).toFixed(4)),
           traceSteps,
         };
+        emitFillEvent(body.quoteId, { state: "FILLED", fill: resp, at: Date.now() }, sq.userFarId);
         sendJson(res, 200, resp, cors);
         return;
       }

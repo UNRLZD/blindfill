@@ -1290,7 +1290,12 @@ export class NearExecutor implements ChainExecutor {
     });
   }
 
-  async executeBuy(quote: BuyQuoteResult, recipientW: string, preparedStorage?: PreparedBuyStorage): Promise<ExecutedBuyResult> {
+  async executeBuy(
+    quote: BuyQuoteResult,
+    recipientW: string,
+    preparedStorage?: PreparedBuyStorage,
+    onBroadcast?: (txHash: string) => void,
+  ): Promise<ExecutedBuyResult> {
     return this.floatMutex.runExclusive("near", async () => {
     const t0 = performance.now();
     if (!NEAR_ACCOUNT_RE.test(recipientW)) {
@@ -1434,6 +1439,7 @@ export class NearExecutor implements ChainExecutor {
 
       let floatDelta = 0n;
       try {
+        onBroadcast?.(swapTxHash);
         const swapRes = await this.sendTxOptimistic(Buffer.from(signedTransaction.encode()).toString("base64"), swapTxHash);
         if (!swapRes.checks.every((c) => c.ok)) throw new Error("NEAR DCL buy swap tx failed on-chain finality verification");
         floatDelta = await this.resolvePostTxBalanceDelta({
@@ -1521,6 +1527,7 @@ export class NearExecutor implements ChainExecutor {
     let swapChecks: { rpc: string; ok: boolean }[];
     let deliveredDelta = 0n;
     try {
+      onBroadcast?.(swapTxHash);
       const swapRes = await this.sendTxOptimistic(Buffer.from(signedTransaction.encode()).toString("base64"), swapTxHash);
       swapChecks = swapRes.checks;
       if (!swapChecks.every((c) => c.ok)) throw new Error("NEAR buy tx failed on-chain finality verification");

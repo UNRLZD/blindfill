@@ -175,7 +175,7 @@ async function main() {
     relayApiKey: secrets.relayApiKey,
     founderAdminToken: process.env.FOUNDER_ADMIN_TOKEN,
     demoModeOnly: process.env.DEMO_MODE_ONLY !== "false",
-    demoInitialFundUsd: Number(process.env.DEMO_INITIAL_FUND_USD ?? "4"),
+    demoInitialFundUsd: Number(process.env.DEMO_INITIAL_FUND_USD ?? "10"),
     settlement,
     demoFaucetTransport,
     ledger,

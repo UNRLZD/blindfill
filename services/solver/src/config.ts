@@ -167,7 +167,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     host: env.HOST ?? "0.0.0.0",
     allowOrigins: (
       env.CORS_ORIGINS ??
-      "https://confidential.unrealized.trade,https://blindfill.unrealized.trade,https://bnb.unrealized.trade,https://alpha.unrealized.trade,http://localhost:5173,http://127.0.0.1:5173"
+      "https://confidential.unrealized.trade,https://blindfill.unrealized.trade,https://unrealized.trade,https://bnb.unrealized.trade,https://alpha.unrealized.trade,http://localhost:5173,http://127.0.0.1:5173"
     )
       .split(",")
       .map((s) => s.trim())
@@ -176,7 +176,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     solverSpreadBps: Number(env.SOLVER_SPREAD_BPS ?? "25"),
     fees,
     demoMaxSessionUsd: Number(env.DEMO_MAX_SESSION_USD ?? "10"),
-    demoMaxSwapUsd: Number(env.DEMO_MAX_SWAP_USD ?? "2"),
+    demoMaxSwapUsd: Number(env.DEMO_MAX_SWAP_USD ?? "5"),
     demoMaxSwapsPerHour: Number(env.DEMO_MAX_SWAPS_PER_HOUR ?? "30"),
     betaInviteCodes: betaInviteRaw.split(",").map((s) => s.trim()).filter(Boolean),
     betaMaxSwapUsd: parseBoundedPositiveNum(env.BETA_MAX_SWAP_USD, 500, 1, 50_000),

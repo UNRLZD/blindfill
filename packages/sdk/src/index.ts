@@ -37,6 +37,7 @@ export {
   scanDerivedWallets,
   type PublicRpcConfig,
   type SovereignScanReport,
+  type SovereignTokenBalance,
   type SovereignWalletFinding,
 } from "./wallet/exit.js";
 export {
