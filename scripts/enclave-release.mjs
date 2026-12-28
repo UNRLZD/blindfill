@@ -484,13 +484,13 @@ async function runDeploy(digest) {
     { cwd: BLINDFILL_ROOT, stdio: "inherit" },
   );
 
-  // Wait for live TLS + attestation
-  for (let i = 0; i < 40; i++) {
+  // Wait for live TLS + new v3 attestation (ensure composeHash actually rotated!)
+  for (let i = 0; i < 60; i++) {
     try {
       const att = await fetchLiveAttestation(cur.solverUrl);
-      if (att.teeVerified === true && att.composeHash) {
+      if (att.teeVerified === true && att.composeHash && att.composeHash !== cur.composeHash) {
         await runSync();
-        console.log("\nEnclave deployed and synced. Now commit, push, and deploy confidential, bnb, admin, and publish CLI if pin changed.");
+        console.log("\nEnclave deployed and synced. Now commit, push, and deploy confidential, bnb, admin, beta, and publish CLI if pin changed.");
         return;
       }
     } catch {

@@ -10,7 +10,7 @@
 services:
   blindfill-solver:
     # Pinned immutable GHCR digest emitted by `.github/workflows/docker.yml`.
-    image: ghcr.io/unrlzd/blindfill-solver@sha256:40253bfe79ecbdaa6fe2702bda9187db84272d78a9f435bb33ab91545f981fdd
+    image: ghcr.io/unrlzd/blindfill-solver@sha256:4f78cff3525ff45b5d1d21cb543717c0ea924ab13bfa40b635580c18947eb9ee
     container_name: blindfill-solver
     restart: unless-stopped
     # Bound only to the internal Docker network (not published on public host ports);
@@ -27,15 +27,14 @@ services:
       DSTACK_SOCKET_PATH: /var/run/dstack.sock
       TLS_CERT_PATH: ${TLS_CERT_PATH:-/evidences/cert-${DOMAIN:-solver.unrealized.trade}.pem}
       TLS_PUBKEY_SHA256: ${TLS_PUBKEY_SHA256:-}
-      CORS_ORIGINS: ${CORS_ORIGINS:-https://confidential.unrealized.trade},https://blindfill.unrealized.trade,https://unrealized.trade,https://bnb.unrealized.trade,https://alpha.unrealized.trade,https://admin.unrealized.trade
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
       BLINDFILL_TRUST_PROXY: ${BLINDFILL_TRUST_PROXY:-1}
+      OPS_AUTH_PUBKEY_HEX: ${OPS_AUTH_PUBKEY_HEX:-}
       BETA_MAX_ACCOUNTS_PER_MULTI_CODE: ${BETA_MAX_ACCOUNTS_PER_MULTI_CODE:-500}
       ONECLICK_API_KEY: ${ONECLICK_API_KEY}
       JUPITER_API_KEY: ${JUPITER_API_KEY:-}
       RELAY_API_KEY: ${RELAY_API_KEY:-}
       HELIUS_API_KEY: ${HELIUS_API_KEY:-}
-      CODEX_API_KEY: ${CODEX_API_KEY:-}
-      CODEX_MAX_CALLS_PER_DAY: ${CODEX_MAX_CALLS_PER_DAY:-300}
       SOLVER_FAR_SEED_HEX: ${SOLVER_FAR_SEED_HEX}
       SOLVER_SPREAD_BPS: ${SOLVER_SPREAD_BPS:-25}
       BUY_FEE_BPS: ${BUY_FEE_BPS:-150}
