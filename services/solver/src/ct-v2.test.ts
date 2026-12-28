@@ -32,6 +32,7 @@ function makeMockExecutor(
     readonly overheadUsd?: number;
     readonly failPreBroadcast?: boolean;
     readonly failBroadcastUncertain?: string;
+    readonly failSellSubmit?: boolean;
     readonly delayMs?: number;
   } = {},
 ): ChainExecutor {
@@ -96,21 +97,32 @@ function makeMockExecutor(
         steps: [],
       },
     }),
-    submitSell: async (req) => ({
-      txHash: `0x${chain}sell0001`,
-      walletAddressW: req.walletAddressW,
-      tokenAddress: BASE_TOKEN,
-      soldAmount: "1000000",
-      proceedsNative: "100000",
-      proceedsUsd: 4.0,
-      explorerUrl: "https://explorer.local/tx/sell1",
-      chainMs: 20,
-      rpcChecks: [{ rpc: "mock", ok: true }],
-    }),
+    submitSell: async (req) => {
+      if (opts.failSellSubmit) {
+        throw new Error("Sell route reverted pre-broadcast");
+      }
+      return {
+        txHash: `0x${chain}sell0001`,
+        walletAddressW: req.walletAddressW,
+        tokenAddress: BASE_TOKEN,
+        soldAmount: "1000000",
+        proceedsNative: "100000",
+        proceedsUsd: 4.0,
+        explorerUrl: "https://explorer.local/tx/sell1",
+        chainMs: 20,
+        rpcChecks: [{ rpc: "mock", ok: true }],
+      };
+    },
   };
 }
 
-function makeMockSettlement(solverFarId: string): SolverDependencies["settlement"] & NonNullable<SolverDependencies["demoFaucetTransport"]> {
+function makeMockSettlement(
+  solverFarId: string,
+  opts: {
+    readonly failSubmitPayment?: boolean;
+    readonly creditStatus?: "SUCCESS" | "REFUNDED" | "FAILED";
+  } = {},
+): SolverDependencies["settlement"] & NonNullable<SolverDependencies["demoFaucetTransport"]> {
   const balances = new Map<string, bigint>([[solverFarId, 100_000_000n]]);
   return {
     mode: "oneclick-far-http",
@@ -127,7 +139,12 @@ function makeMockSettlement(solverFarId: string): SolverDependencies["settlement
       });
       return { depositAddress, unsignedPayload, quoteId: depositAddress, amountIn: amount };
     },
-    submitUserPayment: async () => ({ intentId: "intent_far_1", ackMs: 8 }),
+    submitUserPayment: async () => {
+      if (opts.failSubmitPayment) {
+        throw new Error("Simulated intents.far payment rejection");
+      }
+      return { intentId: "intent_far_1", ackMs: 8 };
+    },
     waitForFinality: async () => ({
       status: "SUCCESS",
       intentId: "intent_far_1",
@@ -137,9 +154,11 @@ function makeMockSettlement(solverFarId: string): SolverDependencies["settlement
     }),
     creditUserPrivateBalance: async (userFarId, _assetId, amountRaw, onDepositCreated) => {
       onDepositCreated?.("refund_dep.near");
-      balances.set(userFarId, (balances.get(userFarId) ?? 0n) + amountRaw);
+      if ((opts.creditStatus ?? "SUCCESS") === "SUCCESS") {
+        balances.set(userFarId, (balances.get(userFarId) ?? 0n) + amountRaw);
+      }
       return {
-        status: "SUCCESS",
+        status: opts.creditStatus ?? "SUCCESS",
         intentId: "credit_1",
         settlementMs: 10,
         amountIn: amountRaw.toString(),
@@ -194,7 +213,16 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
     readonly betaSpecs?: readonly string[];
     readonly now?: () => number;
     readonly executorOpts?: Parameters<typeof makeMockExecutor>[1];
+    readonly settlementOpts?: Parameters<typeof makeMockSettlement>[1];
     readonly demoInitialFundUsd?: number;
+    readonly maxSwapsPerHour?: number;
+    readonly maxAccountsPerMultiCode?: number;
+    readonly persistDebounceMs?: number;
+    readonly trustProxy?: boolean;
+    readonly checkCodeGlobalMissLimit?: number;
+    readonly maxFillStreamsPerAccount?: number;
+    readonly maxFillStreamsGlobal?: number;
+    readonly maxFillStreamLifetimeMs?: number;
   } = {}) {
     const dir = mkdtempSync(join(tmpdir(), "bf-ct-v2-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -204,7 +232,7 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
       JOURNAL_DIR: dir,
     });
     const solverFarId = "f".repeat(64);
-    const settlement = makeMockSettlement(solverFarId);
+    const settlement = makeMockSettlement(solverFarId, opts.settlementOpts);
     const ledger = new FloatLedger({ persistDir: dir });
     const feeLedger = new FeeLedger({ hmacSecret: "test-hmac", journalDir: dir, now: opts.now });
     const demoGuard = new DemoGuard({
@@ -218,6 +246,9 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
       masterSecret: "test-beta-secret",
       inviteSpecs: opts.betaSpecs ?? ["SINGLE-1:founding", "OPEN-BETA:founding:multi"],
       journalDir: dir,
+      ...(opts.maxSwapsPerHour !== undefined ? { maxSwapsPerHour: opts.maxSwapsPerHour } : {}),
+      ...(opts.maxAccountsPerMultiCode !== undefined ? { maxAccountsPerMultiCode: opts.maxAccountsPerMultiCode } : {}),
+      ...(opts.persistDebounceMs !== undefined ? { persistDebounceMs: opts.persistDebounceMs } : {}),
       now: opts.now,
     });
 
@@ -231,6 +262,11 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
       settlement,
       demoFaucetTransport: settlement,
       ...(opts.demoInitialFundUsd !== undefined ? { demoInitialFundUsd: opts.demoInitialFundUsd } : {}),
+      ...(opts.trustProxy !== undefined ? { trustProxy: opts.trustProxy } : {}),
+      ...(opts.checkCodeGlobalMissLimit !== undefined ? { checkCodeGlobalMissLimit: opts.checkCodeGlobalMissLimit } : {}),
+      ...(opts.maxFillStreamsPerAccount !== undefined ? { maxFillStreamsPerAccount: opts.maxFillStreamsPerAccount } : {}),
+      ...(opts.maxFillStreamsGlobal !== undefined ? { maxFillStreamsGlobal: opts.maxFillStreamsGlobal } : {}),
+      ...(opts.maxFillStreamLifetimeMs !== undefined ? { maxFillStreamLifetimeMs: opts.maxFillStreamLifetimeMs } : {}),
       executors: {
         solana: makeMockExecutor("solana", opts.executorOpts),
         base: makeMockExecutor("base", opts.executorOpts),
@@ -244,8 +280,11 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as AddressInfo).port;
-    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
-    return { baseUrl: `http://127.0.0.1:${port}`, betaAuth, feeLedger, demoGuard, config };
+    cleanups.push(() => {
+      betaAuth.flush();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    return { baseUrl: `http://127.0.0.1:${port}`, betaAuth, feeLedger, demoGuard, config, dir };
   }
 
   it("enforces payTotal <= typed amount strictly across tricky rounding values and keeps amountIn compatible", async () => {
@@ -721,13 +760,20 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
     });
     expect(flexBad.status).toBe(403);
 
-    // RPC proxy: extended read allowed, cross-chain method blocked 403
+    // RPC proxy: real Solana getTokenAccountsByOwner allowed, fake getParsedTokenAccountsByOwner & cross-chain blocked 403
     const solRead = await fetch(`${baseUrl}/v1/rpc-proxy/solana`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getTokenAccountsByOwner", params: [] }),
+    });
+    expect(solRead.status).toBe(200);
+
+    const fakeSolMethod = await fetch(`${baseUrl}/v1/rpc-proxy/solana`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getParsedTokenAccountsByOwner", params: [] }),
     });
-    expect(solRead.status).toBe(200);
+    expect(fakeSolMethod.status).toBe(403);
 
     const crossChainBlocked = await fetch(`${baseUrl}/v1/rpc-proxy/solana`, {
       method: "POST",
@@ -758,5 +804,559 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransaction", params: ["0x00"] }),
     });
     expect(rateLimitedB.status).toBe(429);
+  });
+
+  it("blocks self-code revocation bypass, unauthorized founding discount, and duplicate hourly swap allowance", async () => {
+    const { baseUrl, betaAuth } = await startServer({
+      betaSpecs: ["SINGLE-FOUND:founding", "SINGLE-STD", "OPEN-STD:multi"],
+      maxSwapsPerHour: 1,
+    });
+
+    // 1. Revoked user cannot log back in via own autoCode/customCode, and their referral codes are disabled
+    const { far: farRevoked, session: sessRevoked } = await loginBeta(baseUrl, "SINGLE-FOUND", rootOf(0x71));
+    const invBefore = (await (
+      await fetch(`${baseUrl}/v1/beta/me/invites`, { headers: { "x-beta-token": sessRevoked.sessionToken } })
+    ).json()) as { autoCode: string };
+    const renameRes = await fetch(`${baseUrl}/v1/beta/me/invite-code`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessRevoked.sessionToken },
+      body: JSON.stringify({ code: "REVOKED-CODE" }),
+    });
+    expect(renameRes.status).toBe(200);
+
+    const inviteRow = betaAuth.getFunnelTelemetry().invites.find((r) => r.farAccountIdPrefix === farRevoked.account.accountId.slice(0, 12));
+    expect(inviteRow).toBeDefined();
+    expect(betaAuth.revokeInvite(inviteRow!.inviteId).revoked).toBe(true);
+
+    // Existing session is immediately invalidated
+    const afterRevokeInv = await fetch(`${baseUrl}/v1/beta/me/invites`, {
+      headers: { "x-beta-token": sessRevoked.sessionToken },
+    });
+    expect(afterRevokeInv.status).toBe(401);
+
+    // Revoked user cannot log back in with own autoCode, customCode, OR an open multi-use invite
+    await expect(loginBeta(baseUrl, invBefore.autoCode, rootOf(0x71))).rejects.toThrow(/revoked|invalid/i);
+    await expect(loginBeta(baseUrl, "REVOKED-CODE", rootOf(0x71))).rejects.toThrow(/revoked|invalid/i);
+    await expect(loginBeta(baseUrl, "OPEN-STD", rootOf(0x71))).rejects.toThrow(/revoked/i);
+
+    // Revoked user's referral codes cannot onboard new users and check-code reports "wrong"
+    const chkRevAuto = await fetch(`${baseUrl}/v1/beta/check-code`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: invBefore.autoCode }),
+    });
+    expect(await chkRevAuto.json()).toEqual({ status: "wrong" });
+    await expect(loginBeta(baseUrl, "REVOKED-CODE", rootOf(0x72))).rejects.toThrow(/invalid/i);
+
+    // 2. Non-founding user logging in with own autoCode must NOT receive founding discount (stays 150 bps, not 120 bps)
+    const { far: farStd, session: sessStd1 } = await loginBeta(baseUrl, "SINGLE-STD", rootOf(0x73));
+    expect(sessStd1.isFoundingBeta).toBe(false);
+    const stdInv = (await (
+      await fetch(`${baseUrl}/v1/beta/me/invites`, { headers: { "x-beta-token": sessStd1.sessionToken } })
+    ).json()) as { autoCode: string };
+
+    const { session: sessStdSelf } = await loginBeta(baseUrl, stdInv.autoCode, rootOf(0x73));
+    expect(sessStdSelf.isFoundingBeta).toBe(false);
+    const qStd = (await (
+      await fetch(`${baseUrl}/v1/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": sessStdSelf.sessionToken },
+        body: JSON.stringify({
+          chain: "base",
+          side: "buy",
+          tokenIn: DEFAULT_FAR_USDC,
+          tokenOut: BASE_TOKEN,
+          amountIn: "10000000",
+          slippageBps: 300,
+          userFarId: farStd.account.accountId,
+        }),
+      })
+    ).json()) as { quoteId: string; depositAddress: string; unsignedPaymentPayload: string; solverSpreadBps: number };
+    expect(qStd.solverSpreadBps).toBe(150);
+
+    // 3. Unified hourly swap limit: 1st fill succeeds; re-logging in via own autoCode or OPEN-STD cannot grant a 2nd hourly allowance
+    const fill1 = await fetch(`${baseUrl}/v1/fill`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessStdSelf.sessionToken },
+      body: JSON.stringify({
+        quoteId: qStd.quoteId,
+        recipientW: deriveFreshWallet(rootOf(0x73), "base", 1).address,
+        signedPaymentIntent: farStd.signRawPayload(qStd.unsignedPaymentPayload),
+        depositAddress: qStd.depositAddress,
+      }),
+    });
+    expect(fill1.status).toBe(200);
+
+    const { session: sessStdMulti } = await loginBeta(baseUrl, "OPEN-STD", rootOf(0x73));
+    const qBlocked = await fetch(`${baseUrl}/v1/quote`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessStdMulti.sessionToken },
+      body: JSON.stringify({
+        chain: "base",
+        side: "buy",
+        tokenIn: DEFAULT_FAR_USDC,
+        tokenOut: BASE_TOKEN,
+        amountIn: "10000000",
+        slippageBps: 300,
+        userFarId: farStd.account.accountId,
+      }),
+    });
+    expect(qBlocked.status).toBe(400);
+    const qBlockedJson = (await qBlocked.json()) as { error?: string };
+    expect(qBlockedJson.error).toMatch(/hourly|rate limit/i);
+  });
+
+  it("pins firstReferrerKolId immutably on first bind so re-logins cannot hijack or strip KOL rev-share", async () => {
+    const { baseUrl } = await startServer({
+      betaSpecs: ["KOL-A:founding", "KOL-C:founding", "OPEN-BETA:founding:multi"],
+    });
+
+    const { far: farA, session: sessA } = await loginBeta(baseUrl, "KOL-A", rootOf(0x81));
+    const { session: sessC } = await loginBeta(baseUrl, "KOL-C", rootOf(0x83));
+    const invA = (await (
+      await fetch(`${baseUrl}/v1/beta/me/invites`, { headers: { "x-beta-token": sessA.sessionToken } })
+    ).json()) as { autoCode: string };
+    const invC = (await (
+      await fetch(`${baseUrl}/v1/beta/me/invites`, { headers: { "x-beta-token": sessC.sessionToken } })
+    ).json()) as { autoCode: string };
+
+    // Friend B first binds via User A's referral code
+    const { far: farB, session: sessB1 } = await loginBeta(baseUrl, invA.autoCode, rootOf(0x82));
+    expect(sessB1.kolId).toBe(farA.account.accountId);
+    const invB = (await (
+      await fetch(`${baseUrl}/v1/beta/me/invites`, { headers: { "x-beta-token": sessB1.sessionToken } })
+    ).json()) as { autoCode: string };
+
+    // Friend B attempts to re-login with User C's code, own autoCode, and OPEN-BETA -> kolId MUST stay pinned to User A!
+    const { session: sessBviaC } = await loginBeta(baseUrl, invC.autoCode, rootOf(0x82));
+    expect(sessBviaC.kolId).toBe(farA.account.accountId);
+
+    const { session: sessBself } = await loginBeta(baseUrl, invB.autoCode, rootOf(0x82));
+    expect(sessBself.kolId).toBe(farA.account.accountId);
+
+    const { session: sessBopen } = await loginBeta(baseUrl, "OPEN-BETA", rootOf(0x82));
+    expect(sessBopen.kolId).toBe(farA.account.accountId);
+
+    // Trade executed under sessBviaC still credits User A, and User C's friendsCount stays 0
+    const qRes = await fetch(`${baseUrl}/v1/quote`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessBviaC.sessionToken },
+      body: JSON.stringify({
+        chain: "base",
+        side: "buy",
+        tokenIn: DEFAULT_FAR_USDC,
+        tokenOut: BASE_TOKEN,
+        amountIn: "100000000",
+        slippageBps: 300,
+        userFarId: farB.account.accountId,
+      }),
+    });
+    const q = (await qRes.json()) as { quoteId: string; depositAddress: string; unsignedPaymentPayload: string };
+    const fillRes = await fetch(`${baseUrl}/v1/fill`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessBviaC.sessionToken },
+      body: JSON.stringify({
+        quoteId: q.quoteId,
+        recipientW: deriveFreshWallet(rootOf(0x82), "base", 1).address,
+        signedPaymentIntent: farB.signRawPayload(q.unsignedPaymentPayload),
+        depositAddress: q.depositAddress,
+      }),
+    });
+    expect(fillRes.status).toBe(200);
+
+    const invAAfter = (await (
+      await fetch(`${baseUrl}/v1/beta/me/invites`, { headers: { "x-beta-token": sessA.sessionToken } })
+    ).json()) as { friendsCount: number; nextPayoutCents: number };
+    const invCAfter = (await (
+      await fetch(`${baseUrl}/v1/beta/me/invites`, { headers: { "x-beta-token": sessC.sessionToken } })
+    ).json()) as { friendsCount: number; nextPayoutCents: number };
+    expect(invAAfter.friendsCount).toBe(1);
+    expect(invAAfter.nextPayoutCents).toBe(36);
+    expect(invCAfter.friendsCount).toBe(0);
+    expect(invCAfter.nextPayoutCents).toBe(0);
+  });
+
+  it("defeats spoofed x-forwarded-for rate-limit bypass, enforces global check-code cap, multi-use binding cap, and debounced atomic persistence", async () => {
+    // 1. trustProxy: false -> rotating spoofed x-forwarded-for & cf-connecting-ip still hits 429 on 6th miss
+    const sNoProxy = await startServer({ trustProxy: false });
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(`${sNoProxy.baseUrl}/v1/beta/check-code`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": `198.51.100.${i + 1}`,
+          "cf-connecting-ip": `203.0.113.${i + 1}`,
+        },
+        body: JSON.stringify({ code: `BAD-${i}` }),
+      });
+      expect(r.status).toBe(200);
+    }
+    const spoofBlocked = await fetch(`${sNoProxy.baseUrl}/v1/beta/check-code`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "198.51.100.99",
+        "cf-connecting-ip": "203.0.113.99",
+      },
+      body: JSON.stringify({ code: "BAD-6" }),
+    });
+    expect(spoofBlocked.status).toBe(429);
+
+    // 2. trustProxy: true -> leftmost spoofed XFF ignored (rightmost non-private edge IP used) + global miss cap enforced
+    const sProxy = await startServer({
+      trustProxy: true,
+      checkCodeGlobalMissLimit: 7,
+      maxAccountsPerMultiCode: 2,
+      persistDebounceMs: 40,
+    });
+    for (let i = 0; i < 5; i++) {
+      const r = await fetch(`${sProxy.baseUrl}/v1/beta/check-code`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-forwarded-for": `198.51.100.${i + 10}, 203.0.113.50`,
+        },
+        body: JSON.stringify({ code: `XFF-${i}` }),
+      });
+      expect(r.status).toBe(200);
+    }
+    const xffBlocked = await fetch(`${sProxy.baseUrl}/v1/beta/check-code`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-forwarded-for": "198.51.100.250, 203.0.113.50",
+      },
+      body: JSON.stringify({ code: "XFF-6" }),
+    });
+    expect(xffBlocked.status).toBe(429);
+
+    // 2 more misses from distinct cf-connecting-ip reach global limit 7 -> next distinct IP gets 429 globally
+    for (let i = 0; i < 2; i++) {
+      const r = await fetch(`${sProxy.baseUrl}/v1/beta/check-code`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": `203.0.113.${80 + i}`,
+        },
+        body: JSON.stringify({ code: `GLOB-${i}` }),
+      });
+      expect(r.status).toBe(200);
+    }
+    const globalBlocked = await fetch(`${sProxy.baseUrl}/v1/beta/check-code`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "cf-connecting-ip": "203.0.113.99",
+      },
+      body: JSON.stringify({ code: "GLOB-OVER" }),
+    });
+    expect(globalBlocked.status).toBe(429);
+
+    // 3. Multi-use invite code account cap (2 max): 1st & 2nd succeed, 3rd rejected, existing #1 can still re-login
+    await loginBeta(sProxy.baseUrl, "OPEN-BETA", rootOf(0x91));
+    await loginBeta(sProxy.baseUrl, "OPEN-BETA", rootOf(0x92));
+    await expect(loginBeta(sProxy.baseUrl, "OPEN-BETA", rootOf(0x93))).rejects.toThrow(/account limit reached/i);
+    const relogin = await loginBeta(sProxy.baseUrl, "OPEN-BETA", rootOf(0x91));
+    expect(relogin.session.isFoundingBeta).toBe(true);
+
+    // 4. Debounced persistence flushes atomically and reloads cleanly (multi-use cap of 2 still enforced on fresh instance)
+    sProxy.betaAuth.flush();
+    const reloaded = new BetaAuthGuard({
+      masterSecret: "test-beta-secret",
+      inviteSpecs: ["SINGLE-1:founding", "OPEN-BETA:founding:multi"],
+      journalDir: sProxy.dir,
+      maxAccountsPerMultiCode: 2,
+    });
+    const far93 = deriveFarAccount(rootOf(0x93));
+    expect(() =>
+      reloaded.issueChallenge("OPEN-BETA", far93.account.accountId, far93.account.publicKey),
+    ).toThrow(/account limit reached/i);
+    const far91 = deriveFarAccount(rootOf(0x91));
+    expect(reloaded.issueChallenge("OPEN-BETA", far91.account.accountId, far91.account.publicKey).challengeId).toBeTruthy();
+  });
+
+  it("caps concurrent SSE fill streams, enforces max stream lifetime, and guarantees terminal events on every fill/sell failure", async () => {
+    // 1. Per-account SSE stream cap (2) + hard stream lifetime (100ms)
+    const sCap = await startServer({ maxFillStreamsPerAccount: 2, maxFillStreamLifetimeMs: 120 });
+    const { far: farCap, session: sessCap } = await loginBeta(sCap.baseUrl, "OPEN-BETA", rootOf(0xa1));
+    const qCap = (await (
+      await fetch(`${sCap.baseUrl}/v1/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": sessCap.sessionToken },
+        body: JSON.stringify({
+          chain: "solana",
+          side: "buy",
+          tokenIn: DEFAULT_FAR_USDC,
+          tokenOut: SOL_MINT,
+          payTotal: "15000000",
+          slippageBps: 300,
+          userFarId: farCap.account.accountId,
+        }),
+      })
+    ).json()) as { quoteId: string };
+
+    const s1Res = await fetch(`${sCap.baseUrl}/v1/fills/${qCap.quoteId}/events`, {
+      headers: { "x-beta-token": sessCap.sessionToken },
+    });
+    const s2Res = await fetch(`${sCap.baseUrl}/v1/fills/${qCap.quoteId}/events`, {
+      headers: { "x-beta-token": sessCap.sessionToken },
+    });
+    expect(s1Res.status).toBe(200);
+    expect(s2Res.status).toBe(200);
+
+    const s3Res = await fetch(`${sCap.baseUrl}/v1/fills/${qCap.quoteId}/events`, {
+      headers: { "x-beta-token": sessCap.sessionToken },
+    });
+    expect(s3Res.status).toBe(429);
+
+    // Idle streams close automatically once hard maxFillStreamLifetimeMs elapses (never hang!)
+    await Promise.all([s1Res.text(), s2Res.text()]);
+
+    // 2. Payment failure on /v1/fill emits terminal FAILED so subscribeFillEvents resolves cleanly
+    const sPayFail = await startServer({ settlementOpts: { failSubmitPayment: true } });
+    const { far: farPf, session: sessPf } = await loginBeta(sPayFail.baseUrl, "OPEN-BETA", rootOf(0xa2));
+    const qPf = (await (
+      await fetch(`${sPayFail.baseUrl}/v1/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": sessPf.sessionToken },
+        body: JSON.stringify({
+          chain: "base",
+          side: "buy",
+          tokenIn: DEFAULT_FAR_USDC,
+          tokenOut: BASE_TOKEN,
+          payTotal: "10000000",
+          slippageBps: 300,
+          userFarId: farPf.account.accountId,
+        }),
+      })
+    ).json()) as { quoteId: string; depositAddress: string; unsignedPaymentPayload: string };
+
+    const clientPf = new BlindFillClient({ solverUrl: sPayFail.baseUrl, betaToken: sessPf.sessionToken });
+    const pfEvents: FillEvent[] = [];
+    const pfStream = clientPf.subscribeFillEvents(qPf.quoteId, (ev) => pfEvents.push(ev));
+    await new Promise((r) => setTimeout(r, 15));
+    const pfRes = await fetch(`${sPayFail.baseUrl}/v1/fill`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessPf.sessionToken },
+      body: JSON.stringify({
+        quoteId: qPf.quoteId,
+        recipientW: deriveFreshWallet(rootOf(0xa2), "base", 1).address,
+        signedPaymentIntent: farPf.signRawPayload(qPf.unsignedPaymentPayload),
+        depositAddress: qPf.depositAddress,
+      }),
+    });
+    expect(pfRes.status).toBe(400);
+    await pfStream;
+    expect(pfEvents[pfEvents.length - 1]?.state).toBe("FAILED");
+
+    // 3. Non-SUCCESS refund credit on pre-broadcast failure emits UNCERTAIN (never hangs)
+    const sRefundUncertain = await startServer({
+      executorOpts: { failPreBroadcast: true },
+      settlementOpts: { creditStatus: "FAILED" },
+    });
+    const { far: farRu, session: sessRu } = await loginBeta(sRefundUncertain.baseUrl, "OPEN-BETA", rootOf(0xa3));
+    const qRu = (await (
+      await fetch(`${sRefundUncertain.baseUrl}/v1/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": sessRu.sessionToken },
+        body: JSON.stringify({
+          chain: "base",
+          side: "buy",
+          tokenIn: DEFAULT_FAR_USDC,
+          tokenOut: BASE_TOKEN,
+          payTotal: "10000000",
+          slippageBps: 300,
+          userFarId: farRu.account.accountId,
+        }),
+      })
+    ).json()) as { quoteId: string; depositAddress: string; unsignedPaymentPayload: string };
+
+    const clientRu = new BlindFillClient({ solverUrl: sRefundUncertain.baseUrl, betaToken: sessRu.sessionToken });
+    const ruEvents: FillEvent[] = [];
+    const ruStream = clientRu.subscribeFillEvents(qRu.quoteId, (ev) => ruEvents.push(ev));
+    await new Promise((r) => setTimeout(r, 15));
+    const ruRes = await fetch(`${sRefundUncertain.baseUrl}/v1/fill`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessRu.sessionToken },
+      body: JSON.stringify({
+        quoteId: qRu.quoteId,
+        recipientW: deriveFreshWallet(rootOf(0xa3), "base", 1).address,
+        signedPaymentIntent: farRu.signRawPayload(qRu.unsignedPaymentPayload),
+        depositAddress: qRu.depositAddress,
+      }),
+    });
+    expect(ruRes.status).toBe(400);
+    await ruStream;
+    expect(ruEvents[ruEvents.length - 1]?.state).toBe("UNCERTAIN");
+
+    // 4. Failed /v1/sell-submit emits terminal FAILED so subscribers never hang
+    const sSellFail = await startServer({ executorOpts: { failSellSubmit: true } });
+    const { far: farSf, session: sessSf } = await loginBeta(sSellFail.baseUrl, "OPEN-BETA", rootOf(0xa4));
+    const wSell = deriveFreshWallet(rootOf(0xa4), "base", 1).address;
+    // Buy first to establish closed-loop provenance on wSell
+    const qBuySf = (await (
+      await fetch(`${sSellFail.baseUrl}/v1/quote`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-beta-token": sessSf.sessionToken },
+        body: JSON.stringify({
+          chain: "base",
+          side: "buy",
+          tokenIn: DEFAULT_FAR_USDC,
+          tokenOut: BASE_TOKEN,
+          payTotal: "10000000",
+          slippageBps: 300,
+          userFarId: farSf.account.accountId,
+        }),
+      })
+    ).json()) as { quoteId: string; depositAddress: string; unsignedPaymentPayload: string };
+    const buySfRes = await fetch(`${sSellFail.baseUrl}/v1/fill`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessSf.sessionToken },
+      body: JSON.stringify({
+        quoteId: qBuySf.quoteId,
+        recipientW: wSell,
+        signedPaymentIntent: farSf.signRawPayload(qBuySf.unsignedPaymentPayload),
+        depositAddress: qBuySf.depositAddress,
+      }),
+    });
+    expect(buySfRes.status).toBe(200);
+
+    const prepSellRes = await fetch(`${sSellFail.baseUrl}/v1/sell-prepare`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessSf.sessionToken },
+      body: JSON.stringify({
+        chain: "base",
+        tokenAddress: BASE_TOKEN,
+        amountIn: "1000000",
+        walletAddressW: wSell,
+        slippageBps: 300,
+        userFarId: farSf.account.accountId,
+      }),
+    });
+    expect(prepSellRes.status).toBe(200);
+    const prepSell = (await prepSellRes.json()) as { quoteId: string };
+
+    const clientSf = new BlindFillClient({ solverUrl: sSellFail.baseUrl, betaToken: sessSf.sessionToken });
+    const sfEvents: FillEvent[] = [];
+    const sfStream = clientSf.subscribeFillEvents(prepSell.quoteId, (ev) => sfEvents.push(ev));
+    await new Promise((r) => setTimeout(r, 15));
+    const sfRes = await fetch(`${sSellFail.baseUrl}/v1/sell-submit`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessSf.sessionToken },
+      body: JSON.stringify({
+        quoteId: prepSell.quoteId,
+        chain: "base",
+        walletAddressW: wSell,
+        userFarId: farSf.account.accountId,
+        signedTxs: { kind: "evm-steps", signedRawTxs: ["0x02f8"] },
+      }),
+    });
+    expect(sfRes.status).toBe(400);
+    await sfStream;
+    expect(sfEvents[sfEvents.length - 1]?.state).toBe("FAILED");
+  });
+
+  it("isolates shared memo-chain depositAddress ownership by (depositAddress, depositMemo) and forwards depositMemo on /v0/status", async () => {
+    const { baseUrl } = await startServer();
+    const { far: farA, session: sessA } = await loginBeta(baseUrl, "OPEN-BETA", rootOf(0xb1));
+    const { far: farB, session: sessB } = await loginBeta(baseUrl, "OPEN-BETA", rootOf(0xb2));
+
+    let quoteCall = 0;
+    const seenUpstreamStatusUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.startsWith(baseUrl)) return origFetch(input, init);
+      if (u === "https://1click.chaindefuser.com/v0/quote") {
+        quoteCall += 1;
+        return new Response(
+          JSON.stringify({
+            quote: {
+              depositAddress: "GSTELLAR_SHARED_POOL",
+              depositMemo: quoteCall === 1 ? "MEMO-USER-A" : "MEMO-USER-B",
+              timeEstimate: 30,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.startsWith("https://1click.chaindefuser.com/v0/status")) {
+        seenUpstreamStatusUrls.push(u);
+        return new Response(JSON.stringify({ status: "PENDING_DEPOSIT" }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    // Both User A and User B receive the SAME shared Stellar depositAddress with distinct memos
+    const qA = await fetch(`${baseUrl}/v1/rail/v0/quote`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessA.sessionToken },
+      body: JSON.stringify({
+        swapType: "FLEX_INPUT",
+        depositType: "ORIGIN_CHAIN",
+        depositMode: "MEMO",
+        recipientType: "CONFIDENTIAL_INTENTS",
+        recipient: farA.account.accountId,
+        refundTo: farA.account.accountId,
+        refundType: "CONFIDENTIAL_INTENTS",
+        originAsset: "nep141:xlm.omft.near",
+        destinationAsset: DEFAULT_FAR_USDC,
+        amount: "0",
+      }),
+    });
+    expect(qA.status).toBe(200);
+
+    const qB = await fetch(`${baseUrl}/v1/rail/v0/quote`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-beta-token": sessB.sessionToken },
+      body: JSON.stringify({
+        swapType: "FLEX_INPUT",
+        depositType: "ORIGIN_CHAIN",
+        depositMode: "MEMO",
+        recipientType: "CONFIDENTIAL_INTENTS",
+        recipient: farB.account.accountId,
+        refundTo: farB.account.accountId,
+        refundType: "CONFIDENTIAL_INTENTS",
+        originAsset: "nep141:xlm.omft.near",
+        destinationAsset: DEFAULT_FAR_USDC,
+        amount: "0",
+      }),
+    });
+    expect(qB.status).toBe(200);
+
+    // User A still owns (GSTELLAR_SHARED_POOL, MEMO-USER-A) even after User B requested the same depositAddress!
+    const stAOk = await fetch(
+      `${baseUrl}/v1/rail/v0/status?depositAddress=GSTELLAR_SHARED_POOL&depositMemo=MEMO-USER-A`,
+      { headers: { "x-beta-token": sessA.sessionToken } },
+    );
+    expect(stAOk.status).toBe(200);
+
+    // User A cannot read User B's memo or omit memo
+    const stACross = await fetch(
+      `${baseUrl}/v1/rail/v0/status?depositAddress=GSTELLAR_SHARED_POOL&depositMemo=MEMO-USER-B`,
+      { headers: { "x-beta-token": sessA.sessionToken } },
+    );
+    expect(stACross.status).toBe(403);
+    const stANoMemo = await fetch(
+      `${baseUrl}/v1/rail/v0/status?depositAddress=GSTELLAR_SHARED_POOL`,
+      { headers: { "x-beta-token": sessA.sessionToken } },
+    );
+    expect(stANoMemo.status).toBe(403);
+
+    // User B owns MEMO-USER-B and cannot read MEMO-USER-A
+    const stBOk = await fetch(
+      `${baseUrl}/v1/rail/v0/status?depositAddress=GSTELLAR_SHARED_POOL&depositMemo=MEMO-USER-B`,
+      { headers: { "x-beta-token": sessB.sessionToken } },
+    );
+    expect(stBOk.status).toBe(200);
+    const stBCross = await fetch(
+      `${baseUrl}/v1/rail/v0/status?depositAddress=GSTELLAR_SHARED_POOL&depositMemo=MEMO-USER-A`,
+      { headers: { "x-beta-token": sessB.sessionToken } },
+    );
+    expect(stBCross.status).toBe(403);
+
+    // Upstream 1Click status requests received exact depositMemo query param
+    expect(seenUpstreamStatusUrls).toHaveLength(2);
+    expect(new URL(seenUpstreamStatusUrls[0]!).searchParams.get("depositMemo")).toBe("MEMO-USER-A");
+    expect(new URL(seenUpstreamStatusUrls[1]!).searchParams.get("depositMemo")).toBe("MEMO-USER-B");
   });
 });

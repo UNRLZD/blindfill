@@ -26,6 +26,7 @@ export interface DepositRequest {
   readonly refundTo?: string;
   readonly refundType?: "ORIGIN_CHAIN" | "CONFIDENTIAL_INTENTS";
   readonly swapType?: "EXACT_INPUT" | "FLEX_INPUT";
+  readonly depositMode?: "SIMPLE" | "MEMO";
   readonly slippageBps?: number;
 }
 
@@ -221,6 +222,7 @@ export type FillEvent =
   | { readonly state: "BUY_BROADCAST"; readonly txHash: string; readonly at: number }
   | { readonly state: "FILLED"; readonly fill: SolverFillResponse; readonly at: number }
   | { readonly state: "REFUND_SUBMITTED" | "REFUNDED"; readonly code?: string; readonly at: number }
+  | { readonly state: "FAILED"; readonly code?: string; readonly at: number }
   | { readonly state: "UNCERTAIN"; readonly txHash: string | null; readonly at: number };
 
 export interface FillStatusSnapshot {

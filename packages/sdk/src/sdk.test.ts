@@ -408,7 +408,7 @@ describe("@unrlzd/blindfill SDK", () => {
     expect(snap.state).toBe("BUY_BROADCAST");
   });
 
-  it("scans token-only zero-gas wallets across Solana, EVM, and NEAR via rpcProxyBaseUrl", async () => {
+  it("scans token-only zero-gas wallets across Solana, EVM, and NEAR via rpcProxyBaseUrl using real getTokenAccountsByOwner", async () => {
     const solW = deriveFreshWallet(TEST_ROOT, "solana", 0).address;
     const baseW = deriveFreshWallet(TEST_ROOT, "base", 1).address;
     const nearW = deriveFreshWallet(TEST_ROOT, "near", 0).address;
@@ -419,7 +419,14 @@ describe("@unrlzd/blindfill SDK", () => {
       seenUrls.push(u);
       const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; params: unknown };
       if (u.endsWith("/solana") && body.method === "getParsedTokenAccountsByOwner") {
-        const [owner, filter] = body.params as [string, { programId?: string }];
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32601, message: "Method not found" } }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/solana") && body.method === "getTokenAccountsByOwner") {
+        const [owner, filter, cfg] = body.params as [string, { programId?: string }, { encoding?: string }];
+        expect(cfg?.encoding).toBe("jsonParsed");
         if (owner === solW && filter?.programId === "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA") {
           return new Response(
             JSON.stringify({
@@ -471,6 +478,7 @@ describe("@unrlzd/blindfill SDK", () => {
     });
 
     expect(seenUrls.every((u) => u.startsWith("https://solver.local/v1/rpc-proxy/"))).toBe(true);
+    expect(report.errors).toEqual([]);
     expect(report.nonZeroWallets.find((w) => w.chain === "solana" && w.address === solW)?.tokenBalances).toEqual([
       { tokenAddress: "BONKMINT", balanceRaw: "555000" },
     ]);
@@ -480,5 +488,110 @@ describe("@unrlzd/blindfill SDK", () => {
     expect(report.nonZeroWallets.find((w) => w.chain === "near" && w.address === nearW)?.tokenBalances).toEqual([
       { tokenAddress: "token.rhealab.near", balanceRaw: "77777" },
     ]);
+  });
+
+  it("reports RPC scan errors explicitly instead of silently returning zero balances", async () => {
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url);
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method: string };
+      if (u.endsWith("/solana") && body.method === "getTokenAccountsByOwner") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32005, message: "RPC rate limit" } }), {
+          status: 200,
+        });
+      }
+      if (u.endsWith("/solana") && body.method === "getBalance") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: 0 } }), { status: 200 });
+      }
+      if (u.endsWith("/near")) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            error: { cause: { name: "UNKNOWN_ACCOUNT" }, message: "account does not exist" },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("upstream down", { status: 503 });
+    };
+
+    const report = await scanDerivedWallets(TEST_ROOT, {
+      maxIndex: 1,
+      chains: ["solana", "near"],
+      rpcProxyBaseUrl: "https://solver.local/v1/rpc-proxy",
+      fetchFn: mockFetch,
+    });
+
+    expect(report.nonZeroWallets).toEqual([]);
+    // Solana token RPC error MUST be surfaced, while NEAR UNKNOWN_ACCOUNT is cleanly treated as empty (no error)
+    expect(report.errors.some((e) => e.chain === "solana" && e.kind === "tokens" && /RPC rate limit/.test(e.error))).toBe(true);
+    expect(report.errors.some((e) => e.chain === "near")).toBe(false);
+  });
+
+  it("enforces depositMode=MEMO, fail-closes missing memo, and forwards depositMemo on /v0/status", async () => {
+    const far = deriveFarAccount(TEST_ROOT);
+    const seenQuoteBodies: Array<Record<string, unknown>> = [];
+    const seenStatusUrls: string[] = [];
+    let omitMemo = false;
+
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/v0/quote")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        seenQuoteBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            correlationId: "corr-memo",
+            quote: {
+              depositAddress: "GXRP_SHARED_ADDR",
+              ...(omitMemo ? {} : { depositMemo: "TAG-9001" }),
+              amountIn: "1000000",
+              amountOut: "990000",
+              minAmountOut: "980000",
+              timeEstimate: 20,
+              deadline: new Date(Date.now() + 600_000).toISOString(),
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/v0/status")) {
+        seenStatusUrls.push(u);
+        return new Response(JSON.stringify({ status: "SUCCESS" }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const rail = new ConfidentialIntentsRail({ baseUrl: "https://solver.local/v1/rail", fetchFn: mockFetch });
+    const dep = await rail.getDepositInstructions({
+      account: far.account,
+      originAsset: "nep141:xrp.omft.near",
+      destinationAsset: "nep141:usdc",
+      amount: "1000000",
+      refundTo: "rRefundAddr",
+    });
+    expect(seenQuoteBodies[0]?.depositMode).toBe("MEMO");
+    expect(dep.depositMemo).toBe("TAG-9001");
+
+    await rail.getRailStatus("GXRP_SHARED_ADDR", "TAG-9001");
+    await rail.waitForStatus("GXRP_SHARED_ADDR", 5_000, "TAG-9001");
+    expect(seenStatusUrls).toHaveLength(2);
+    for (const stUrl of seenStatusUrls) {
+      const parsed = new URL(stUrl);
+      expect(parsed.searchParams.get("depositAddress")).toBe("GXRP_SHARED_ADDR");
+      expect(parsed.searchParams.get("depositMemo")).toBe("TAG-9001");
+    }
+
+    // Fail closed if upstream omits depositMemo on a memo-required chain
+    omitMemo = true;
+    await expect(
+      rail.getDepositInstructions({
+        account: far.account,
+        originAsset: "nep141:ton.omft.near",
+        destinationAsset: "nep141:usdc",
+        amount: "1000000",
+        refundTo: "EQRefundAddr",
+      }),
+    ).rejects.toThrow(/did not return.*depositMemo/i);
   });
 });

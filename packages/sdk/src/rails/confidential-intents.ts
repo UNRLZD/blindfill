@@ -21,6 +21,13 @@ const DEFAULT_ONECLICK_URL = "https://1click.chaindefuser.com";
 const DEFAULT_NEAR_RPC = "https://free.rpc.fastnear.com";
 const DEFAULT_SALT = "252812b3";
 
+const MEMO_REQUIRED_ORIGIN_RE = /^(?:nep141|nep245|1cs_v1):(?:xlm|stellar|xrp|ripple|ton)(?:[.\-:]|$)/i;
+
+/** Returns true when a 1Click origin asset belongs to a shared-address memo chain (Stellar, XRP, TON). */
+export function isMemoRequiredOriginAsset(originAsset: string): boolean {
+  return MEMO_REQUIRED_ORIGIN_RE.test(originAsset.trim());
+}
+
 export interface ConfidentialIntentsOptions {
   /** Direct 1Click base URL (or POC server proxy URL so API keys stay server-side). */
   readonly baseUrl?: string;
@@ -196,6 +203,7 @@ export class ConfidentialIntentsRail implements PrivacyRail {
     const swapType = req.swapType ?? "EXACT_INPUT";
     const refundType = req.refundType ?? (req.refundTo ? "ORIGIN_CHAIN" : "CONFIDENTIAL_INTENTS");
     const refundTo = req.refundTo ?? req.account.accountId;
+    const memoRequired = req.depositMode === "MEMO" || isMemoRequiredOriginAsset(req.originAsset);
     const r = await this.request<QuoteApiResult>("POST", "/v0/quote", {
       dry: false,
       swapType,
@@ -204,6 +212,7 @@ export class ConfidentialIntentsRail implements PrivacyRail {
       destinationAsset: req.destinationAsset,
       amount: req.amount,
       depositType: "ORIGIN_CHAIN",
+      ...(memoRequired ? { depositMode: "MEMO" } : {}),
       recipient: req.account.accountId,
       recipientType: "CONFIDENTIAL_INTENTS",
       refundTo,
@@ -215,9 +224,13 @@ export class ConfidentialIntentsRail implements PrivacyRail {
     if (!r.ok || !q?.depositAddress || (swapType === "EXACT_INPUT" && !hasExactAmounts)) {
       throw new Error(`Deposit quote failed (${r.status}): ${JSON.stringify(r.data).slice(0, 200)}`);
     }
+    const depositMemo = typeof q.depositMemo === "string" && q.depositMemo.trim().length > 0 ? q.depositMemo.trim() : undefined;
+    if (memoRequired && !depositMemo) {
+      throw new Error(`Deposit quote for memo-required asset ${req.originAsset} did not return depositMemo`);
+    }
     return {
       depositAddress: q.depositAddress,
-      ...(typeof q.depositMemo === "string" && q.depositMemo.length > 0 ? { depositMemo: q.depositMemo } : {}),
+      ...(depositMemo ? { depositMemo } : {}),
       amountIn: q.amountIn ?? req.amount,
       expectedOut: q.amountOut ?? "0",
       minAmountOut: q.minAmountOut ?? "0",
@@ -292,7 +305,11 @@ export class ConfidentialIntentsRail implements PrivacyRail {
     return { intentHash: r.data.intentHash, ackMs: r.ms };
   }
 
-  async getRailStatus(depositAddress: string): Promise<RailStatusSnapshot> {
+  async getRailStatus(depositAddress: string, depositMemo?: string): Promise<RailStatusSnapshot> {
+    const qs = new URLSearchParams({ depositAddress });
+    if (depositMemo && depositMemo.trim().length > 0) {
+      qs.set("depositMemo", depositMemo.trim());
+    }
     const r = await this.request<{
       status?: string;
       updatedAt?: string;
@@ -303,7 +320,7 @@ export class ConfidentialIntentsRail implements PrivacyRail {
         destinationChainTxHashes?: Array<{ hash: string }>;
         intentHashes?: string[];
       };
-    }>("GET", `/v0/status?depositAddress=${encodeURIComponent(depositAddress)}`);
+    }>("GET", `/v0/status?${qs.toString()}`);
     if (!r.ok) {
       throw new Error(`1Click status failed (${r.status}): ${r.data?.message ?? "unknown"}`);
     }
@@ -317,11 +334,11 @@ export class ConfidentialIntentsRail implements PrivacyRail {
     };
   }
 
-  async waitForStatus(depositAddress: string, timeoutMs = 45_000): Promise<TxReceipt> {
+  async waitForStatus(depositAddress: string, timeoutMs = 45_000, depositMemo?: string): Promise<TxReceipt> {
     const t0 = performance.now();
     while (performance.now() - t0 < timeoutMs) {
       try {
-        const snap = await this.getRailStatus(depositAddress);
+        const snap = await this.getRailStatus(depositAddress, depositMemo);
         if (["SUCCESS", "REFUNDED", "FAILED"].includes(snap.status)) {
           return {
             status: snap.status as "SUCCESS" | "REFUNDED" | "FAILED",

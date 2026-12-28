@@ -111,6 +111,7 @@ export interface SolverConfig {
   readonly betaInviteCodes: readonly string[];
   readonly betaMaxSwapUsd: number;
   readonly betaMaxSwapsPerHour: number;
+  readonly betaMaxAccountsPerMultiCode?: number;
   readonly codexMaxCallsPerDay: number;
   readonly inviteCodes: readonly string[];
   readonly nearRpcs: readonly [string, string];
@@ -181,6 +182,7 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     betaInviteCodes: betaInviteRaw.split(",").map((s) => s.trim()).filter(Boolean),
     betaMaxSwapUsd: parseBoundedPositiveNum(env.BETA_MAX_SWAP_USD, 500, 1, 50_000),
     betaMaxSwapsPerHour: Math.floor(parseBoundedPositiveNum(env.BETA_MAX_SWAPS_PER_HOUR, 120, 1, 10_000)),
+    betaMaxAccountsPerMultiCode: Math.floor(parseBoundedPositiveNum(env.BETA_MAX_ACCOUNTS_PER_MULTI_CODE, 500, 1, 100_000)),
     codexMaxCallsPerDay: Number(env.CODEX_MAX_CALLS_PER_DAY ?? "300"),
     inviteCodes: inviteRaw.split(",").map((s) => s.trim()).filter(Boolean),
     nearRpcs: [env.NEAR_RPC_1?.trim() || "https://free.rpc.fastnear.com", env.NEAR_RPC_2?.trim() || "https://near.drpc.org"],

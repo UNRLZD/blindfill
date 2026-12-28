@@ -18,6 +18,8 @@ export interface BetaAuthOptions {
   readonly inviteSpecs: readonly string[];
   readonly maxSwapUsd?: number;
   readonly maxSwapsPerHour?: number;
+  readonly maxAccountsPerMultiCode?: number;
+  readonly persistDebounceMs?: number;
   readonly sessionTtlMs?: number;
   readonly challengeTtlMs?: number;
   readonly journalDir?: string;
@@ -39,6 +41,7 @@ export interface BetaSession {
   readonly farAccountId: string;
   readonly maxSwapUsd: number;
   readonly isFoundingBeta: boolean;
+  readonly isDiscounted?: boolean;
   readonly kolId?: string;
   readonly createdAtMs: number;
   readonly expiresAtMs: number;
@@ -149,6 +152,7 @@ interface PendingChallengeRecord {
   readonly publicKeyBytes: Uint8Array;
   readonly challenge: string;
   readonly isFoundingBeta: boolean;
+  readonly isDiscounted: boolean;
   readonly multiUse: boolean;
   readonly kolId?: string;
   readonly ownerFarAccountId?: string;
@@ -164,6 +168,10 @@ interface PersistedBetaBinding {
   totalSwapCount: number;
   totalVolumeUsd: number;
   swapTimestampsMs: number[];
+  originalInviteId?: string;
+  isFoundingBeta?: boolean;
+  isDiscounted?: boolean;
+  firstReferrerKolId?: string;
 }
 
 function roundUsd6(value: number): number {
@@ -327,10 +335,14 @@ export class BetaAuthGuard {
   private readonly accountStatePath?: string;
   private readonly dynamicInvitesPath?: string;
   private readonly referralsPath?: string;
+  private readonly persistDebounceMs: number;
+  private readonly dirtyStores = new Set<"bindings" | "accountBindings" | "referrals">();
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private paused = false;
 
   readonly maxSwapUsd: number;
   readonly maxSwapsPerHour: number;
+  readonly maxAccountsPerMultiCode: number;
   readonly sessionTtlMs: number;
   readonly challengeTtlMs: number;
 
@@ -342,6 +354,13 @@ export class BetaAuthGuard {
     this.now = opts.now ?? (() => Date.now());
     this.maxSwapUsd = validatePositiveFinite("maxSwapUsd", opts.maxSwapUsd ?? 500);
     this.maxSwapsPerHour = Math.floor(validatePositiveFinite("maxSwapsPerHour", opts.maxSwapsPerHour ?? 120));
+    this.maxAccountsPerMultiCode = Math.floor(
+      validatePositiveFinite("maxAccountsPerMultiCode", opts.maxAccountsPerMultiCode ?? 500),
+    );
+    this.persistDebounceMs =
+      typeof opts.persistDebounceMs === "number" && Number.isFinite(opts.persistDebounceMs) && opts.persistDebounceMs > 0
+        ? Math.floor(opts.persistDebounceMs)
+        : 0;
     this.sessionTtlMs = validatePositiveFinite("sessionTtlMs", opts.sessionTtlMs ?? 12 * ONE_HOUR_MS);
     this.challengeTtlMs = validatePositiveFinite("challengeTtlMs", opts.challengeTtlMs ?? 120_000);
 
@@ -451,6 +470,14 @@ export class BetaAuthGuard {
             totalSwapCount: typeof row.totalSwapCount === "number" && Number.isFinite(row.totalSwapCount) ? Math.floor(row.totalSwapCount) : swapTimestampsMs.length,
             totalVolumeUsd: typeof row.totalVolumeUsd === "number" && Number.isFinite(row.totalVolumeUsd) ? roundUsd6(row.totalVolumeUsd) : 0,
             swapTimestampsMs,
+            ...(typeof row.originalInviteId === "string" && row.originalInviteId.trim()
+              ? { originalInviteId: row.originalInviteId.trim() }
+              : {}),
+            ...(typeof row.isFoundingBeta === "boolean" ? { isFoundingBeta: row.isFoundingBeta } : {}),
+            ...(typeof row.isDiscounted === "boolean" ? { isDiscounted: row.isDiscounted } : {}),
+            ...(typeof row.firstReferrerKolId === "string" && row.firstReferrerKolId.trim()
+              ? { firstReferrerKolId: row.firstReferrerKolId.trim() }
+              : {}),
           });
         }
       }
@@ -492,6 +519,14 @@ export class BetaAuthGuard {
             totalSwapCount,
             totalVolumeUsd,
             swapTimestampsMs,
+            ...(typeof row.originalInviteId === "string" && row.originalInviteId.trim()
+              ? { originalInviteId: row.originalInviteId.trim() }
+              : { originalInviteId: inviteId }),
+            ...(typeof row.isFoundingBeta === "boolean" ? { isFoundingBeta: row.isFoundingBeta } : {}),
+            ...(typeof row.isDiscounted === "boolean" ? { isDiscounted: row.isDiscounted } : {}),
+            ...(typeof row.firstReferrerKolId === "string" && row.firstReferrerKolId.trim()
+              ? { firstReferrerKolId: row.firstReferrerKolId.trim() }
+              : {}),
           });
         }
       }
@@ -617,10 +652,14 @@ export class BetaAuthGuard {
     if (!existing) return { revoked: false, inviteId: cleanId };
     this.revokedInviteIds.add(cleanId);
     for (const [tok, sess] of this.sessionsByToken.entries()) {
-      if (sess.inviteId === cleanId) this.sessionsByToken.delete(tok);
+      if (sess.inviteId === cleanId || this.isAccountRevoked(sess.farAccountId)) {
+        this.sessionsByToken.delete(tok);
+      }
     }
     for (const [cid, ch] of this.pendingChallenges.entries()) {
-      if (ch.inviteId === cleanId) this.pendingChallenges.delete(cid);
+      if (ch.inviteId === cleanId || this.isAccountRevoked(ch.farAccountId)) {
+        this.pendingChallenges.delete(cid);
+      }
     }
     const prevDyn = this.dynamicInvites.get(cleanId);
     this.dynamicInvites.set(cleanId, {
@@ -636,19 +675,100 @@ export class BetaAuthGuard {
     return { revoked: true, inviteId: cleanId };
   }
 
+  private schedulePersist(kind: "bindings" | "accountBindings" | "referrals"): void {
+    if (this.persistDebounceMs <= 0) {
+      if (kind === "bindings" && this.statePath) {
+        atomicWriteJson(this.statePath, Object.fromEntries(this.persistedBindings.entries()));
+      } else if (kind === "accountBindings" && this.accountStatePath) {
+        atomicWriteJson(this.accountStatePath, Object.fromEntries(this.accountBindings.entries()));
+      } else if (kind === "referrals" && this.referralsPath) {
+        atomicWriteJson(this.referralsPath, Object.fromEntries(this.userReferrals.entries()));
+      }
+      return;
+    }
+    this.dirtyStores.add(kind);
+    if (!this.persistTimer) {
+      this.persistTimer = setTimeout(() => {
+        this.flush();
+      }, this.persistDebounceMs);
+      this.persistTimer.unref();
+    }
+  }
+
+  /** Flushes any debounced disk writes atomically (safe to call on shutdown or in tests). */
+  flush(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.dirtyStores.has("bindings") && this.statePath) {
+      atomicWriteJson(this.statePath, Object.fromEntries(this.persistedBindings.entries()));
+    }
+    if (this.dirtyStores.has("accountBindings") && this.accountStatePath) {
+      atomicWriteJson(this.accountStatePath, Object.fromEntries(this.accountBindings.entries()));
+    }
+    if (this.dirtyStores.has("referrals") && this.referralsPath) {
+      atomicWriteJson(this.referralsPath, Object.fromEntries(this.userReferrals.entries()));
+    }
+    this.dirtyStores.clear();
+  }
+
   private persistBindings(): void {
     if (!this.statePath) return;
-    atomicWriteJson(this.statePath, Object.fromEntries(this.persistedBindings.entries()));
+    this.schedulePersist("bindings");
   }
 
   private persistAccountBindings(): void {
     if (!this.accountStatePath) return;
-    atomicWriteJson(this.accountStatePath, Object.fromEntries(this.accountBindings.entries()));
+    this.schedulePersist("accountBindings");
   }
 
   private persistReferrals(): void {
     if (!this.referralsPath) return;
-    atomicWriteJson(this.referralsPath, Object.fromEntries(this.userReferrals.entries()));
+    this.schedulePersist("referrals");
+  }
+
+  private findCanonicalAccountBinding(farAccountId: string): PersistedBetaBinding | null {
+    const clean = farAccountId.trim().toLowerCase();
+    const acct = this.accountBindings.get(clean);
+    if (acct) return acct;
+    for (const [invId, row] of this.persistedBindings.entries()) {
+      if (row.boundFarAccountId.toLowerCase() !== clean) continue;
+      const inv = this.invitesById.get(invId);
+      const isFoundingBeta = row.isFoundingBeta ?? Boolean(inv?.isFoundingBeta);
+      const firstReferrerKolId = row.firstReferrerKolId ?? inv?.kolId;
+      const isDiscounted = row.isDiscounted ?? (isFoundingBeta || Boolean(firstReferrerKolId));
+      return {
+        ...row,
+        originalInviteId: row.originalInviteId ?? invId,
+        isFoundingBeta,
+        isDiscounted,
+        ...(firstReferrerKolId ? { firstReferrerKolId } : {}),
+      };
+    }
+    return null;
+  }
+
+  private isAccountRevoked(farAccountId: string): boolean {
+    const clean = farAccountId.trim().toLowerCase();
+    const canonical = this.findCanonicalAccountBinding(clean);
+    if (canonical?.originalInviteId && this.revokedInviteIds.has(canonical.originalInviteId)) {
+      return true;
+    }
+    for (const [invId, row] of this.persistedBindings.entries()) {
+      if (row.boundFarAccountId.toLowerCase() === clean && this.revokedInviteIds.has(invId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private countAccountsBoundToInvite(inviteId: string): number {
+    let count = 0;
+    for (const row of this.accountBindings.values()) {
+      if (row.originalInviteId === inviteId) count += 1;
+    }
+    return count;
   }
 
   private hashAccountForReferral(farAccountId: string): string {
@@ -675,6 +795,7 @@ export class BetaAuthGuard {
     const upper = typeof rawCode === "string" ? rawCode.trim().toUpperCase() : "";
     if (!upper) return null;
     for (const profile of this.userReferrals.values()) {
+      if (this.isAccountRevoked(profile.farAccountId)) continue;
       if (profile.autoCode === upper || profile.customCode === upper) {
         return profile;
       }
@@ -824,29 +945,73 @@ export class BetaAuthGuard {
       throw new Error("Invalid beta invite code");
     }
 
+    if (this.isAccountRevoked(normalizedAccount)) {
+      throw new Error("Beta invite has been revoked");
+    }
+
+    const existingAccount = this.findCanonicalAccountBinding(normalizedAccount);
+
     let inviteId: string;
     let isFoundingBeta: boolean;
+    let isDiscounted: boolean;
     let multiUse: boolean;
     let kolId: string | undefined;
     let ownerFarAccountId: string | undefined;
 
     if (configured) {
       inviteId = configured.inviteId;
-      isFoundingBeta = configured.isFoundingBeta;
       multiUse = Boolean(configured.multiUse);
-      kolId = configured.kolId;
       if (!multiUse) {
         const existingBinding = this.persistedBindings.get(inviteId);
         if (existingBinding && existingBinding.boundFarAccountId !== normalizedAccount) {
           throw new Error("Beta invite code is already bound to another account");
         }
+      } else if (!existingAccount && this.countAccountsBoundToInvite(inviteId) >= this.maxAccountsPerMultiCode) {
+        throw new Error("Multi-use invite code account limit reached");
+      }
+
+      if (existingAccount) {
+        // Pin immutable original invite, tier, and first-referrer attribution
+        inviteId = existingAccount.originalInviteId ?? configured.inviteId;
+        isFoundingBeta = Boolean(existingAccount.isFoundingBeta);
+        kolId = existingAccount.firstReferrerKolId;
+        isDiscounted = Boolean(existingAccount.isDiscounted ?? (isFoundingBeta || Boolean(kolId)));
+      } else {
+        isFoundingBeta = configured.isFoundingBeta;
+        kolId = configured.kolId;
+        isDiscounted = isFoundingBeta || Boolean(kolId);
       }
     } else {
       ownerFarAccountId = referralOwner!.farAccountId;
-      inviteId = `ref-${ownerFarAccountId.slice(0, 12)}`;
-      isFoundingBeta = true;
       multiUse = true;
-      kolId = ownerFarAccountId !== normalizedAccount ? ownerFarAccountId : undefined;
+      const isSelfCode = ownerFarAccountId === normalizedAccount;
+      if (isSelfCode) {
+        if (!existingAccount) {
+          throw new Error("Invalid beta invite code");
+        }
+        inviteId = existingAccount.originalInviteId ?? `ref-${normalizedAccount.slice(0, 12)}`;
+        isFoundingBeta = Boolean(existingAccount.isFoundingBeta);
+        kolId = existingAccount.firstReferrerKolId;
+        isDiscounted = Boolean(existingAccount.isDiscounted ?? (isFoundingBeta || Boolean(kolId)));
+      } else if (existingAccount) {
+        // Existing account re-signing in with another user's code keeps original tier & immutable first referrer
+        inviteId = existingAccount.originalInviteId ?? `ref-${ownerFarAccountId.slice(0, 12)}`;
+        isFoundingBeta = Boolean(existingAccount.isFoundingBeta);
+        kolId = existingAccount.firstReferrerKolId;
+        isDiscounted = Boolean(existingAccount.isDiscounted ?? (isFoundingBeta || Boolean(kolId)));
+      } else {
+        inviteId = `ref-${ownerFarAccountId.slice(0, 12)}`;
+        if (this.countAccountsBoundToInvite(inviteId) >= this.maxAccountsPerMultiCode) {
+          throw new Error("Multi-use invite code account limit reached");
+        }
+        isFoundingBeta = true;
+        isDiscounted = true;
+        kolId = ownerFarAccountId;
+      }
+    }
+
+    if (this.revokedInviteIds.has(inviteId)) {
+      throw new Error("Beta invite has been revoked");
     }
 
     this.pruneChallenges(nowMs);
@@ -863,6 +1028,7 @@ export class BetaAuthGuard {
       publicKeyBytes: rawPubKey32,
       challenge,
       isFoundingBeta,
+      isDiscounted,
       multiUse,
       ...(kolId ? { kolId } : {}),
       ...(ownerFarAccountId ? { ownerFarAccountId } : {}),
@@ -905,13 +1071,21 @@ export class BetaAuthGuard {
       throw new Error("Beta auth challenge has expired");
     }
 
+    if (this.isAccountRevoked(record.farAccountId) || this.revokedInviteIds.has(record.inviteId)) {
+      throw new Error("Beta invite has been revoked");
+    }
+    if (record.ownerFarAccountId && this.isAccountRevoked(record.ownerFarAccountId)) {
+      throw new Error("Referral invite is no longer active");
+    }
+
     if (!record.ownerFarAccountId) {
       const invite = this.invitesById.get(record.inviteId);
-      if (!invite || this.revokedInviteIds.has(record.inviteId)) {
+      const hasExistingAccount = Boolean(this.findCanonicalAccountBinding(record.farAccountId));
+      if (!hasExistingAccount && (!invite || this.revokedInviteIds.has(record.inviteId))) {
         throw new Error("Configured beta invite no longer exists");
       }
       // Re-check permanent 1-to-1 binding for single-use invites to defeat concurrent challenge races.
-      if (!record.multiUse) {
+      if (!record.multiUse && invite) {
         const existingBinding = this.persistedBindings.get(invite.inviteId);
         if (existingBinding && existingBinding.boundFarAccountId !== record.farAccountId) {
           throw new Error("Beta invite code is already bound to another account");
@@ -931,7 +1105,50 @@ export class BetaAuthGuard {
       throw new Error("Invalid Ed25519 signature for beta auth challenge");
     }
 
-    if (!record.multiUse) {
+    const existingAccount = this.findCanonicalAccountBinding(record.farAccountId);
+    const isBrandNewAccount = !existingAccount;
+
+    if (isBrandNewAccount && record.multiUse) {
+      if (this.countAccountsBoundToInvite(record.inviteId) >= this.maxAccountsPerMultiCode) {
+        throw new Error("Multi-use invite code account limit reached");
+      }
+    }
+
+    const effectiveInviteId = existingAccount?.originalInviteId ?? record.inviteId;
+    const effectiveIsFoundingBeta = existingAccount ? Boolean(existingAccount.isFoundingBeta) : record.isFoundingBeta;
+    const effectiveKolId = existingAccount ? existingAccount.firstReferrerKolId : record.kolId;
+    const effectiveIsDiscounted = existingAccount
+      ? Boolean(existingAccount.isDiscounted ?? (effectiveIsFoundingBeta || Boolean(effectiveKolId)))
+      : record.isDiscounted;
+
+    // Always maintain one unified canonical per-account binding so hourly swap limits and
+    // original invite/tier/referrer metadata can never diverge across login codes.
+    const nextAcct: PersistedBetaBinding = existingAccount
+      ? {
+          ...existingAccount,
+          originalInviteId: effectiveInviteId,
+          isFoundingBeta: effectiveIsFoundingBeta,
+          isDiscounted: effectiveIsDiscounted,
+          ...(effectiveKolId ? { firstReferrerKolId: effectiveKolId } : {}),
+          lastActiveAtMs: nowMs,
+        }
+      : {
+          boundFarAccountId: record.farAccountId,
+          boundAtMs: nowMs,
+          firstLoginAtMs: nowMs,
+          lastActiveAtMs: nowMs,
+          totalSwapCount: 0,
+          totalVolumeUsd: 0,
+          swapTimestampsMs: [],
+          originalInviteId: effectiveInviteId,
+          isFoundingBeta: effectiveIsFoundingBeta,
+          isDiscounted: effectiveIsDiscounted,
+          ...(effectiveKolId ? { firstReferrerKolId: effectiveKolId } : {}),
+        };
+    this.accountBindings.set(record.farAccountId, nextAcct);
+    this.persistAccountBindings();
+
+    if (!record.multiUse && !record.ownerFarAccountId) {
       const existingBinding = this.persistedBindings.get(record.inviteId);
       const nextBinding: PersistedBetaBinding = existingBinding
         ? {
@@ -946,35 +1163,19 @@ export class BetaAuthGuard {
             totalSwapCount: 0,
             totalVolumeUsd: 0,
             swapTimestampsMs: [],
+            originalInviteId: effectiveInviteId,
+            isFoundingBeta: effectiveIsFoundingBeta,
+            isDiscounted: effectiveIsDiscounted,
+            ...(effectiveKolId ? { firstReferrerKolId: effectiveKolId } : {}),
           };
       this.persistedBindings.set(record.inviteId, nextBinding);
       this.persistBindings();
-    } else {
-      const existingAcct = this.accountBindings.get(record.farAccountId);
-      const nextAcct: PersistedBetaBinding = existingAcct
-        ? {
-            ...existingAcct,
-            lastActiveAtMs: nowMs,
-          }
-        : {
-            boundFarAccountId: record.farAccountId,
-            boundAtMs: nowMs,
-            firstLoginAtMs: nowMs,
-            lastActiveAtMs: nowMs,
-            totalSwapCount: 0,
-            totalVolumeUsd: 0,
-            swapTimestampsMs: [],
-          };
-      this.accountBindings.set(record.farAccountId, nextAcct);
-      this.persistAccountBindings();
-
-      if (record.ownerFarAccountId && record.ownerFarAccountId !== record.farAccountId) {
-        const ownerProfile = this.ensureUserReferralProfile(record.ownerFarAccountId);
-        const friendHash = this.hashAccountForReferral(record.farAccountId);
-        if (!ownerProfile.referredAccountHashes.includes(friendHash)) {
-          ownerProfile.referredAccountHashes.push(friendHash);
-          this.persistReferrals();
-        }
+    } else if (isBrandNewAccount && record.ownerFarAccountId && record.ownerFarAccountId !== record.farAccountId) {
+      const ownerProfile = this.ensureUserReferralProfile(record.ownerFarAccountId);
+      const friendHash = this.hashAccountForReferral(record.farAccountId);
+      if (!ownerProfile.referredAccountHashes.includes(friendHash)) {
+        ownerProfile.referredAccountHashes.push(friendHash);
+        this.persistReferrals();
       }
     }
 
@@ -986,11 +1187,12 @@ export class BetaAuthGuard {
     const session: BetaSession = {
       sessionToken,
       tier: "beta_invite",
-      inviteId: record.inviteId,
+      inviteId: effectiveInviteId,
       farAccountId: record.farAccountId,
       maxSwapUsd: this.maxSwapUsd,
-      isFoundingBeta: record.isFoundingBeta,
-      ...(record.kolId ? { kolId: record.kolId } : {}),
+      isFoundingBeta: effectiveIsFoundingBeta,
+      isDiscounted: effectiveIsDiscounted,
+      ...(effectiveKolId ? { kolId: effectiveKolId } : {}),
       createdAtMs: nowMs,
       expiresAtMs: nowMs + this.sessionTtlMs,
     };
@@ -1002,19 +1204,14 @@ export class BetaAuthGuard {
     if (!token) return null;
     const sess = this.sessionsByToken.get(token);
     if (!sess) return null;
-    if (this.now() >= sess.expiresAtMs) {
+    if (this.now() >= sess.expiresAtMs || this.revokedInviteIds.has(sess.inviteId) || this.isAccountRevoked(sess.farAccountId)) {
       this.sessionsByToken.delete(token);
       return null;
     }
     return sess;
   }
 
-  private isMultiUseSession(session: BetaSession): boolean {
-    if (session.inviteId.startsWith("ref-")) return true;
-    return Boolean(this.invitesById.get(session.inviteId)?.multiUse);
-  }
-
-  /** Enforces pause, expiry, and sliding hourly rate limit (used on sells so winning exits are never trapped by buy caps). */
+  /** Enforces pause, expiry, revocation, and unified per-account sliding hourly rate limit. */
   assertRateLimitAllowed(session: BetaSession): void {
     if (this.paused) {
       throw new Error("Beta mode is paused by operator");
@@ -1023,9 +1220,10 @@ export class BetaAuthGuard {
     if (nowMs >= session.expiresAtMs) {
       throw new Error("Beta session has expired");
     }
-    const binding = this.isMultiUseSession(session)
-      ? this.accountBindings.get(session.farAccountId.toLowerCase())
-      : this.persistedBindings.get(session.inviteId);
+    if (this.revokedInviteIds.has(session.inviteId) || this.isAccountRevoked(session.farAccountId)) {
+      throw new Error("Beta invite has been revoked");
+    }
+    const binding = this.findCanonicalAccountBinding(session.farAccountId) ?? this.persistedBindings.get(session.inviteId);
     const recentSwaps = (binding?.swapTimestampsMs ?? []).filter((t) => nowMs - t < ONE_HOUR_MS);
     if (recentSwaps.length >= this.maxSwapsPerHour) {
       throw new Error(`Beta rate limit reached (${this.maxSwapsPerHour} swaps/hr)`);
@@ -1048,25 +1246,45 @@ export class BetaAuthGuard {
       throw new Error("Swap amount must be positive");
     }
     const nowMs = this.now();
-    const isMulti = this.isMultiUseSession(session);
     const farKey = session.farAccountId.toLowerCase();
-    const prev = isMulti ? this.accountBindings.get(farKey) : this.persistedBindings.get(session.inviteId);
-    const recentSwaps = (prev?.swapTimestampsMs ?? []).filter((t) => nowMs - t < ONE_HOUR_MS);
-    recentSwaps.push(nowMs);
-    const next: PersistedBetaBinding = {
-      boundFarAccountId: prev?.boundFarAccountId ?? farKey,
-      boundAtMs: prev?.boundAtMs ?? session.createdAtMs,
-      firstLoginAtMs: prev?.firstLoginAtMs ?? session.createdAtMs,
+    const prevAcct = this.findCanonicalAccountBinding(farKey);
+    const recentAcctSwaps = (prevAcct?.swapTimestampsMs ?? []).filter((t) => nowMs - t < ONE_HOUR_MS);
+    recentAcctSwaps.push(nowMs);
+    const nextAcct: PersistedBetaBinding = {
+      ...(prevAcct ?? {}),
+      boundFarAccountId: farKey,
+      boundAtMs: prevAcct?.boundAtMs ?? session.createdAtMs,
+      firstLoginAtMs: prevAcct?.firstLoginAtMs ?? session.createdAtMs,
       lastActiveAtMs: nowMs,
-      totalSwapCount: (prev?.totalSwapCount ?? 0) + 1,
-      totalVolumeUsd: roundUsd6((prev?.totalVolumeUsd ?? 0) + usdAmount),
-      swapTimestampsMs: recentSwaps,
+      totalSwapCount: (prevAcct?.totalSwapCount ?? 0) + 1,
+      totalVolumeUsd: roundUsd6((prevAcct?.totalVolumeUsd ?? 0) + usdAmount),
+      swapTimestampsMs: recentAcctSwaps,
+      originalInviteId: prevAcct?.originalInviteId ?? session.inviteId,
+      isFoundingBeta: prevAcct?.isFoundingBeta ?? session.isFoundingBeta,
+      isDiscounted: prevAcct?.isDiscounted ?? (session.isDiscounted ?? (session.isFoundingBeta || Boolean(session.kolId))),
+      ...(prevAcct?.firstReferrerKolId ?? session.kolId
+        ? { firstReferrerKolId: prevAcct?.firstReferrerKolId ?? session.kolId }
+        : {}),
     };
-    if (isMulti) {
-      this.accountBindings.set(farKey, next);
-      this.persistAccountBindings();
-    } else {
-      this.persistedBindings.set(session.inviteId, next);
+    this.accountBindings.set(farKey, nextAcct);
+    this.persistAccountBindings();
+
+    const singleInviteId = nextAcct.originalInviteId ?? session.inviteId;
+    const singleInv = this.invitesById.get(singleInviteId);
+    if (singleInv && !singleInv.multiUse) {
+      const prevInv = this.persistedBindings.get(singleInviteId);
+      const recentInvSwaps = (prevInv?.swapTimestampsMs ?? []).filter((t) => nowMs - t < ONE_HOUR_MS);
+      recentInvSwaps.push(nowMs);
+      this.persistedBindings.set(singleInviteId, {
+        ...(prevInv ?? {}),
+        boundFarAccountId: prevInv?.boundFarAccountId ?? farKey,
+        boundAtMs: prevInv?.boundAtMs ?? session.createdAtMs,
+        firstLoginAtMs: prevInv?.firstLoginAtMs ?? session.createdAtMs,
+        lastActiveAtMs: nowMs,
+        totalSwapCount: (prevInv?.totalSwapCount ?? 0) + 1,
+        totalVolumeUsd: roundUsd6((prevInv?.totalVolumeUsd ?? 0) + usdAmount),
+        swapTimestampsMs: recentInvSwaps,
+      });
       this.persistBindings();
     }
   }

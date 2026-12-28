@@ -12,6 +12,7 @@ export {
   ConfidentialIntentsRail,
   encodePayloadBytes,
   formatEd25519Key,
+  isMemoRequiredOriginAsset,
   parseEd25519Key,
   verifyTransferIntentPayload,
   type ConfidentialIntentsOptions,
@@ -36,6 +37,7 @@ export {
 export {
   scanDerivedWallets,
   type PublicRpcConfig,
+  type SovereignScanError,
   type SovereignScanReport,
   type SovereignTokenBalance,
   type SovereignWalletFinding,

@@ -250,6 +250,11 @@ export interface SolverDependencies {
     SettlementHealthMonitor,
     "getSnapshot" | "recordSuccess" | "recordFailure" | "stop"
   >;
+  readonly trustProxy?: boolean;
+  readonly checkCodeGlobalMissLimit?: number;
+  readonly maxFillStreamsPerAccount?: number;
+  readonly maxFillStreamsGlobal?: number;
+  readonly maxFillStreamLifetimeMs?: number;
 }
 
 async function readBody<T>(req: IncomingMessage): Promise<T> {
@@ -372,12 +377,39 @@ const MAX_ALLOWED_RAIL_DEPOSITS = 10_000;
 const BETA_CHALLENGE_RATE_LIMIT_MAX = 20;
 const BETA_CHALLENGE_RATE_WINDOW_MS = 10 * 60_000;
 const CHECK_CODE_MISS_LIMIT = 5;
+const CHECK_CODE_GLOBAL_MISS_LIMIT_DEFAULT = 60;
 const CHECK_CODE_MISS_WINDOW_MS = 30_000;
 const RPC_BROADCAST_RATE_LIMIT_MAX = 20;
 const RPC_BROADCAST_RATE_WINDOW_MS = 60_000;
 const FILL_TRACKER_TTL_MS = 15 * 60_000;
 const FILL_TRACKER_MAX_ENTRIES = 2_000;
+const MAX_FILL_STREAMS_PER_ACCOUNT_DEFAULT = 4;
+const MAX_FILL_STREAMS_GLOBAL_DEFAULT = 200;
+const MAX_FILL_STREAM_LIFETIME_MS_DEFAULT = 5 * 60_000;
 const RAIL_TOKENS_CACHE_TTL_MS = 5 * 60_000;
+
+function normalizeIp(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.toLowerCase().startsWith("::ffff:")) {
+    return trimmed.slice(7);
+  }
+  return trimmed;
+}
+
+function isPrivateOrLoopbackIp(raw: string): boolean {
+  const ip = normalizeIp(raw).toLowerCase();
+  if (!ip || ip === "::1" || ip === "localhost") return true;
+  if (ip.startsWith("127.") || ip.startsWith("10.") || ip.startsWith("192.168.")) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+  if (ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("fe80:")) return true;
+  return false;
+}
+
+function railDepositKey(depositAddress: string, depositMemo?: string): string {
+  const addr = depositAddress.trim();
+  const memo = typeof depositMemo === "string" ? depositMemo.trim() : "";
+  return `${addr}:${memo}`;
+}
 
 interface TrackedFillRecord {
   readonly quoteId: string;
@@ -388,14 +420,13 @@ interface TrackedFillRecord {
   readonly subscribers: Set<(ev: FillEvent) => void>;
 }
 
-const TERMINAL_FILL_STATES = new Set<FillEvent["state"]>(["FILLED", "REFUNDED", "UNCERTAIN"]);
+const TERMINAL_FILL_STATES = new Set<FillEvent["state"]>(["FILLED", "REFUNDED", "UNCERTAIN", "FAILED"]);
 
 const RPC_READ_METHODS_BY_CHAIN: Readonly<Record<ChainId, ReadonlySet<string>>> = {
   solana: new Set([
     "getBalance",
     "getAccountInfo",
     "getTokenAccountsByOwner",
-    "getParsedTokenAccountsByOwner",
     "getTokenAccountBalance",
     "getLatestBlockhash",
   ]),
@@ -444,10 +475,18 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
   const allowedRailDeposits = new Map<string, RailDepositOwner>();
   const betaChallengeHitsByIp = new Map<string, number[]>();
   const checkCodeMissesByIp = new Map<string, number[]>();
+  let checkCodeGlobalMisses: number[] = [];
   const rpcBroadcastHitsBySession = new Map<string, number[]>();
   let railTokensCache: { readonly text: string; readonly fetchedAtMs: number } | null = null;
   const activeStreams = new Set<() => void>();
   const activeStreamsByIp = new Map<string, number>();
+  let activeFillStreamsGlobal = 0;
+  const activeFillStreamsByAccount = new Map<string, number>();
+  const trustProxy = Boolean(deps.trustProxy);
+  const checkCodeGlobalMissLimit = deps.checkCodeGlobalMissLimit ?? CHECK_CODE_GLOBAL_MISS_LIMIT_DEFAULT;
+  const maxFillStreamsPerAccount = deps.maxFillStreamsPerAccount ?? MAX_FILL_STREAMS_PER_ACCOUNT_DEFAULT;
+  const maxFillStreamsGlobal = deps.maxFillStreamsGlobal ?? MAX_FILL_STREAMS_GLOBAL_DEFAULT;
+  const maxFillStreamLifetimeMs = deps.maxFillStreamLifetimeMs ?? MAX_FILL_STREAM_LIFETIME_MS_DEFAULT;
   const chainMutex = deps.chainMutex ?? new AsyncKeyedMutex();
   const attestationProvider = deps.attestationProvider ?? new DstackAttestationProvider();
   const { config, ledger, demoGuard, settlement, executors } = deps;
@@ -467,11 +506,24 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
   }
 
   function clientIpOf(req: IncomingMessage): string {
-    return (
-      (typeof req.headers["x-forwarded-for"] === "string" ? req.headers["x-forwarded-for"].split(",")[0]?.trim() : undefined) ||
-      req.socket.remoteAddress ||
-      "unknown"
-    );
+    const remote = normalizeIp(req.socket.remoteAddress ?? "");
+    if (trustProxy) {
+      const cfIp = typeof req.headers["cf-connecting-ip"] === "string" ? normalizeIp(req.headers["cf-connecting-ip"]) : "";
+      if (cfIp) return cfIp;
+      const xff = typeof req.headers["x-forwarded-for"] === "string" ? req.headers["x-forwarded-for"] : "";
+      if (xff) {
+        const parts = xff
+          .split(",")
+          .map((p) => normalizeIp(p))
+          .filter(Boolean);
+        // Take the rightmost non-private IP (appended by trusted edge proxy), never client-controlled leftmost entry
+        for (let i = parts.length - 1; i >= 0; i--) {
+          if (!isPrivateOrLoopbackIp(parts[i]!)) return parts[i]!;
+        }
+        if (parts.length > 0) return parts[parts.length - 1]!;
+      }
+    }
+    return remote || "unknown";
   }
 
   function checkBetaChallengeRateLimit(req: IncomingMessage): boolean {
@@ -493,6 +545,11 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
   }
 
   function getCheckCodeRateLimitRetrySec(req: IncomingMessage, nowMs = Date.now()): number {
+    checkCodeGlobalMisses = checkCodeGlobalMisses.filter((t) => nowMs - t < CHECK_CODE_MISS_WINDOW_MS);
+    if (checkCodeGlobalMisses.length >= checkCodeGlobalMissLimit) {
+      const oldestGlobal = checkCodeGlobalMisses[0]!;
+      return Math.max(1, Math.ceil((oldestGlobal + CHECK_CODE_MISS_WINDOW_MS - nowMs) / 1_000));
+    }
     const ip = clientIpOf(req);
     const recent = (checkCodeMissesByIp.get(ip) ?? []).filter((t) => nowMs - t < CHECK_CODE_MISS_WINDOW_MS);
     checkCodeMissesByIp.set(ip, recent);
@@ -502,6 +559,8 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
   }
 
   function recordCheckCodeMiss(req: IncomingMessage, nowMs = Date.now()): void {
+    checkCodeGlobalMisses = checkCodeGlobalMisses.filter((t) => nowMs - t < CHECK_CODE_MISS_WINDOW_MS);
+    checkCodeGlobalMisses.push(nowMs);
     const ip = clientIpOf(req);
     const recent = (checkCodeMissesByIp.get(ip) ?? []).filter((t) => nowMs - t < CHECK_CODE_MISS_WINDOW_MS);
     recent.push(nowMs);
@@ -531,16 +590,24 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
     return true;
   }
 
+  function isFillTerminal(rec: TrackedFillRecord): boolean {
+    return rec.events.some((ev) => TERMINAL_FILL_STATES.has(ev.state));
+  }
+
   function pruneFillTracker(nowMs = Date.now()): void {
     for (const [qid, rec] of fillTracker.entries()) {
       if (rec.subscribers.size === 0 && nowMs - rec.updatedAtMs > FILL_TRACKER_TTL_MS) {
         fillTracker.delete(qid);
       }
     }
-    while (fillTracker.size > FILL_TRACKER_MAX_ENTRIES) {
-      const oldest = fillTracker.keys().next().value;
-      if (oldest === undefined) break;
-      fillTracker.delete(oldest);
+    if (fillTracker.size > FILL_TRACKER_MAX_ENTRIES) {
+      // Never evict an active in-flight (!terminal) fill; evict only oldest completed or expired records.
+      for (const [qid, rec] of fillTracker.entries()) {
+        if (fillTracker.size <= FILL_TRACKER_MAX_ENTRIES) break;
+        if (isFillTerminal(rec) || (rec.subscribers.size === 0 && nowMs - rec.updatedAtMs > FILL_TRACKER_TTL_MS)) {
+          fillTracker.delete(qid);
+        }
+      }
     }
   }
 
@@ -584,6 +651,12 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
     }
   }
 
+  function emitTerminalFillIfMissing(quoteId: string, ev: FillEvent, farAccountId?: string): void {
+    const rec = fillTracker.get(quoteId);
+    if (rec && isFillTerminal(rec)) return;
+    emitFillEvent(quoteId, ev, farAccountId);
+  }
+
   function toFillStatusSnapshot(rec: TrackedFillRecord): FillStatusSnapshot {
     const last = rec.events[rec.events.length - 1];
     return {
@@ -595,8 +668,19 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
     };
   }
 
-  function registerRailDeposit(depositAddress: string, owner: RailDepositOwner): void {
-    allowedRailDeposits.set(depositAddress, owner);
+  function registerRailDeposit(depositAddress: string, owner: RailDepositOwner, depositMemo?: string): void {
+    const key = railDepositKey(depositAddress, depositMemo);
+    const existing = allowedRailDeposits.get(key);
+    if (
+      existing &&
+      existing.kind === "beta" &&
+      owner.kind === "beta" &&
+      existing.farAccountId !== owner.farAccountId
+    ) {
+      // Never overwrite an existing user's ownership of an identical (depositAddress, depositMemo) pair
+      return;
+    }
+    allowedRailDeposits.set(key, owner);
     while (allowedRailDeposits.size > MAX_ALLOWED_RAIL_DEPOSITS) {
       const oldest = allowedRailDeposits.keys().next().value;
       if (oldest === undefined) break;
@@ -604,8 +688,8 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
     }
   }
 
-  function isRailDepositPermitted(depositAddress: string, betaSession: BetaSession | null): boolean {
-    const owner = allowedRailDeposits.get(depositAddress);
+  function isRailDepositPermitted(depositAddress: string, betaSession: BetaSession | null, depositMemo?: string): boolean {
+    const owner = allowedRailDeposits.get(railDepositKey(depositAddress, depositMemo));
     if (!owner) return false;
     if (owner.kind === "solver") return true;
     return Boolean(betaSession && owner.farAccountId === betaSession.farAccountId.toLowerCase());
@@ -1169,6 +1253,30 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           return;
         }
 
+        // If already terminal, replay completed events and close immediately without consuming a live stream slot.
+        if (isFillTerminal(record)) {
+          res.writeHead(200, {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache, no-transform",
+            connection: "keep-alive",
+            "x-accel-buffering": "no",
+            ...(cors ? { "access-control-allow-origin": cors, vary: "Origin" } : {}),
+          });
+          for (const ev of record.events) {
+            res.write(`data: ${JSON.stringify(ev)}\n\n`);
+          }
+          res.end();
+          return;
+        }
+
+        const acctStreams = activeFillStreamsByAccount.get(callerFarId) ?? 0;
+        if (acctStreams >= maxFillStreamsPerAccount || activeFillStreamsGlobal >= maxFillStreamsGlobal) {
+          sendJson(res, 429, { error: "Too many concurrent fill event streams" }, cors);
+          return;
+        }
+        activeFillStreamsGlobal += 1;
+        activeFillStreamsByAccount.set(callerFarId, acctStreams + 1);
+
         res.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache, no-transform",
@@ -1176,15 +1284,22 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           "x-accel-buffering": "no",
           ...(cors ? { "access-control-allow-origin": cors, vary: "Origin" } : {}),
         });
+        res.write(": connected\n\n");
         let closed = false;
         let pingTimer: ReturnType<typeof setInterval> | null = null;
+        let lifetimeTimer: ReturnType<typeof setTimeout> | null = null;
         let listener: ((ev: FillEvent) => void) | null = null;
         const cleanup = () => {
           if (closed) return;
           closed = true;
           if (pingTimer) clearInterval(pingTimer);
+          if (lifetimeTimer) clearTimeout(lifetimeTimer);
           if (listener) record.subscribers.delete(listener);
           activeStreams.delete(cleanup);
+          activeFillStreamsGlobal = Math.max(0, activeFillStreamsGlobal - 1);
+          const nextAcct = (activeFillStreamsByAccount.get(callerFarId) ?? 1) - 1;
+          if (nextAcct <= 0) activeFillStreamsByAccount.delete(callerFarId);
+          else activeFillStreamsByAccount.set(callerFarId, nextAcct);
           try {
             res.end();
           } catch {}
@@ -1215,6 +1330,9 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         pingTimer = setInterval(() => {
           if (!closed) res.write(": ping\n\n");
         }, 20_000);
+        pingTimer.unref();
+        lifetimeTimer = setTimeout(cleanup, maxFillStreamLifetimeMs);
+        lifetimeTimer.unref();
         return;
       }
 
@@ -1689,9 +1807,29 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           sendJson(res, 401, { error: "Invalid or expired beta session" }, cors);
           return;
         }
-        if (deps.demoModeOnly && req.method === "POST" && !sess && !betaSession) {
+        if (deps.demoModeOnly && (req.method === "POST" || ocPath === "/v0/status") && !sess && !betaSession) {
           sendJson(res, 401, { error: "Valid demo or beta session required" }, cors);
           return;
+        }
+
+        if (req.method === "GET" && ocPath === "/v0/status") {
+          const dep = url.searchParams.get("depositAddress")?.trim() ?? "";
+          const memo = url.searchParams.get("depositMemo")?.trim() || undefined;
+          if (!dep) {
+            sendJson(res, 400, { error: "depositAddress is required" }, cors);
+            return;
+          }
+          if (betaSession) {
+            if (!isRailDepositPermitted(dep, betaSession, memo)) {
+              sendJson(res, 403, { error: "Deposit status permitted only for your session quotes" }, cors);
+              return;
+            }
+          } else if (deps.demoModeOnly || sess) {
+            if (!isRailDepositPermitted(dep, null, memo)) {
+              sendJson(res, 403, { error: "Demo deposit status permitted only for Solver quote deposits" }, cors);
+              return;
+            }
+          }
         }
 
         let rawBody: string | undefined;
@@ -1806,11 +1944,12 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         }
         if (ocPath === "/v0/quote" && r.ok) {
           try {
-            const qj = JSON.parse(text) as { quote?: { depositAddress?: string } };
+            const qj = JSON.parse(text) as { quote?: { depositAddress?: string; depositMemo?: string } };
             if (qj.quote?.depositAddress) {
               registerRailDeposit(
                 qj.quote.depositAddress,
                 betaSession ? { kind: "beta", farAccountId: betaSession.farAccountId.toLowerCase() } : { kind: "solver" },
+                qj.quote.depositMemo,
               );
             }
           } catch {}
@@ -1922,7 +2061,9 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         }
 
         const feeMode: TradeFeeMode = betaSession ? "terminal" : sess ? "demo" : "partner_sdk";
-        const isDiscounted = betaSession ? betaSession.isFoundingBeta || Boolean(betaSession.kolId) : false;
+        const isDiscounted = betaSession
+          ? Boolean(betaSession.isDiscounted ?? (betaSession.isFoundingBeta || Boolean(betaSession.kolId)))
+          : false;
         const demoBuySpreadBps = config.fees.buyFeeBps;
         const computeBuyFeeFor = (swapUsd: number) =>
           computeTradeFee(
@@ -2271,6 +2412,8 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
                   { state: "REFUNDED", code: classifiedBuyErr.code, at: Date.now() },
                   verifiedSignerId,
                 );
+              } else {
+                emitFillEvent(body.quoteId, { state: "UNCERTAIN", txHash: null, at: Date.now() }, verifiedSignerId);
               }
             } catch (credErr) {
               deps.settlementHealthMonitor?.recordFailure(credErr);
@@ -2348,6 +2491,12 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           sendJson(res, 200, resp, cors);
           return;
         } catch (err) {
+          const classifiedFillErr = classifySolverError(err);
+          emitTerminalFillIfMissing(
+            body.quoteId,
+            { state: "FAILED", code: classifiedFillErr.code, at: Date.now() },
+            stored.expectedUserFarId,
+          );
           ledger.release(body.quoteId);
           throw err;
         }
@@ -2396,7 +2545,9 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
           );
         }
         const sellFeeMode: TradeFeeMode = betaSession ? "terminal" : sess ? "demo" : "partner_sdk";
-        const sellIsDiscounted = betaSession ? betaSession.isFoundingBeta || Boolean(betaSession.kolId) : false;
+        const sellIsDiscounted = betaSession
+          ? Boolean(betaSession.isDiscounted ?? (betaSession.isFoundingBeta || Boolean(betaSession.kolId)))
+          : false;
         const estSellFee =
           sellFeeMode === "terminal"
             ? computeTradeFee(
@@ -2428,6 +2579,7 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
                   config.fees,
                 );
         const sellOwnerFarId = betaSession?.farAccountId ?? sess?.farAccountId ?? body.userFarId;
+        registerTrackedFill(sellQuoteId, sellOwnerFarId);
         sellQuotes.set(sellQuoteId, {
           chain: body.chain,
           tokenAddress,
@@ -2482,161 +2634,175 @@ export function createSolverServer(deps: SolverDependencies): { server: Server; 
         sellQuotes.delete(body.quoteId);
 
         const ex = executors[sq.chain];
-        if (!ex) throw new Error(`Executor for ${sq.chain} not configured`);
+        if (!ex) {
+          emitTerminalFillIfMissing(body.quoteId, { state: "FAILED", code: "UNKNOWN_CHAIN", at: Date.now() }, sq.userFarId);
+          throw new Error(`Executor for ${sq.chain} not configured`);
+        }
 
         const tStart = performance.now();
         const traceSteps: TraceStep[] = [];
-        emitFillEvent(body.quoteId, { state: "BUY_STARTED", at: Date.now() }, sq.userFarId);
-        // Run closed-loop balance check, on-chain sell execution, receipt claim, and position decrement
-        // atomically inside chainMutex so concurrent partial sells on the same W can never race.
-        const { sold, remainingPos } = await chainMutex.runExclusive(sq.chain, async () => {
-          if (!ledger.verifyClosedLoopSell(sq.chain, sq.walletAddressW, sq.tokenAddress, BigInt(sq.amountIn))) {
-            throw new Error("Closed-loop compliance guard: W position no longer held");
-          }
-          const soldRes = await ex.submitSell(body);
-          emitFillEvent(body.quoteId, { state: "BUY_BROADCAST", txHash: soldRes.txHash, at: Date.now() }, sq.userFarId);
-          const hashes = [soldRes.txHash, ...(soldRes.additionalTxHashes ?? [])];
-          ledger.claimSellReceipt(sq.chain, body.quoteId, hashes);
-          const rem = ledger.consumeSellPosition(sq.chain, soldRes.walletAddressW, soldRes.tokenAddress, BigInt(soldRes.soldAmount));
-          return { sold: soldRes, remainingPos: rem };
-        });
+        try {
+          emitFillEvent(body.quoteId, { state: "BUY_STARTED", at: Date.now() }, sq.userFarId);
+          // Run closed-loop balance check, on-chain sell execution, receipt claim, and position decrement
+          // atomically inside chainMutex so concurrent partial sells on the same W can never race.
+          const { sold, remainingPos } = await chainMutex.runExclusive(sq.chain, async () => {
+            if (!ledger.verifyClosedLoopSell(sq.chain, sq.walletAddressW, sq.tokenAddress, BigInt(sq.amountIn))) {
+              throw new Error("Closed-loop compliance guard: W position no longer held");
+            }
+            const soldRes = await ex.submitSell(body);
+            emitFillEvent(body.quoteId, { state: "BUY_BROADCAST", txHash: soldRes.txHash, at: Date.now() }, sq.userFarId);
+            const hashes = [soldRes.txHash, ...(soldRes.additionalTxHashes ?? [])];
+            ledger.claimSellReceipt(sq.chain, body.quoteId, hashes);
+            const rem = ledger.consumeSellPosition(sq.chain, soldRes.walletAddressW, soldRes.tokenAddress, BigInt(soldRes.soldAmount));
+            return { sold: soldRes, remainingPos: rem };
+          });
 
-        const isFullClose = remainingPos === 0n;
-        const hasRentReclaimed = Boolean(sold.rentReclaimedNative && BigInt(sold.rentReclaimedNative) > 0n);
-        traceSteps.push({
-          step: "dex-sell",
-          label: isFullClose
-            ? `Sold 100% from W -> Solver float${hasRentReclaimed ? (sq.chain === "solana" ? " + ATA rent closed" : " + gas dust refunded") : ""}`
-            : "Sold partial position from W -> Solver float",
-          ms: sold.chainMs,
-          txHash: sold.txHash,
-          explorerUrl: sold.explorerUrl,
-          detail: `Proceeds $${sold.proceedsUsd.toFixed(3)} · Confirmed on-chain`,
-        });
+          const isFullClose = remainingPos === 0n;
+          const hasRentReclaimed = Boolean(sold.rentReclaimedNative && BigInt(sold.rentReclaimedNative) > 0n);
+          traceSteps.push({
+            step: "dex-sell",
+            label: isFullClose
+              ? `Sold 100% from W -> Solver float${hasRentReclaimed ? (sq.chain === "solana" ? " + ATA rent closed" : " + gas dust refunded") : ""}`
+              : "Sold partial position from W -> Solver float",
+            ms: sold.chainMs,
+            txHash: sold.txHash,
+            explorerUrl: sold.explorerUrl,
+            detail: `Proceeds $${sold.proceedsUsd.toFixed(3)} · Confirmed on-chain`,
+          });
 
-        // 100% unused gas-dust / ATA rent refund on full exit: NEVER tax reclaimed rent/dust with sell fee.
-        const taxableProceedsUsd = computeTaxableSellUsd(sold.proceedsUsd, sold.proceedsNative, sold.rentReclaimedNative);
-        const sellFee =
-          sq.feeMode === "terminal"
-            ? computeTradeFee(
-                {
-                  mode: "terminal",
-                  side: "sell",
-                  usdAmount: taxableProceedsUsd,
-                  isDiscounted: sq.isDiscounted,
-                  kolId: sq.kolId,
-                },
-                config.fees,
-              )
-            : sq.feeMode === "partner_sdk"
+          // 100% unused gas-dust / ATA rent refund on full exit: NEVER tax reclaimed rent/dust with sell fee.
+          const taxableProceedsUsd = computeTaxableSellUsd(sold.proceedsUsd, sold.proceedsNative, sold.rentReclaimedNative);
+          const sellFee =
+            sq.feeMode === "terminal"
               ? computeTradeFee(
                   {
-                    mode: "partner_sdk",
+                    mode: "terminal",
                     side: "sell",
                     usdAmount: taxableProceedsUsd,
+                    isDiscounted: sq.isDiscounted,
+                    kolId: sq.kolId,
                   },
                   config.fees,
                 )
-              : computeTradeFee(
-                  {
-                    mode: "demo",
-                    side: "sell",
-                    usdAmount: taxableProceedsUsd,
-                    demoSpreadBps: config.fees.sellFeeBps,
-                  },
-                  config.fees,
-                );
-        const grossCreditUnits = BigInt(Math.max(1, Math.round(sold.proceedsUsd * 1_000_000)));
-        const creditUnits =
-          grossCreditUnits > sellFee.totalFeeMicroUsdc
-            ? grossCreditUnits - sellFee.totalFeeMicroUsdc
-            : grossCreditUnits;
+              : sq.feeMode === "partner_sdk"
+                ? computeTradeFee(
+                    {
+                      mode: "partner_sdk",
+                      side: "sell",
+                      usdAmount: taxableProceedsUsd,
+                    },
+                    config.fees,
+                  )
+                : computeTradeFee(
+                    {
+                      mode: "demo",
+                      side: "sell",
+                      usdAmount: taxableProceedsUsd,
+                      demoSpreadBps: config.fees.sellFeeBps,
+                    },
+                    config.fees,
+                  );
+          const grossCreditUnits = BigInt(Math.max(1, Math.round(sold.proceedsUsd * 1_000_000)));
+          const creditUnits =
+            grossCreditUnits > sellFee.totalFeeMicroUsdc
+              ? grossCreditUnits - sellFee.totalFeeMicroUsdc
+              : grossCreditUnits;
 
-        // Journal atomic sell-credit obligation BEFORE crediting user's intents.far balance
-        const obId = `sell_${body.quoteId}`;
-        settlement.recordObligation?.({
-          id: obId,
-          depositAddress: sold.txHash,
-          assetId: config.farUsdcAssetId,
-          refundToFarId: sq.userFarId,
-          amount: creditUnits.toString(),
-          state: "SELL_CREDIT_PENDING",
-        });
-        let cred: FinalizedPayment;
-        try {
-          cred = await settlement.creditUserPrivateBalance(
-            sq.userFarId,
-            config.farUsdcAssetId,
-            creditUnits,
-            (refundDep) => settlement.transitionObligation?.(obId, { state: "REFUND_SUBMITTED", refundDepositAddress: refundDep }),
-          );
-        } catch (credErr) {
-          deps.settlementHealthMonitor?.recordFailure(credErr);
-          emitFillEvent(body.quoteId, { state: "UNCERTAIN", txHash: sold.txHash, at: Date.now() }, sq.userFarId);
-          throw new SolverClassifiedError(
-            "On-chain sell succeeded, but private USDC credit is delayed while NEAR Intents recovers. Your credit is journaled for automatic recovery — do not retry.",
-            "CREDIT_PENDING",
-            "vault",
-          );
-        }
-        if (cred.status !== "SUCCESS") {
-          throw new Error(`Private credit ended ${cred.status}`);
-        }
-        deps.settlementHealthMonitor?.recordSuccess();
-        settlement.clearObligation?.(obId);
-        const sellFillId = `sell_${randomUUID().slice(0, 12)}`;
-        if (betaSession && taxableProceedsUsd > 0) {
-          try {
-            deps.betaAuth?.recordSwap(betaSession, taxableProceedsUsd);
-          } catch (e) {
-            logEvent(40, "beta sell telemetry record failed", { err: redactErrorText(e) });
-          }
-        }
-        try {
-          deps.feeLedger?.recordFill({
-            fillId: sellFillId,
-            chain: sq.chain,
-            side: "sell",
-            mode: sq.feeMode,
-            volumeUsd: taxableProceedsUsd,
-            fee: sellFee,
-            kolId: sq.kolId,
+          // Journal atomic sell-credit obligation BEFORE crediting user's intents.far balance
+          const obId = `sell_${body.quoteId}`;
+          settlement.recordObligation?.({
+            id: obId,
+            depositAddress: sold.txHash,
+            assetId: config.farUsdcAssetId,
+            refundToFarId: sq.userFarId,
+            amount: creditUnits.toString(),
+            state: "SELL_CREDIT_PENDING",
           });
-        } catch (e) {
-          logEvent(40, "fee ledger sell record failed", { err: redactErrorText(e) });
-        }
-        if (deps.autoRebalancer) {
-          if (deps.autoRebalancer.notifyFill) {
-            deps.autoRebalancer.notifyFill(sq.chain, "sell", sold.proceedsUsd);
-          } else {
-            void deps.autoRebalancer.triggerCheck(sq.chain).catch(() => {});
+          let cred: FinalizedPayment;
+          try {
+            cred = await settlement.creditUserPrivateBalance(
+              sq.userFarId,
+              config.farUsdcAssetId,
+              creditUnits,
+              (refundDep) => settlement.transitionObligation?.(obId, { state: "REFUND_SUBMITTED", refundDepositAddress: refundDep }),
+            );
+          } catch (credErr) {
+            deps.settlementHealthMonitor?.recordFailure(credErr);
+            emitFillEvent(body.quoteId, { state: "UNCERTAIN", txHash: sold.txHash, at: Date.now() }, sq.userFarId);
+            throw new SolverClassifiedError(
+              "On-chain sell succeeded, but private USDC credit is delayed while NEAR Intents recovers. Your credit is journaled for automatic recovery — do not retry.",
+              "CREDIT_PENDING",
+              "vault",
+            );
           }
-        }
-        traceSteps.push({
-          step: "far-credit",
-          label: "Private intents.far balance credited",
-          ms: cred.settlementMs,
-          detail: `+$${(Number(creditUnits) / 1e6).toFixed(3)} USDC · 0 public NEAR txs`,
-        });
+          if (cred.status !== "SUCCESS") {
+            emitFillEvent(body.quoteId, { state: "UNCERTAIN", txHash: sold.txHash, at: Date.now() }, sq.userFarId);
+            throw new Error(`Private credit ended ${cred.status}`);
+          }
+          deps.settlementHealthMonitor?.recordSuccess();
+          settlement.clearObligation?.(obId);
+          const sellFillId = `sell_${randomUUID().slice(0, 12)}`;
+          if (betaSession && taxableProceedsUsd > 0) {
+            try {
+              deps.betaAuth?.recordSwap(betaSession, taxableProceedsUsd);
+            } catch (e) {
+              logEvent(40, "beta sell telemetry record failed", { err: redactErrorText(e) });
+            }
+          }
+          try {
+            deps.feeLedger?.recordFill({
+              fillId: sellFillId,
+              chain: sq.chain,
+              side: "sell",
+              mode: sq.feeMode,
+              volumeUsd: taxableProceedsUsd,
+              fee: sellFee,
+              kolId: sq.kolId,
+            });
+          } catch (e) {
+            logEvent(40, "fee ledger sell record failed", { err: redactErrorText(e) });
+          }
+          if (deps.autoRebalancer) {
+            if (deps.autoRebalancer.notifyFill) {
+              deps.autoRebalancer.notifyFill(sq.chain, "sell", sold.proceedsUsd);
+            } else {
+              void deps.autoRebalancer.triggerCheck(sq.chain).catch(() => {});
+            }
+          }
+          traceSteps.push({
+            step: "far-credit",
+            label: "Private intents.far balance credited",
+            ms: cred.settlementMs,
+            detail: `+$${(Number(creditUnits) / 1e6).toFixed(3)} USDC · 0 public NEAR txs`,
+          });
 
-        const resp: SolverFillResponse = {
-          fillId: sellFillId,
-          status: "FILLED",
-          chain: sq.chain,
-          txHash: sold.txHash,
-          additionalTxHashes: sold.additionalTxHashes,
-          explorerUrl: sold.explorerUrl,
-          deliveredAmount: sold.proceedsNative,
-          settlementMs: Math.round(performance.now() - tStart),
-          solverChainAddress: ex.getSolverAddress(),
-          recipientW: sold.walletAddressW,
-          creditedIntentHash: cred.intentId,
-          creditedUsd: Number((Number(creditUnits) / 1e6).toFixed(4)),
-          traceSteps,
-        };
-        emitFillEvent(body.quoteId, { state: "FILLED", fill: resp, at: Date.now() }, sq.userFarId);
-        sendJson(res, 200, resp, cors);
-        return;
+          const resp: SolverFillResponse = {
+            fillId: sellFillId,
+            status: "FILLED",
+            chain: sq.chain,
+            txHash: sold.txHash,
+            additionalTxHashes: sold.additionalTxHashes,
+            explorerUrl: sold.explorerUrl,
+            deliveredAmount: sold.proceedsNative,
+            settlementMs: Math.round(performance.now() - tStart),
+            solverChainAddress: ex.getSolverAddress(),
+            recipientW: sold.walletAddressW,
+            creditedIntentHash: cred.intentId,
+            creditedUsd: Number((Number(creditUnits) / 1e6).toFixed(4)),
+            traceSteps,
+          };
+          emitFillEvent(body.quoteId, { state: "FILLED", fill: resp, at: Date.now() }, sq.userFarId);
+          sendJson(res, 200, resp, cors);
+          return;
+        } catch (sellErr) {
+          const classifiedSellErr = classifySolverError(sellErr);
+          emitTerminalFillIfMissing(
+            body.quoteId,
+            { state: "FAILED", code: classifiedSellErr.code, at: Date.now() },
+            sq.userFarId,
+          );
+          throw sellErr;
+        }
       }
 
       sendJson(res, 404, { error: "Not found" }, cors);

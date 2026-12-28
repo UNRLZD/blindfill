@@ -27,6 +27,14 @@ export interface SovereignTokenBalance {
   readonly balanceRaw: string;
 }
 
+export interface SovereignScanError {
+  readonly chain: ChainId;
+  readonly index: number;
+  readonly address: string;
+  readonly kind: "native" | "tokens";
+  readonly error: string;
+}
+
 export interface SovereignWalletFinding {
   readonly chain: ChainId;
   readonly index: number;
@@ -42,6 +50,7 @@ export interface SovereignScanReport {
   readonly farAccountId: string;
   readonly scannedIndices: number;
   readonly nonZeroWallets: readonly SovereignWalletFinding[];
+  readonly errors: readonly SovereignScanError[];
   readonly allDerivedCount: number;
 }
 
@@ -58,8 +67,20 @@ async function rpcPost(
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     signal: AbortSignal.timeout(10_000),
   });
-  const j = (await r.json()) as { result?: unknown; error?: { message?: string } };
-  if (j.error) throw new Error(j.error.message ?? "RPC error");
+  if (!r.ok) {
+    const snippet = await r.text().catch(() => "");
+    throw new Error(`RPC HTTP ${r.status}${snippet ? `: ${snippet.slice(0, 120)}` : ""}`);
+  }
+  const j = (await r.json()) as {
+    result?: unknown;
+    error?: { message?: string; cause?: { name?: string }; data?: unknown };
+  };
+  if (j.error) {
+    const detail = j.error.cause?.name
+      ? `${j.error.cause.name}: ${j.error.message ?? "RPC error"}`
+      : (j.error.message ?? "RPC error");
+    throw new Error(detail);
+  }
   return j.result;
 }
 
@@ -78,10 +99,16 @@ async function readNativeBalance(
         { request_type: "view_account", finality: "final", account_id: address },
         fetchFn,
         headers,
-      )) as { amount?: string };
+      )) as { amount?: string; error?: string };
+      if (typeof r?.error === "string") {
+        if (/does not exist|UNKNOWN_ACCOUNT/i.test(r.error)) return 0n;
+        throw new Error(r.error);
+      }
       return BigInt(r?.amount ?? 0);
-    } catch {
-      return 0n;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/does not exist|UNKNOWN_ACCOUNT/i.test(msg)) return 0n;
+      throw err;
     }
   }
   if (chain === "solana") {
@@ -110,6 +137,7 @@ async function readTokenBalances(
   knownTokens: readonly string[],
   fetchFn: typeof fetch,
   headers?: Readonly<Record<string, string>>,
+  onError?: (err: unknown) => void,
 ): Promise<SovereignTokenBalance[]> {
   if (chain === "solana") {
     const found = new Map<string, bigint>();
@@ -117,7 +145,7 @@ async function readTokenBalances(
       try {
         const res = (await rpcPost(
           rpcUrl,
-          "getParsedTokenAccountsByOwner",
+          "getTokenAccountsByOwner",
           [address, { programId }, { encoding: "jsonParsed", commitment: "confirmed" }],
           fetchFn,
           headers,
@@ -140,8 +168,8 @@ async function readTokenBalances(
           const amt = BigInt(amtStr);
           if (amt > 0n) found.set(mint, (found.get(mint) ?? 0n) + amt);
         }
-      } catch {
-        // Ignore individual program scan error so native balance check still succeeds
+      } catch (err) {
+        onError?.(err);
       }
     }
     return [...found.entries()].map(([tokenAddress, amt]) => ({ tokenAddress, balanceRaw: amt.toString() }));
@@ -171,8 +199,8 @@ async function readTokenBalances(
         if (typeof parsed === "string" && /^[1-9]\d*$/.test(parsed)) {
           out.push({ tokenAddress, balanceRaw: parsed });
         }
-      } catch {
-        // Skip unregistered or failing token contracts
+      } catch (err) {
+        onError?.(err);
       }
     }
     return out;
@@ -195,8 +223,8 @@ async function readTokenBalances(
         const bal = BigInt(hex);
         if (bal > 0n) out.push({ tokenAddress, balanceRaw: bal.toString() });
       }
-    } catch {
-      // Skip failing token contract
+    } catch (err) {
+      onError?.(err);
     }
   }
   return out;
@@ -240,39 +268,51 @@ export async function scanDerivedWallets(
   const totalChecks = chains.length * Math.max(0, maxIndex - startIndex);
   let completed = 0;
 
+  const errors: SovereignScanError[] = [];
   const tasks: Array<Promise<SovereignWalletFinding | null>> = [];
   for (const chain of chains) {
     const rpcUrl = proxyBase ? `${proxyBase}/${chain}` : (options.rpcs?.[chain] ?? DEFAULT_RPCS[chain]);
     const chainTokens = options.knownTokens?.[chain] ?? [];
     for (let i = startIndex; i < maxIndex; i++) {
       const w = deriveFreshWallet(deviceRoot, chain, i);
+      const recordErr = (kind: "native" | "tokens", err: unknown) => {
+        errors.push({
+          chain,
+          index: i,
+          address: w.address,
+          kind,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      };
       tasks.push(
         Promise.all([
-          readNativeBalance(chain, w.address, rpcUrl, fetchFn, options.headers).catch(() => 0n),
-          readTokenBalances(chain, w.address, rpcUrl, chainTokens, fetchFn, options.headers).catch(() => []),
-        ])
-          .then(([nativeBal, tokenBalances]) => {
-            completed += 1;
-            options.onProgress?.(completed, totalChecks);
-            if (nativeBal > 0n || tokenBalances.length > 0) {
-              return {
-                chain,
-                index: i,
-                address: w.address,
-                path: w.path,
-                nativeBalanceRaw: nativeBal.toString(),
-                nativeSymbol: NATIVE_SYMBOL[chain],
-                ...(tokenBalances.length > 0 ? { tokenBalances } : {}),
-                wallet: w,
-              };
-            }
-            return null;
-          })
-          .catch(() => {
-            completed += 1;
-            options.onProgress?.(completed, totalChecks);
-            return null;
+          readNativeBalance(chain, w.address, rpcUrl, fetchFn, options.headers).catch((err) => {
+            recordErr("native", err);
+            return 0n;
           }),
+          readTokenBalances(chain, w.address, rpcUrl, chainTokens, fetchFn, options.headers, (err) =>
+            recordErr("tokens", err),
+          ).catch((err) => {
+            recordErr("tokens", err);
+            return [] as SovereignTokenBalance[];
+          }),
+        ]).then(([nativeBal, tokenBalances]) => {
+          completed += 1;
+          options.onProgress?.(completed, totalChecks);
+          if (nativeBal > 0n || tokenBalances.length > 0) {
+            return {
+              chain,
+              index: i,
+              address: w.address,
+              path: w.path,
+              nativeBalanceRaw: nativeBal.toString(),
+              nativeSymbol: NATIVE_SYMBOL[chain],
+              ...(tokenBalances.length > 0 ? { tokenBalances } : {}),
+              wallet: w,
+            };
+          }
+          return null;
+        }),
       );
     }
   }
@@ -282,6 +322,7 @@ export async function scanDerivedWallets(
     farAccountId: far.account.accountId,
     scannedIndices: maxIndex,
     nonZeroWallets: hits,
+    errors,
     allDerivedCount: totalChecks,
   };
 }
