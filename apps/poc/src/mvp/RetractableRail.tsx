@@ -4,6 +4,7 @@ import { ChevronsLeft, ChevronsRight, Search, Star } from "lucide-react";
 import type { CatalogToken } from "../api.js";
 import { contractSuffixes } from "../lib/launchpad.js";
 import { resolveExactDexName, TokenAvatar as MvpTokenAvatar, TokenSymbol } from "../components/TokenFeedRail.js";
+import { Pane } from "../look/Glass.js";
 import { CHAIN_META, formatCompactUsd, formatTokenPrice, formatTriPct } from "./format.js";
 
 type SortTab = "trending" | "gainers" | "volume" | "watchlist";
@@ -15,13 +16,13 @@ const SORT_TABS: readonly { id: SortTab; label: string }[] = [
   { id: "watchlist", label: "Watchlist" },
 ];
 
-const CHAIN_FILTERS: readonly { id: "all" | ChainId; label: string; icon?: string }[] = [
+const CHAIN_FILTERS: readonly { id: "all" | ChainId; label: string }[] = [
   { id: "all", label: "All" },
-  { id: "solana", label: "SOL", icon: "/chains/sol.png" },
-  { id: "base", label: "BASE", icon: "/chains/base.svg" },
-  { id: "robinhood", label: "HOOD", icon: "/chains/hood.svg" },
-  { id: "bnb", label: "BNB", icon: "/chains/bnb.svg" },
-  { id: "near", label: "NEAR", icon: "/chains/near.svg" },
+  { id: "solana", label: "SOL" },
+  { id: "base", label: "BASE" },
+  { id: "robinhood", label: "HOOD" },
+  { id: "bnb", label: "BNB" },
+  { id: "near", label: "NEAR" },
 ];
 
 export { MvpTokenAvatar };
@@ -35,6 +36,8 @@ export function TokenFeedBody(props: {
   readonly watchlist: ReadonlySet<string>;
   readonly onToggleWatch: (key: string) => void;
   readonly onSelectToken: (t: CatalogToken) => void;
+  /** In the picker sheet: chain logos, bigger rows, the price on the right. */
+  readonly sheet?: boolean;
 }) {
   const [sortTab, setSortTab] = useState<SortTab>("trending");
   const [chainFilter, setChainFilter] = useState<"all" | ChainId>("all");
@@ -67,39 +70,6 @@ export function TokenFeedBody(props: {
 
   return (
     <>
-      {/* Sort Tabs */}
-      <div className="mvp-rail-sorts" role="tablist" aria-label="Sort tokens">
-        {SORT_TABS.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            aria-selected={sortTab === tab.id}
-            className={`mvp-rail-sort-btn ${sortTab === tab.id ? "active" : ""}`}
-            onClick={() => setSortTab(tab.id)}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Chain Filter Pills with Real Chain Logos */}
-      <div className="mvp-rail-chains" role="tablist" aria-label="Filter by chain">
-        {CHAIN_FILTERS.map((f) => (
-          <button
-            key={f.id}
-            type="button"
-            role="tab"
-            aria-selected={chainFilter === f.id}
-            className={`mvp-rail-chain-btn ${chainFilter === f.id ? "active" : ""}`}
-            onClick={() => setChainFilter(f.id)}
-          >
-            {f.icon && <img src={f.icon} alt="" width={12} height={12} className="mvp-rail-chain-ico" />}
-            <span>{f.label}</span>
-          </button>
-        ))}
-      </div>
-
       {/* Search Input */}
       <div className="mvp-rail-search">
         <Search size={13} strokeWidth={2} />
@@ -122,6 +92,42 @@ export function TokenFeedBody(props: {
         )}
       </div>
 
+      {/* Sort Tabs */}
+      <div className="mvp-rail-sorts" role="tablist" aria-label="Sort tokens">
+        {SORT_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={sortTab === tab.id}
+            aria-label={tab.label}
+            title={tab.id === "watchlist" ? tab.label : undefined}
+            className={`mvp-rail-sort-btn ${sortTab === tab.id ? "active" : ""}`}
+            onClick={() => setSortTab(tab.id)}
+          >
+            {tab.id === "watchlist" ? <Star size={14} aria-hidden="true" /> : tab.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Chain Filter Pills */}
+      <div className="mvp-rail-chains" role="tablist" aria-label="Filter by chain">
+        {CHAIN_FILTERS.map((f) => (
+          <button
+            key={f.id}
+            type="button"
+            role="tab"
+            aria-selected={chainFilter === f.id}
+            className={`mvp-rail-chain-btn ${chainFilter === f.id ? "active" : ""}`}
+            title={f.id === "all" ? "All chains" : CHAIN_META[f.id].label}
+            onClick={() => setChainFilter(f.id)}
+          >
+            {props.sheet && f.id !== "all" && <img src={CHAIN_META[f.id].icon} alt="" />}
+            <span>{f.label}</span>
+          </button>
+        ))}
+      </div>
+
       {/* Token Rows */}
       <div className="mvp-rail-list">
         {filtered.length === 0 ? (
@@ -129,7 +135,7 @@ export function TokenFeedBody(props: {
             {sortTab === "watchlist"
               ? "Star tokens to build your watchlist."
               : props.catalog.length === 0
-                ? "Loading catalog..."
+                ? "Loading tokens"
                 : "No matching tokens"}
           </div>
         ) : (
@@ -143,6 +149,7 @@ export function TokenFeedBody(props: {
               t.mcapUsd && t.mcapUsd > 0
                 ? { val: formatCompactUsd(t.mcapUsd), unit: "MC" }
                 : { val: formatCompactUsd(t.vol24hUsd), unit: "VOL" };
+            const size = `${primaryMetric.val} ${primaryMetric.unit === "MC" ? "mcap" : "vol"}`;
 
             return (
               <div
@@ -155,18 +162,18 @@ export function TokenFeedBody(props: {
                   onClick={() => props.onSelectToken(t)}
                 >
                   <div className="mvp-tok-left">
-                    <MvpTokenAvatar token={t} size={36} />
+                    <MvpTokenAvatar token={t} size={props.sheet ? 44 : 32} />
                     <div className="mvp-tok-meta">
                       <div className="mvp-tok-sym">
                         <TokenSymbol token={t} suffix={suffixes.get(`${t.chain}:${t.address}`)} />
                       </div>
-                      <div className="mvp-tok-price num">{formatTokenPrice(t.priceUsd)}</div>
+                      <div className="mvp-tok-price num">{props.sheet ? size : formatTokenPrice(t.priceUsd)}</div>
                     </div>
                   </div>
                   <div className="mvp-tok-right num">
                     <div className="mvp-tok-mc">
-                      <span>{primaryMetric.val}</span>
-                      <span className="mvp-tok-mc-unit">{primaryMetric.unit}</span>
+                      <span>{props.sheet ? formatTokenPrice(t.priceUsd) : primaryMetric.val}</span>
+                      {!props.sheet && <span className="mvp-tok-mc-unit">{primaryMetric.unit}</span>}
                     </div>
                     <div className={`mvp-tok-chg ${tri.cls}`}>{tri.text}</div>
                   </div>
@@ -181,7 +188,7 @@ export function TokenFeedBody(props: {
                     props.onToggleWatch(key);
                   }}
                 >
-                  <Star size={12} fill={starred ? "currentColor" : "none"} />
+                  <Star size={props.sheet ? 17 : 12} fill={starred ? "currentColor" : "none"} />
                 </button>
               </div>
             );
@@ -206,10 +213,11 @@ export function RetractableRail(props: {
 }) {
   return (
     <aside
-      className={`mvp-rail ${props.collapsed ? "is-collapsed" : "is-expanded"}`}
+      className={`mvp-rail glass ${props.collapsed ? "is-collapsed" : "is-expanded"}`}
       aria-label="Tokens feed"
       data-testid="mvp-rail"
     >
+      <Pane />
       {props.collapsed ? (
         <>
           <button
@@ -248,7 +256,7 @@ export function RetractableRail(props: {
       ) : (
         <>
           <div className="mvp-rail-head">
-            <span className="mvp-rail-title">Tokens</span>
+            <span className="mvp-rail-title">Markets</span>
             <button
               type="button"
               className="mvp-rail-collapse-btn"

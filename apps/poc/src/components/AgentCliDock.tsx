@@ -233,15 +233,8 @@ export function AgentCliDock({ inviteCode, disposableRootHex }: AgentCliDockProp
             exit={{ opacity: 0, y: 8, scale: 0.985 }}
             transition={{ type: "spring", stiffness: 460, damping: 34 }}
           >
-            <div className="agent-dock-dots-band" aria-hidden="true" />
-
             <header className="agent-dock-head">
-              <div className="agent-dock-head-l">
-                <span className="agent-dock-keycap agent-dock-keycap-sm" aria-hidden="true">
-                  <Terminal size={12} strokeWidth={2.2} />
-                </span>
-                <h2 className="agent-dock-head-title">{DOCK_TITLE}</h2>
-              </div>
+              <h2 className="agent-dock-head-title">{DOCK_TITLE}</h2>
               <button
                 type="button"
                 className="agent-dock-close"

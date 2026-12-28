@@ -1,3 +1,5 @@
+import { fetchUpstreamJson } from "./_upstream";
+
 export interface GeckoEnv {
   readonly COINGECKO_PRO_API_KEY?: string;
 }
@@ -21,18 +23,20 @@ export function geckoBaseUrl(env?: GeckoEnv): { base: string; headers: Record<st
   };
 }
 
-export async function fetchGeckoJson<T>(path: string, env?: GeckoEnv, timeoutMs = 4_500): Promise<T | null> {
+export async function fetchGeckoJson<T>(
+  path: string,
+  env?: GeckoEnv,
+  timeoutMs = 4_500,
+  ttlMs = 30_000,
+): Promise<T | null> {
   const { base, headers } = geckoBaseUrl(env);
-  try {
-    const r = await fetch(`${base}${path}`, {
-      headers,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!r.ok) return null;
-    return (await r.json()) as T;
-  } catch {
-    return null;
-  }
+  const res = await fetchUpstreamJson<T>(`${base}${path}`, {
+    headers,
+    timeoutMs,
+    ttlMs,
+    staleTtlMs: 10 * 60_000,
+  });
+  return res.data;
 }
 
 export async function resolveTopPoolAddress(
@@ -47,6 +51,7 @@ export async function resolveTopPoolAddress(
     `/networks/${encodeURIComponent(network)}/tokens/${encodeURIComponent(normalized)}/pools?page=1`,
     env,
     4_000,
+    10 * 60_000,
   );
   const poolAddr = poolsJson?.data?.[0]?.attributes?.address?.trim();
   return poolAddr || null;
@@ -74,6 +79,7 @@ export async function fetchGeckoCandles(
     `/networks/${encodeURIComponent(network)}/pools/${encodeURIComponent(poolAddr)}/ohlcv/${spec.path}?aggregate=${spec.aggregate}&limit=150`,
     env,
     4_500,
+    30_000,
   );
   const list = ohlcvJson?.data?.attributes?.ohlcv_list ?? [];
   const out: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
@@ -141,6 +147,7 @@ export async function fetchGeckoTrades(
     `/networks/${encodeURIComponent(network)}/pools/${encodeURIComponent(poolAddr)}/trades?trade_volume_in_usd_greater_than=0`,
     env,
     4_500,
+    20_000,
   );
   const out: NormalizedGeckoTrade[] = [];
   for (const item of (j?.data ?? []).slice(0, limit)) {

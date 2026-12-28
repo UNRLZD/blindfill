@@ -1,0 +1,893 @@
+/* Tablet and phone. A tablet standing up shows the chart over the trades and the ticket;
+   a phone keeps Sell and Buy under the thumb and opens the ticket as a sheet. */
+
+/* ---- both ---- */
+@media (max-width: 959px) {
+  .mvp-terminal-shell {
+    background: #000;
+  }
+  .mvp-ticker-bar {
+    border: 0;
+    background: linear-gradient(transparent, rgba(0, 0, 0, 0.86) 34%, #000 76%);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    pointer-events: none;
+  }
+  .mvp-ticker-bar > * {
+    pointer-events: auto;
+  }
+  .mvp-mob-act-sell,
+  .mvp-mob-act-buy {
+    height: 54px;
+    border: 0;
+    border-radius: 999px;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    transition: background-color 150ms ease, transform 160ms var(--ease-out);
+  }
+  .mvp-mob-act-sell {
+    background: #232323;
+    color: var(--text-1);
+  }
+  .mvp-mob-act-sell.is-held {
+    color: #fff;
+  }
+  .mvp-mob-act-sell:disabled,
+  .mvp-mob-act-buy:disabled {
+    opacity: 0.5;
+  }
+  .mvp-ticker-bar .agent-dock-trigger {
+    justify-content: center;
+    width: 54px;
+    height: 54px;
+    padding: 0;
+    border-radius: 27px;
+    background: #232323;
+    color: var(--text-1);
+  }
+  .mvp-ticker-bar .agent-dock-trigger svg:first-child {
+    width: 18px;
+    height: 18px;
+  }
+  .mvp-ticker-bar .agent-dock-trigger-compact {
+    display: none;
+  }
+  .mvp-draw-mobile-strip {
+    border: 0;
+    border-radius: 999px;
+    background: var(--glass);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    box-shadow: var(--glass-rim), var(--shadow-float);
+  }
+  .mvp-draw-mob-btn {
+    height: 34px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 999px;
+    background: rgba(244, 244, 242, 0.08);
+    font-size: 13px;
+  }
+  .mvp-lower-tabs {
+    gap: 2px;
+  }
+  .mvp-lower-tab,
+  .mvp-lower-tab.active {
+    height: 34px;
+    padding: 0 13px;
+    border: 0;
+    border-radius: 999px;
+    box-shadow: none;
+    font-size: 14px;
+  }
+  .mvp-lower-tab::after {
+    display: none;
+  }
+  .mvp-lower-tab.active {
+    background: var(--bg-raised);
+  }
+  .mvp-mob-pos-card {
+    border: 0;
+    border-radius: 18px;
+    background: var(--bg-hover);
+  }
+  .mvp-mob-pos-actions {
+    border: 0;
+    padding-top: 0;
+  }
+  .mvp-mob-pos-all,
+  .mvp-mob-info-wrap .mvp-ticket-sec,
+  .mvp-mob-info-wrap .mvp-ticket-sec + .mvp-ticket-sec {
+    border: 0;
+  }
+}
+
+/* ---- tablet: cards with the same gap as on a desktop ---- */
+@media (min-width: 640px) and (max-width: 959px) {
+  .mvp-terminal-grid,
+  .mvp-terminal-grid.rail-slim {
+    padding: 0 var(--edge);
+  }
+  .mvp-center-col {
+    gap: var(--edge);
+    background: none;
+  }
+  .mvp-market-card,
+  .mvp-lower-panel {
+    overflow: hidden;
+  }
+  .mvp-chart-panel {
+    border: 0;
+  }
+}
+/* standing up: the ticket is always there, so there is no bar to open it */
+@media (min-width: 769px) and (max-width: 959px) and (min-height: 1000px) {
+  .mvp-terminal-shell {
+    height: calc(100dvh - var(--topbar-h));
+    min-height: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+  .mvp-terminal-grid,
+  .mvp-terminal-grid.rail-slim {
+    flex: 1;
+    grid-template-columns: minmax(0, 1fr) 328px;
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: var(--edge);
+    min-height: 0;
+  }
+  .mvp-center-col {
+    display: contents;
+  }
+  .mvp-market-card {
+    grid-column: 1 / -1;
+  }
+  .mvp-chart-panel {
+    height: calc(100dvh - 760px) !important;
+    min-height: 300px;
+  }
+  .mvp-lower-panel {
+    grid-row: 2;
+    min-height: 0;
+  }
+  .mvp-lower-scroll {
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .mvp-ticket {
+    display: flex !important;
+    grid-row: 2;
+    grid-column: 2;
+    flex-direction: column;
+    width: auto;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    overflow: visible;
+  }
+  /* position and token facts are tabs beside it */
+  .mvp-ticket > :not(:first-child) {
+    display: none;
+  }
+  .mvp-ticket > :first-child {
+    flex: 1;
+  }
+  .mvp-mob-actionbar {
+    display: none;
+  }
+  .mvp-ticker-bar {
+    position: static;
+    display: flex;
+    justify-content: flex-end;
+    height: 44px;
+    padding: 0 calc(var(--edge) + 8px);
+    background: none;
+  }
+  .mvp-footer-links {
+    display: flex !important;
+  }
+  .mvp-ticker-bar .agent-dock-trigger {
+    width: auto;
+    height: 28px;
+    padding: 0 12px;
+  }
+  .mvp-ticker-bar .agent-dock-trigger-compact {
+    display: inline;
+  }
+  .mvp-lower-head {
+    flex-wrap: wrap;
+    height: auto;
+    padding: 8px;
+  }
+  .mvp-trades-table :is(th, td):nth-child(n + 5) {
+    display: none;
+  }
+}
+
+/* the chart's buttons in one row, none cut off */
+@media (min-width: 769px) and (max-width: 959px) {
+  .mvp-chart-toolbar .mvp-ct-toggle:not([data-testid="chart-unit-toggle"]) .mvp-ct-lbl-full {
+    display: none;
+  }
+}
+@media (max-width: 639px) {
+  .mvp-market-card {
+    background: none;
+    box-shadow: none;
+  }
+  .mvp-lower-head {
+    position: sticky;
+    top: var(--topbar-h);
+    z-index: 6;
+    background: #000;
+  }
+}
+
+/* ---- phone ---- */
+@media (max-width: 768px) {
+  .mvp-mob-header {
+    border: 0;
+    background: none;
+  }
+  .mvp-trades-table thead th {
+    background: none;
+    box-shadow: none;
+  }
+  .mvp-lower-head {
+    border: 0;
+  }
+  .mvp-mob-tokbar {
+    padding: 8px 16px 10px;
+  }
+  .mvp-mob-picker {
+    gap: 12px;
+  }
+  .mvp-mob-sym {
+    font-size: 19px;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+  }
+  .mvp-mob-sub {
+    margin-top: 2px;
+    font-size: 13px;
+    color: var(--text-2);
+  }
+  .mvp-mob-price {
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -0.04em;
+  }
+  .mvp-mob-delta {
+    font-size: 14px;
+  }
+  .mvp-mob-stats {
+    grid-template-columns: repeat(4, auto);
+    justify-content: space-between;
+    padding: 2px 16px 10px;
+    border: 0;
+    background: none;
+  }
+  .mvp-mob-stat {
+    padding: 0;
+  }
+  .mvp-mob-stat + .mvp-mob-stat {
+    border: 0;
+  }
+  .mvp-mob-stat-k {
+    font-size: 12.5px;
+  }
+  .mvp-mob-stat-v,
+  .mvp-mob-stat .tok-venue {
+    font-size: 14px;
+    line-height: 18px;
+  }
+  .mvp-mob-stat .tok-venue {
+    font-weight: 600;
+    color: var(--text-1);
+  }
+  .mvp-chart-toolbar {
+    height: 44px;
+    padding: 0 12px;
+    border: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+  }
+  .mvp-ct-btn,
+  .mvp-ct-toggle {
+    height: 32px;
+    padding: 0 11px;
+    font-size: 13.5px;
+  }
+  .mvp-ct-sep {
+    display: none;
+  }
+  /* the volume figure stands beside the price, clear of the candles */
+  .mvp-chart-legend {
+    display: flex;
+    flex-direction: row;
+    gap: 7px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+  .mvp-chart-panel {
+    height: 320px !important;
+    border: 0;
+  }
+  .mvp-lower-panel {
+    min-height: 420px;
+    border: 0;
+    background: none;
+    box-shadow: none;
+  }
+  .mvp-lower-tabs {
+    grid-template-columns: repeat(4, auto);
+    justify-content: start;
+    padding: 8px 12px;
+    border: 0;
+  }
+  .mvp-trades-controls {
+    padding: 0 12px 6px;
+    border: 0;
+    background: none;
+  }
+  .mvp-trades-table :is(thead th, tbody td) {
+    padding: 11px 8px;
+    font-size: 13.5px;
+  }
+  .mvp-trades-table :is(th, td):first-child {
+    padding-left: 18px;
+  }
+  .mvp-trades-table :is(th, td):last-child {
+    padding-right: 18px;
+  }
+  .mvp-ticker-bar {
+    gap: 8px;
+    padding: 26px 14px calc(12px + env(safe-area-inset-bottom));
+  }
+  .mvp-mob-actionbar {
+    gap: 8px;
+  }
+
+  /* the ticket as a sheet */
+  .mvp-sheet .mvp-cta {
+    height: 56px;
+    font-size: 17px;
+  }
+  .mvp-sheet .bf-slip-bar {
+    bottom: calc(100% + 20px);
+    height: 56px;
+  }
+  .mvp-sheet input {
+    font-size: max(16px, 1em);
+  }
+
+  /* share: from the bottom, the picture first */
+  .mvp-share-backdrop {
+    padding: 0;
+  }
+  .mvp-share-dialog {
+    width: 100%;
+    max-height: calc(100dvh - 24px);
+    padding: 20px 16px calc(16px + env(safe-area-inset-bottom));
+    border-radius: 28px 28px 0 0;
+  }
+  .mvp-share-strip {
+    margin: 0 -16px;
+    padding: 4px 16px;
+  }
+  .mvp-share-tile {
+    flex-basis: 58px;
+    width: 58px;
+    height: 58px;
+  }
+  .mvp-share-btnrow {
+    grid-template-columns: 1fr 1fr;
+  }
+  :is(.mvp-share-primary, .mvp-share-sec) {
+    height: 50px;
+    font-size: 15px;
+  }
+
+  /* the command panel: as wide as the screen allows */
+  .agent-dock-console {
+    position: fixed;
+    right: 8px;
+    bottom: calc(8px + env(safe-area-inset-bottom));
+    left: 8px;
+    width: auto;
+    max-width: none;
+    max-height: calc(100dvh - 80px);
+  }
+  .agent-dock-head-title {
+    font-size: 15px;
+  }
+  .mobile-search-trigger {
+    border: 0;
+    border-radius: 999px;
+  }
+}
+
+/* ================= the proof pages ================= */
+@media (max-width: 1199px) {
+  /* the list is a sheet here: the token is the button that opens it */
+  .poc-mobile-token-bar,
+  .poc-mobile-token-bar:is(:hover, :active) {
+    padding: 14px 16px 4px;
+    border: 0;
+    background: none;
+  }
+  .poc-mobile-token-bar .tok-venue {
+    display: none;
+  }
+  .poc-mob-tok-left {
+    gap: 12px;
+  }
+  .poc-mob-tok-line1 .td-muted {
+    font-size: 13px;
+  }
+  .poc-mob-tok-line2 {
+    font-size: 13.5px;
+  }
+  .poc-mob-switch-pill,
+  .poc-mobile-token-bar:hover .poc-mob-switch-pill {
+    height: 34px;
+    padding: 0 10px 0 14px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--bg-raised);
+    font-size: 13.5px;
+  }
+  .poc-mobile-token-bar:hover .poc-mob-switch-pill {
+    background: var(--bg-raised-2);
+  }
+  /* cards that scroll with the page are solid */
+  .zc-stage {
+    padding-bottom: var(--edge);
+  }
+  .zc-stage > .glass > [data-pane] {
+    display: none;
+  }
+  :root .zc-stage.zc-stage > .glass:has(> [data-pane]) {
+    background: #141414;
+  }
+}
+@media (min-width: 769px) and (max-width: 1199px) {
+  .zc-stage {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .zc-hold,
+  .zc-tdx {
+    grid-column: 1 / -1;
+  }
+  .zc-art {
+    height: 260px;
+    flex: none;
+  }
+}
+@media (max-width: 959px) {
+  .poc-footer-bar {
+    border: 0;
+    background: #000;
+  }
+  .poc-trade-mob-bar {
+    max-width: none;
+    padding: 4px var(--edge) var(--edge);
+    border: 0;
+    background: #000;
+  }
+  .poc-trade-mob-seg {
+    gap: 0;
+    padding: 4px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--bg-raised);
+  }
+  .poc-trade-mob-btn,
+  .poc-trade-mob-btn.active {
+    height: 36px;
+    border-radius: 999px;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .poc-trade-mob-btn.active {
+    background: var(--border-strong);
+    color: var(--text-1);
+  }
+  .poc-three-col {
+    max-width: none;
+    padding: 0 var(--edge) var(--edge);
+    border: 0;
+    background: none;
+  }
+  .poc-col-mid,
+  .ep-proof-col {
+    display: flex;
+    flex-direction: column;
+    gap: var(--edge);
+    border: 0;
+    background: none;
+  }
+  .ep-mf-collapse-btn {
+    width: 30px;
+    height: 30px;
+    border: 0;
+    border-radius: 15px;
+    background: var(--bg-raised);
+  }
+}
+/* wide enough for both sides at once */
+@media (min-width: 769px) and (max-width: 959px) {
+  .poc-trade-mob-bar {
+    display: none;
+  }
+  .poc-three-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--edge);
+  }
+  .poc-three-col.mob-view-swap > .ep-proof-col,
+  .poc-three-col.mob-view-portfolio > .poc-col-mid {
+    display: flex;
+  }
+  .poc-three-col :is(.ep-mf, .ep-view-card) {
+    flex: 1 0 auto;
+  }
+}
+@media (max-width: 768px) {
+  .poc-mobile-subnav {
+    justify-content: flex-start;
+    gap: 2px;
+    height: 46px;
+    padding: 0 8px;
+    border: 0;
+    background: #000;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .poc-mob-subnav-btn,
+  .poc-mob-subnav-btn.active {
+    flex: none;
+    height: 34px;
+    padding: 0 13px;
+    border: 0;
+    border-radius: 999px;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+  .poc-mob-subnav-btn::after {
+    display: none;
+  }
+  .poc-mob-subnav-btn.active {
+    background: var(--bg-raised);
+    color: var(--text-1);
+  }
+  .poc-ticket-body .ticket-cta {
+    height: 56px;
+    font-size: 17px;
+  }
+  .poc-ticket-body .preset-btn,
+  .ep-sell-pct-btn {
+    height: 40px;
+    font-size: 14px;
+  }
+  .poc-slip-foot .bf-slip-bar {
+    left: 114px;
+  }
+  .poc-slip-foot .bf-slip-input {
+    font-size: 16px;
+  }
+  .poc-slip-foot .bf-slip-input::placeholder {
+    font-size: 12.5px;
+  }
+  .poc-slip-foot .bf-slip-pill {
+    padding: 0 2px;
+  }
+  .ep-contrast-grid {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .ep-contrast-col {
+    padding: 12px 11px 10px;
+  }
+  .ep-contrast-item {
+    font-size: 12.5px;
+    letter-spacing: -0.015em;
+    white-space: nowrap;
+  }
+  .ep-contrast-v {
+    font-size: 12.5px;
+  }
+
+  .zc-hold.glass {
+    padding: 24px 20px 20px;
+  }
+  .zc-hold .ep-h1 {
+    font-size: 32px;
+  }
+  .zc-art {
+    height: 170px;
+    flex: none;
+  }
+  .zc-parts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .zc-parts p {
+    font-size: 14px;
+  }
+  .zc-head {
+    flex-wrap: wrap;
+    gap: 0 12px;
+    padding-block: 12px 6px;
+  }
+  .zc-rows > div,
+  .zc-rows > .is-long {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 12px;
+    padding: 9px 0;
+  }
+  .zc-rows dt {
+    grid-column: 1;
+  }
+  .zc-rows dd {
+    grid-column: 1;
+    white-space: nowrap;
+  }
+  .zc-rows .is-long :is(dt, dd) {
+    grid-column: 1 / -1;
+    white-space: normal;
+  }
+  .zc-rows .ep-action-btn {
+    grid-area: 1 / 2 / 3 / 3;
+    height: 34px;
+  }
+  .zc-tdx-foot {
+    flex-direction: column-reverse;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .ep-scan-cta {
+    height: 54px;
+    font-size: 16px;
+  }
+}
+@media (max-width: 639px) {
+  .sdk-page {
+    gap: 56px;
+    padding: 20px 20px 40px;
+  }
+  .sdk-stage.glass {
+    background: none;
+    box-shadow: none;
+  }
+  .sdk-page .ep-h1 {
+    font-size: 34px;
+  }
+  .sdk-page .ep-proof-strip {
+    gap: 28px 20px;
+  }
+  .sdk-page .ep-proof-num {
+    font-size: 32px;
+    line-height: 38px;
+    white-space: nowrap;
+  }
+  .sdk-page .ep-band-h2 {
+    font-size: 26px;
+  }
+  .sdk-page .ep-spec-panel {
+    margin: 0 -8px;
+    padding: 20px 18px 10px;
+  }
+  .sdk-page .ep-spec-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1px;
+  }
+  .sdk-page .ep-pane-head,
+  .sdk-page .ep-kv-head {
+    flex-wrap: wrap;
+  }
+  .sdk-page .ep-kv-row {
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    padding: 9px 0;
+  }
+  .sdk-page .ep-code-card {
+    margin: 0 -8px;
+    width: auto;
+    max-width: none;
+  }
+}
+@media (min-width: 640px) and (max-width: 768px) {
+  .sdk-stage {
+    height: calc(100dvh - var(--topbar-h) - 46px - 44px);
+  }
+}
+/* the drawing, stacked */
+.ep-hub-mobile {
+  border: 0;
+  background: none;
+}
+.ep-hub-mob-inner {
+  padding: 0;
+}
+.ep-hub-mob-card,
+.ep-hub-mob-card:is(.is-core, .is-solver),
+.ep-hub-dest-tile {
+  border: 0;
+  border-radius: 18px;
+  background: var(--bg-hover);
+}
+.ep-hub-mob-card:is(.is-core, .is-solver) {
+  background: var(--bg-raised);
+}
+.ep-hub-dest-tile.is-anychain {
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+.ep-hub-mob-enclave {
+  border: 0;
+  border-radius: 999px;
+  background: var(--bg-raised-2);
+}
+.ep-hub-mobile :is(.ep-hub-title, .ep-hub-core-name) {
+  font-size: 15px;
+  letter-spacing: -0.015em;
+}
+.ep-hub-mobile :is(.ep-hub-sub, .ep-hub-core-sub, .ep-hub-dest-tile-sub, .ep-hub-mob-specs, .ep-hub-mob-enclave, .ep-hub-mob-conn-lbl, .ep-hub-mob-bus-lbl, .ep-hub-dest-tag) {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-2);
+}
+@media (max-width: 440px) {
+  .agent-dock-controls {
+    flex-wrap: wrap;
+  }
+}
+/* search on a phone: one full sheet, so nothing jumps while typing */
+.mobile-search-backdrop {
+  background: #000;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.mobile-search-sheet {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 8px 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  animation: lookIn 200ms var(--ease-out);
+}
+.mobile-search-bar {
+  padding: 0 6px;
+}
+.mobile-search-field,
+.mobile-search-field:focus-within {
+  height: 46px;
+  padding: 0 8px 0 16px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--bg-raised);
+}
+.mobile-search-input {
+  font-size: 16px;
+}
+.mobile-search-clear {
+  width: 32px;
+  height: 32px;
+}
+.mobile-search-cancel {
+  padding: 12px 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.mobile-search-results {
+  flex: 1;
+  max-height: none;
+  min-height: 0;
+  border: 0;
+  scrollbar-width: none;
+}
+.mobile-search-item {
+  min-height: 60px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 14px;
+}
+.mobile-search-item:active {
+  background: var(--bg-hover);
+}
+.mobile-search-item :is(.td-sym, .paper-text) {
+  font-size: 15px;
+}
+.mobile-search-item-r > :last-child,
+.mobile-search-item .td-muted {
+  font-size: 13.5px;
+}
+
+/* beside the ticket the lower card is narrow: token facts under each other */
+@media (min-width: 769px) and (max-width: 1199px) {
+  .mvp-mob-info-wrap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mvp-chart-legend {
+    right: 60px;
+    gap: 2px 7px;
+    font-size: 11px;
+    letter-spacing: -0.01em;
+  }
+}
+
+/* a graduated token names two venues: the venue gets a line of its own, so the three figures never touch */
+@media (max-width: 768px) {
+  .mvp-mob-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    row-gap: 8px;
+  }
+  .mvp-mob-stat:last-child {
+    grid-column: 1 / -1;
+  }
+  .mvp-mob-stat:last-child .mvp-mob-stat-k {
+    display: none;
+  }
+  .mvp-mob-stat:last-child .tok-venue {
+    flex-wrap: nowrap;
+    white-space: nowrap;
+  }
+}
+
+/* the four stops by name in the narrow ticket of a tablet */
+@media (min-width: 769px) and (max-width: 1199px) {
+  .mvp-hop-lbl {
+    font-size: 11.5px;
+    letter-spacing: -0.025em;
+  }
+}
+/* a short phone: the whole ticket in one look */
+@media (max-width: 768px) and (max-height: 740px) {
+  .mvp-sheet .mvp-amount {
+    height: 100px;
+  }
+  .mvp-sheet .mvp-stepper-hops {
+    margin-top: 12px;
+  }
+}
+
+/* narrow phones: keep header controls and balance inside 320px without overflow */
+@media (max-width: 359px) {
+  .topbar {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .topbar-left {
+    gap: 8px;
+    min-width: 0;
+  }
+  .mode-switcher-btn {
+    height: 30px;
+    padding: 0 9px;
+    font-size: 12.5px;
+  }
+  .topbar-right {
+    gap: 6px;
+    min-width: 0;
+  }
+  .mobile-search-trigger {
+    width: 30px;
+    height: 30px;
+  }
+  .bal-readout {
+    height: 30px;
+    padding: 0 9px 0 7px;
+    gap: 4px;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+}

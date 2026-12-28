@@ -1,0 +1,228 @@
+/* The invite screen: one glass card on the dot field; the chains and links stand at the foot of the page. */
+.eg-shell {
+  grid-template-rows: 1fr auto;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  align-items: center;
+  gap: 32px;
+  padding: 40px 24px 26px;
+  background: #000;
+}
+.eg-frame.glass {
+  align-items: center;
+  max-width: 480px;
+  padding: 44px 32px 30px;
+  border-radius: 28px;
+  text-align: center;
+  box-shadow: var(--shadow-float);
+}
+.eg-wordmark {
+  margin-bottom: 30px;
+}
+.eg-headline {
+  max-width: 340px;
+  font-size: 30px;
+  line-height: 1.12;
+  text-wrap: balance;
+}
+.eg-subhead {
+  max-width: 320px;
+  margin: 12px 0 30px;
+  font-size: 14.5px;
+  color: var(--text-2);
+  text-wrap: balance;
+}
+.settlement-notice-gate {
+  margin-bottom: 14px;
+  border-radius: 16px;
+  text-align: left;
+}
+.eg-cmd-bar {
+  height: 56px;
+  padding: 6px 6px 6px 20px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.34);
+  box-shadow: inset 0 0 0 1px rgba(244, 244, 242, 0.1);
+  transition: box-shadow 150ms ease;
+}
+.eg-cmd-bar:focus-within {
+  border: 0;
+  background: rgba(0, 0, 0, 0.34);
+  box-shadow: inset 0 0 0 1.5px rgba(244, 244, 242, 0.34);
+}
+.eg-cmd-bar[data-wrong="true"] {
+  box-shadow: inset 0 0 0 1.5px var(--red, #ff5d4d);
+  animation: gate-no 320ms cubic-bezier(0.36, 0.07, 0.19, 0.97);
+}
+@keyframes gate-no {
+  20%,
+  60% {
+    transform: translateX(-5px);
+  }
+  40%,
+  80% {
+    transform: translateX(5px);
+  }
+}
+.eg-cmd-ico {
+  color: var(--text-3);
+}
+.eg-cmd-input {
+  font: 500 16px/1 var(--font-ui);
+}
+.eg-cmd-input::placeholder {
+  color: var(--text-3);
+}
+.eg-cmd-btn {
+  height: 44px;
+  padding: 0 20px;
+  border-radius: 999px;
+  background: rgba(244, 244, 242, 0.14);
+  color: var(--text-1);
+  font-size: 14.5px;
+  transition:
+    background-color 200ms ease,
+    color 200ms ease,
+    transform 160ms var(--ease-out, ease);
+}
+.eg-cmd-btn[data-ready="true"] {
+  background: var(--text-1);
+  color: #0a0a0a;
+}
+.eg-cmd-btn:hover:not(:disabled) {
+  background: rgba(244, 244, 242, 0.22);
+}
+.eg-cmd-btn[data-ready="true"]:hover:not(:disabled) {
+  background: #fff;
+}
+.eg-cmd-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.eg-cmd-btn svg {
+  transition: transform 200ms var(--ease-out, ease);
+}
+.eg-cmd-btn:hover svg {
+  transform: translateX(2px);
+}
+/* always two lines high, the note's and the error's alike */
+.eg-cmd-note {
+  display: grid;
+  place-items: center;
+  min-height: 38px;
+  margin: 14px auto 0;
+  max-width: 350px;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--text-3);
+  text-align: center;
+  text-wrap: balance;
+}
+.eg-cmd-note.eg-error {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #ff8c80;
+}
+
+.eg-footer {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  max-width: 1240px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.eg-integrations-label {
+  font-size: 13px;
+  color: var(--text-3);
+}
+.eg-chain-chip {
+  font-size: 13px;
+  color: var(--text-2);
+}
+.eg-footer-links {
+  gap: 10px 20px;
+  padding: 0;
+  font-size: 13px;
+}
+.eg-footer-links a {
+  color: var(--text-2);
+}
+
+@media (max-width: 1099px) {
+  .eg-footer {
+    flex-direction: column;
+    gap: 16px;
+  }
+  .eg-chains {
+    justify-content: center;
+    gap: 12px 18px;
+  }
+  .eg-integrations-label {
+    width: 100%;
+    text-align: center;
+  }
+}
+/* a phone: no card, the words over the field and the code within reach of a thumb */
+@media (max-width: 639px) {
+  .eg-shell {
+    align-items: end;
+    gap: 26px;
+    padding: 24px 20px max(20px, env(safe-area-inset-bottom));
+  }
+  .eg-frame.glass {
+    padding: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+  }
+  /* the dots keep above the words */
+  .eg-halftone-field {
+    height: 62%;
+  }
+  .eg-wordmark {
+    margin-bottom: 26px;
+  }
+  .eg-headline {
+    font-size: 29px;
+  }
+  .eg-subhead {
+    margin: 12px 0 34px;
+    font-size: 15px;
+  }
+  .eg-cmd-bar {
+    height: 58px;
+  }
+  .eg-cmd-btn {
+    height: 46px;
+  }
+  .eg-cmd-input {
+    font-size: 16px;
+  }
+  .eg-cmd-note {
+    text-align: center;
+  }
+  .eg-chains {
+    display: flex;
+    gap: 10px 13px;
+  }
+  .eg-chain-chip {
+    gap: 5px;
+    font-size: 12.5px;
+  }
+  .eg-footer-links {
+    justify-content: center;
+    gap: 4px 18px;
+  }
+  .eg-footer-links a {
+    min-height: 32px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .eg-cmd-bar[data-wrong="true"] {
+    animation: none;
+  }
+}

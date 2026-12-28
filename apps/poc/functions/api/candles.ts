@@ -1,4 +1,5 @@
 import { fetchGeckoCandles, type GeckoEnv } from "./_gecko";
+import { fetchUpstreamJson, jsonResponse, readEdgeCache, writeEdgeCache } from "./_upstream";
 
 const CHAIN_TO_GECKO: Readonly<Record<string, string>> = {
   solana: "solana",
@@ -11,7 +12,7 @@ const VALID_TF = new Set(["1m", "5m", "15m", "1H", "4H", "1D"]);
 
 export async function onRequest(context: { readonly request: Request; readonly env?: GeckoEnv }): Promise<Response> {
   if (context.request.method.toUpperCase() !== "GET") {
-    return new Response(JSON.stringify({ error: "Method not allowed" }), { status: 405 });
+    return jsonResponse({ error: "Method not allowed" }, "no-store", 405);
   }
   const url = new URL(context.request.url);
   const chain = (url.searchParams.get("chain") ?? "").toLowerCase();
@@ -19,24 +20,22 @@ export async function onRequest(context: { readonly request: Request; readonly e
   const tfRaw = (url.searchParams.get("tf") ?? "15m").trim();
   const tf = VALID_TF.has(tfRaw) ? tfRaw : "15m";
 
-  if (!address || address.length > 128) {
-    return new Response(JSON.stringify({ candles: [] }), { status: 400 });
+  if (!address || address.length > 128 || (chain !== "near" && !(chain in CHAIN_TO_GECKO))) {
+    return jsonResponse({ candles: [] }, "no-store", 400);
   }
+
+  const cacheKeyUrl = `https://confidential.unrealized.trade/api/candles?v=1&chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(chain === "solana" ? address : address.toLowerCase())}&tf=${encodeURIComponent(tf)}`;
+  const cached = await readEdgeCache(cacheKeyUrl);
+  if (cached) return cached;
 
   let candles: unknown[] = [];
   if (chain === "near") {
-    try {
-      const r = await fetch(
-        `https://api.unrealized.trade/api/token/${encodeURIComponent(address)}/candles?tf=${encodeURIComponent(tf)}&limit=160`,
-        { headers: { accept: "application/json" }, signal: AbortSignal.timeout(4_500) },
-      );
-      if (r.ok) {
-        const j = (await r.json()) as { candles?: unknown[] } | unknown[];
-        candles = Array.isArray(j) ? j : Array.isArray(j?.candles) ? j.candles : [];
-      }
-    } catch {
-      candles = [];
-    }
+    const upstream = await fetchUpstreamJson<{ candles?: unknown[] } | unknown[]>(
+      `https://api.unrealized.trade/api/token/${encodeURIComponent(address)}/candles?tf=${encodeURIComponent(tf)}&limit=160`,
+      { timeoutMs: 4_500, ttlMs: 30_000, staleTtlMs: 5 * 60_000 },
+    );
+    const j = upstream.data;
+    candles = Array.isArray(j) ? j : Array.isArray(j?.candles) ? j.candles : [];
   } else {
     const net = CHAIN_TO_GECKO[chain];
     if (net) {
@@ -44,13 +43,12 @@ export async function onRequest(context: { readonly request: Request; readonly e
     }
   }
 
-  return new Response(JSON.stringify({ candles }), {
-    status: 200,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": candles.length > 0 ? "public, max-age=15" : "no-store",
-      "x-content-type-options": "nosniff",
-      "content-security-policy": "default-src 'none'; sandbox",
-    },
-  });
+  const res = jsonResponse(
+    { candles },
+    candles.length > 0 ? "public, max-age=30, s-maxage=60, stale-while-revalidate=120" : "public, max-age=15",
+  );
+  if (candles.length > 0) {
+    await writeEdgeCache(cacheKeyUrl, res);
+  }
+  return res;
 }

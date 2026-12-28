@@ -6,7 +6,9 @@ import { formatUserError } from "../lib/formatError.js";
 import { FooterLinks } from "./FooterLinks.js";
 import { SettlementNotice } from "./SettlementNotice.js";
 import { HalftoneDotField } from "./UnrlzdDotArt.js";
+import { GlassHost, Pane } from "../look/Glass.js";
 import "../styles/poc.css";
+import { Logo } from "../look/Logo.js";
 
 const CHAIN_MARKS = [
   { label: "Solana", src: "/chains/sol.png", round: true },
@@ -71,26 +73,23 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
 
   return (
     <div className="eg-shell">
+      <GlassHost />
       <HalftoneDotField
         variant="gate"
         interactive
         pulseKey={pulseKey}
+        opacity={2.4}
         className="eg-halftone-field"
       />
 
       <motion.div
-        className="eg-frame"
-        initial={{ opacity: 0, y: 10 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.24, ease: [0.23, 1, 0.32, 1] }}
+        className="eg-frame glass"
+        initial={{ opacity: 0, scale: 0.97, y: 8 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        transition={{ duration: 0.44, ease: [0.22, 1, 0.36, 1] }}
       >
-        <div className="eg-wordmark-wrap">
-          <img
-            src="/brand/wordmark-dots.svg"
-            alt="UNRLZD"
-            className="eg-wordmark"
-          />
-        </div>
+        <Pane />
+        <Logo className="eg-wordmark" />
 
         <h1 className="eg-headline">Confidential Trenches Mainnet MVP/POC</h1>
         <p className="eg-subhead">
@@ -100,12 +99,12 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
         <SettlementNotice health={settlementHealth} variant="gate" />
 
         <form onSubmit={handleSubmit} className="eg-cmd-form">
-          <div className="eg-cmd-bar">
-            <Lock className="eg-cmd-ico" size={15} strokeWidth={1.8} aria-hidden="true" />
+          <div className="eg-cmd-bar" data-wrong={error !== null}>
+            <Lock className="eg-cmd-ico" size={16} strokeWidth={1.8} aria-hidden="true" />
 
             <input
               ref={inputRef}
-              className="eg-cmd-input num"
+              className="eg-cmd-input"
               type="password"
               placeholder="Enter invite code"
               value={code}
@@ -114,50 +113,55 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
                 const next = e.target.value;
                 if (code.length === 0 && next.length > 0) triggerPulse();
                 setCode(next);
+                setError(null);
               }}
               autoFocus
               autoComplete="off"
               aria-label="Invite code"
+              aria-invalid={error !== null}
+              aria-describedby="gate-note"
             />
 
             <button
               className="eg-cmd-btn"
               type="submit"
               disabled={loading}
+              data-ready={code.trim() !== ""}
             >
               <span>{loading ? "Entering..." : "Enter"}</span>
               {!loading && <ArrowRight size={14} strokeWidth={2.2} aria-hidden="true" />}
             </button>
           </div>
-          <p className="eg-cmd-note">
-            Pre-funded accounts for whitelisted users. No sign-up or login required.
+          {/* the error takes the note's own lines, so nothing moves */}
+          <p
+            id="gate-note"
+            className={error ? "eg-cmd-note eg-error" : "eg-cmd-note"}
+            role={error ? "alert" : undefined}
+          >
+            {error ?? "Pre-funded accounts for whitelisted users. No sign-up or login required."}
           </p>
         </form>
-
-        {error && <div className="eg-error">{error}</div>}
-
-        <footer className="eg-footer">
-          <div className="eg-integrations-block">
-            <span className="eg-integrations-label">Early integrations:</span>
-            <div className="eg-chains" aria-label="Early integrations">
-              {CHAIN_MARKS.map((c) => (
-                <span key={c.label} className="eg-chain-chip">
-                  <img
-                    src={c.src}
-                    alt=""
-                    width={15}
-                    height={15}
-                    className={c.round ? "ep-sol-ring" : undefined}
-                  />
-                  <span>{c.label}</span>
-                </span>
-              ))}
-            </div>
-          </div>
-
-          <FooterLinks className="eg-footer-links" testId="gate-footer-links" />
-        </footer>
       </motion.div>
+
+      <footer className="eg-footer">
+        <div className="eg-chains" aria-label="Early integrations">
+          <span className="eg-integrations-label">Early integrations</span>
+          {CHAIN_MARKS.map((c) => (
+            <span key={c.label} className="eg-chain-chip">
+              <img
+                src={c.src}
+                alt=""
+                width={16}
+                height={16}
+                className={c.round ? "ep-sol-ring" : undefined}
+              />
+              <span>{c.label}</span>
+            </span>
+          ))}
+        </div>
+
+        <FooterLinks className="eg-footer-links" testId="gate-footer-links" />
+      </footer>
     </div>
   );
 }

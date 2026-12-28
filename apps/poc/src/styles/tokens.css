@@ -1,4 +1,4 @@
-/* UNRLZD monochrome design tokens — black & white surfaces, crisp hairlines, surgical #50e397 buy / #f16a6a sell */
+/* UNRLZD monochrome design tokens — black & white surfaces, crisp hairlines, surgical #50e397 buy / #ff5d4d sell */
 :root {
   --bg-page: #0a0a0a;
   --bg-canvas: #080808;
@@ -29,11 +29,11 @@
   --acc-tint: rgba(80, 227, 151, 0.12);
   --acc-border: rgba(80, 227, 151, 0.35);
   --on-acc: #0a0a0a;
-  --sell: #f16a6a;
-  --sell-hover: #f58484;
-  --sell-rgb: 241, 106, 106;
-  --sell-tint: rgba(241, 106, 106, 0.13);
-  --sell-border: rgba(241, 106, 106, 0.4);
+  --sell: #ff5d4d;
+  --sell-hover: #ff7a6d;
+  --sell-rgb: 255, 93, 77;
+  --sell-tint: rgba(255, 93, 77, 0.13);
+  --sell-border: rgba(255, 93, 77, 0.4);
   --warn: #f2b543;
   --warn-rgb: 242, 181, 67;
   --warn-tint: rgba(242, 181, 67, 0.13);

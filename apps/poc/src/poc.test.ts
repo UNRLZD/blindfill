@@ -144,12 +144,15 @@ describe("BlindFill POC app", () => {
         attestation: validReport,
       }),
     );
-    expect(html).toContain("Live Sealed Enclave");
-    expect(html).toContain("Intel TDX · MRTD &amp; report_data bound");
+    // Without async WebCrypto quote verification passing, SSR fails closed (never claims Live Sealed Enclave)
+    expect(html).toContain("Solver Enclave Attestation");
+    expect(html).toContain("Checking...");
+    expect(html).not.toContain("Live Sealed Enclave");
+    expect(html).not.toContain("Intel TDX · MRTD &amp; report_data bound");
     expect(html).toContain(validReport.measurementSha384!);
     expect(html).toContain(validReport.composeHash!);
     expect(html).toContain(validReport.appId!);
-    expect(html).toContain("Bound · pinned MRTD, compose hash, enclave app_cert, solverFarId + 5 chain floats");
+    expect(html).toContain("Checking hardware quote signatures against Intel root key...");
     expect(html).toContain("5,010 bytes");
     expect(html).toContain("Copy Quote Hex");
     expect(html).toContain("Verify full DCAP quote on Phala Trust Center ↗");
@@ -236,7 +239,7 @@ describe("BlindFill POC app", () => {
       }),
     );
     expect(phase1Html).toContain("Phase 1 Non-TEE Mode");
-    expect(phase1Html).toContain("Solver did not return a pinned Intel TDX attestation report.");
+    expect(phase1Html).toContain("Solver did not return a verified Intel TDX attestation report.");
     expect(phase1Html).not.toContain("MRTD &amp; report_data bound");
   });
 
@@ -253,8 +256,10 @@ describe("BlindFill POC app", () => {
     expect(html).toContain(
       "Targets 0.76-2.25 s across Base, Robinhood, and Solana (≈ 0.2-0.4 s direct WS finality + measured chain fills)",
     );
-    expect(html).toContain("Live: Sealed Enclave");
-    expect(html).toContain("Sealed Enclave (Verified)");
+    // Without async WebCrypto quote verification passing, SSR fails closed (never claims Verified)
+    expect(html).not.toContain("Live: Sealed Enclave");
+    expect(html).not.toContain("Sealed Enclave (Verified)");
+    expect(html).toContain("Checking...");
     expect(html).not.toContain("Runs on non-TEE VPS today");
     expect(html).not.toContain("—");
   });
@@ -780,9 +785,10 @@ describe("BlindFill POC app", () => {
     expect(dockSrc).not.toContain("Intel TDX");
 
     const mvpSrc = readFileSync(join(import.meta.dirname, "mvp", "MvpTerminal.tsx"), "utf8");
-    expect(mvpSrc).toContain('solverLabel: "Sealed Enclave"');
-    expect(mvpSrc).toContain('valueText: "Sealed Enclave (Verified)"');
-    expect(mvpSrc).toContain("Pinned sealed enclave quote & HTTPS cert verified locally.");
+    // "Verified" is only ever said after the pinned check and the check of the signed report itself both passed
+    expect(mvpSrc).toContain("const evalRes = evaluateLiveAttestation(att);");
+    expect(mvpSrc).toContain('if (evalRes.verified && reportOk) return { verified: true, valueText: "Verified" };');
+    expect(mvpSrc.match(/verified: true/g)).toHaveLength(1);
   });
 
   it("provides crisp zero-slop ModeSwitcher descriptors and accessible MVP/POC tabs", () => {
@@ -1092,7 +1098,8 @@ describe("BlindFill POC app", () => {
     );
     expect(mvpLiveHtml).toContain("+$0.24");
     expect(mvpLiveHtml).toContain("+24.00%");
-    expect(mvpLiveHtml).toContain("$1.00 -&gt; $1.24");
+    expect(mvpLiveHtml).toContain("$1.24</span>");
+    expect(mvpLiveHtml).toContain("<dt>Cost</dt><dd>$1.00</dd>");
 
     const mvpUnpricedHtml = renderToStaticMarkup(
       createElement(PositionSummarySection, {
@@ -1106,7 +1113,8 @@ describe("BlindFill POC app", () => {
       }),
     );
     expect(mvpUnpricedHtml).toContain("--");
-    expect(mvpUnpricedHtml).toContain("Cost $1.00 · No live quote");
+    expect(mvpUnpricedHtml).toContain("No live quote");
+    expect(mvpUnpricedHtml).toContain("<dt>Cost</dt><dd>$1.00</dd>");
     expect(mvpUnpricedHtml).not.toContain("0.00%");
     expect(mvpUnpricedHtml).not.toContain("—");
   });
@@ -1319,19 +1327,18 @@ describe("BlindFill POC app", () => {
     expect(htmlOver).toContain("Max $4.68");
     expect(htmlOver).not.toContain("Max $5<");
 
-    // $5.00 preset button is disabled while $1.00/$2.00/$3.00 remain enabled
-    expect(htmlOver).toMatch(/<button[^>]*disabled=""[^>]*>\$5\.00<\/button>/);
-    expect(htmlOver).not.toMatch(/<button[^>]*disabled=""[^>]*>\$3\.00<\/button>/);
+    // Max stands in for the $5 choice the balance cannot cover, while $1/$2/$3 remain enabled
+    expect(htmlOver).not.toContain(">$5</button>");
+    expect(htmlOver).toContain(">$3</button>");
+    expect(htmlOver).not.toMatch(/<button[^>]*disabled=""[^>]*>\$3<\/button>/);
 
     // Inline warning shown and Buy CTA disabled when typed input exceeds $4.68
     expect(htmlOver).toContain('data-testid="buy-inline-warn"');
     expect(htmlOver).toContain("Not enough private USDC: $4.86 available (max $4.68 incl. refundable network overhead)");
     expect(htmlOver).toMatch(/<button[^>]*data-testid="ticket-buy-cta"[^>]*disabled=""/);
 
-    // Output shows both token quantity AND USD value using ≈ (never ambiguous ~)
-    expect(htmlOver).toContain('data-testid="buy-est-receive"');
-    expect(htmlOver).toContain("≈ 24.74 JUP");
-    expect(htmlOver).toContain("($5.00)");
+    // The warning takes the estimate's line; no ambiguous ~ anywhere
+    expect(htmlOver).not.toContain('data-testid="buy-est-receive"');
     expect(htmlOver).not.toMatch(/~[0-9$]/);
 
     // Interactive slippage control renders configured slippage %
@@ -1365,7 +1372,10 @@ describe("BlindFill POC app", () => {
       }),
     );
     expect(htmlSplit).toContain("Max $4.52");
-    expect(htmlSplit).toContain("($4.50)");
+    // The estimate uses ≈ (never ambiguous ~)
+    expect(htmlSplit).toContain('data-testid="buy-est-receive"');
+    expect(htmlSplit).toContain("≈ 22.27 JUP");
+    expect(htmlSplit).toMatch(/aria-checked="true"[^>]*data-testid="ticket-split"/);
     expect(htmlSplit).not.toContain('data-testid="buy-inline-warn"');
     expect(htmlSplit).not.toMatch(/<button[^>]*data-testid="ticket-buy-cta"[^>]*disabled=""/);
 
@@ -1421,12 +1431,13 @@ describe("BlindFill POC app", () => {
 
   it("renders exact DEX names in TradeTicketPanel stepper, route, and about section and omits Zero wallet link · Non-custodial under CTA", () => {
     const cases = [
-      { chain: "solana" as const, rawVenue: "SOL DEX", expectedRoute: "Jupiter", expectedHop: "Jupiter" },
-      { chain: "robinhood" as const, rawVenue: "Robinhood DEX", expectedRoute: "Uniswap", expectedHop: "Uniswap" },
-      { chain: "robinhood" as const, rawVenue: "Uniswap v3", expectedRoute: "Uniswap v3", expectedHop: "Uniswap v3" },
-      { chain: "base" as const, rawVenue: "Base DEX", expectedRoute: "Aerodrome", expectedHop: "Aerodrome" },
-      { chain: "near" as const, rawVenue: "NEAR DEX", expectedRoute: "Rhea", expectedHop: "Rhea" },
-      { chain: "near" as const, rawVenue: "Rhea 24-Venue", expectedRoute: "Rhea 24-Venue", expectedHop: "Rhea" },
+      { chain: "solana" as const, rawVenue: "SOL DEX", expectedRoute: "Jupiter", expectedHop: "Jupiter", logo: "/logos/jupiter.jpg" },
+      { chain: "robinhood" as const, rawVenue: "Robinhood DEX", expectedRoute: "Uniswap", expectedHop: "Uniswap", logo: "/logos/uni.svg" },
+      { chain: "robinhood" as const, rawVenue: "Uniswap v3", expectedRoute: "Uniswap v3", expectedHop: "Uniswap v3", logo: "/logos/uni.svg" },
+      { chain: "base" as const, rawVenue: "Base DEX", expectedRoute: "Aerodrome", expectedHop: "Aerodrome", logo: "/logos/aerodrome.png" },
+      { chain: "bnb" as const, rawVenue: "PancakeSwap", expectedRoute: "PancakeSwap", expectedHop: "PancakeSwap", logo: "/logos/pancakeswap.png" },
+      { chain: "near" as const, rawVenue: "NEAR DEX", expectedRoute: "Rhea", expectedHop: "Rhea", logo: "/logos/rhea-mark.svg" },
+      { chain: "near" as const, rawVenue: "Rhea 24-Venue", expectedRoute: "Rhea 24-Venue", expectedHop: "Rhea", logo: "/logos/rhea-mark.svg" },
     ];
 
     for (const c of cases) {
@@ -1470,7 +1481,9 @@ describe("BlindFill POC app", () => {
 
       expect(html).toContain('data-testid="visual-fill-stepper"');
       expect(html).toContain(`<span class="mvp-hop-lbl">${c.expectedHop}</span>`);
-      expect(html).toContain(`${c.expectedRoute} · Included`);
+      // the exchange stop carries the exchange's own logo, never the chain's
+      expect(html).toMatch(new RegExp(`data-hop="dex"[^>]*><span[^>]*><img src="${c.logo}"`));
+      expect(html).toMatch(new RegExp(`class="mvp-route"[^>]*><img src="${c.logo}"[^>]*/>${c.expectedRoute}<`));
       expect(html).toContain(`<span>${c.expectedRoute}</span>`);
       expect(html).not.toMatch(/\b(?:SOL|BASE|HOOD|NEAR|Robinhood|Base|Solana)\s+DEX\b/);
       expect(html).not.toContain("Zero wallet link · Non-custodial");
@@ -1581,6 +1594,33 @@ describe("BlindFill POC app", () => {
     expect(rawFallback.message).not.toContain("app.js");
   });
 
+  it("VisualFillStepper stays on the form between trades: every stop by name, in the order the money goes, and the option under it", () => {
+    const at = (selling: boolean) =>
+      renderToStaticMarkup(
+        createElement(
+          VisualFillStepper,
+          {
+            idle: true,
+            selling,
+            running: false,
+            error: "Balance did not load",
+            steps: [],
+            lastExec: null,
+            chainMeta: { label: "Solana", short: "SOL", icon: "/chains/sol.png" },
+            dexLabel: "Jupiter",
+            dexLogo: "/logos/jupiter.jpg",
+            onInspectInPoc: () => {},
+          },
+          "OPTION",
+        ),
+      );
+    const names = (html: string) => [...html.matchAll(/mvp-hop-lbl">([^<]+)</g)].map((m) => m[1]);
+    expect(names(at(false))).toEqual(["Private cash", "Solver", "Jupiter", "New wallet"]);
+    expect(names(at(true))).toEqual(["Wallet", "Jupiter", "Solver", "Private cash"]);
+    expect(at(false)).toContain("OPTION");
+    expect(at(false)).not.toMatch(/failed|role="(?:alert|status)"/);
+  });
+
   it("VisualFillStepper attributes errorStage='vault' to Private Vault (NOT Solver), and accurately highlights solver/dex/wallet hops", () => {
     const baseProps = {
       running: false,
@@ -1590,6 +1630,7 @@ describe("BlindFill POC app", () => {
       lastExec: null,
       chainMeta: { label: "Solana", short: "SOL", icon: "/chains/sol.png" },
       dexLabel: "Jupiter",
+      dexLogo: "/logos/jupiter.jpg",
       onInspectInPoc: () => {},
     };
 

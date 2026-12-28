@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Search, X } from "lucide-react";
 import type { ChainId } from "@unrlzd/blindfill";
+import { Pane } from "../look/Glass.js";
 import { cleanTokenIcon, logoProxyUrl, type CatalogToken } from "../api.js";
 import { contractSuffixes, resolveLaunchpad } from "../lib/launchpad.js";
 import "../styles/poc.css";
@@ -77,7 +78,10 @@ export function formatPct(v: number | undefined): string {
 }
 
 export function formatTriPct(v: number | undefined): { text: string; cls: "pos" | "neg" | "flat" } {
-  if (v === undefined || !Number.isFinite(v) || Math.abs(v) < 0.05) {
+  if (v === undefined || !Number.isFinite(v)) {
+    return { text: "--", cls: "flat" };
+  }
+  if (Math.abs(v) < 0.05) {
     return { text: "0.0%", cls: "flat" };
   }
   const abs = Math.abs(v).toFixed(v >= 100 || v <= -100 ? 1 : 2);
@@ -130,10 +134,12 @@ export function TokenAvatar({ token, size = 32 }: { readonly token: CatalogToken
   const chain = CHAIN_META[token.chain];
   const { launchpadLogo, launchpadLabel, progress, strokeColor } = resolveLaunchpad(token);
   const arc = progress && Math.max(4, progress);
-  const badgeSize = Math.round(size * 0.4);
+  const badgeSize = size >= 40 ? 16 : size >= 32 ? 14 : 12;
+  const radius = Math.round(size * 0.24);
+  const inset = progress === null ? 1 : 3;
   return (
-    <span className="tok-avatar" style={{ width: size, height: size }}>
-      <span className="tok-face" style={{ inset: progress === null ? 0 : "8%" }}>
+    <span className="tok-avatar" style={{ width: size, height: size, borderRadius: radius }}>
+      <span className="tok-face" style={{ inset, borderRadius: radius - inset }}>
         {src && failedSrc !== src ? (
           <img src={src} alt="" loading="lazy" onError={() => setFailedSrc(src)} />
         ) : (
@@ -246,9 +252,10 @@ export function TokenFeedRail(props: {
   }, [props.catalog, chainFilter, query]);
 
   return (
-    <aside className="rail-pane" aria-label="Tokens list">
+    <aside className="rail-pane glass" aria-label="Tokens list">
+      <Pane />
       <div className="rail-head">
-        <span className="rail-title">Tokens</span>
+        <span className="rail-title">Markets</span>
       </div>
 
       <div className="rail-filters" role="tablist" aria-label="Chain filter">
@@ -315,7 +322,7 @@ export function TokenFeedRail(props: {
                 onClick={() => props.onSelectToken(t)}
               >
                 <div className="tok-left">
-                  <TokenAvatar token={t} size={36} />
+                  <TokenAvatar token={t} size={32} />
                   <div className="tok-meta">
                     <div className="tok-sym">
                       <TokenSymbol token={t} suffix={suffixes.get(`${t.chain}:${t.address}`)} />

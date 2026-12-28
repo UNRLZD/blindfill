@@ -72,7 +72,6 @@ export function TokenPickerSheet(props: TokenPickerSheetProps) {
           >
             <div className="mvp-sheet-handle" aria-hidden="true" />
             <div className="mvp-sheet-head">
-              <span className="mvp-sheet-title">Select token</span>
               <button
                 ref={closeBtnRef}
                 type="button"
@@ -86,6 +85,7 @@ export function TokenPickerSheet(props: TokenPickerSheetProps) {
             </div>
             <div className="mvp-sheet-tokens-body">
               <TokenFeedBody
+                sheet
                 catalog={props.catalog}
                 selectedKey={props.selectedKey}
                 tickFlash={props.tickFlash}

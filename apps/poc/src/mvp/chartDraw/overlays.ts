@@ -6,14 +6,14 @@ import {
 } from "klinecharts";
 import { FIB_LEVELS, measureLabel, measureUp } from "./tools.js";
 
-const MONO = "'Chivo Mono', ui-monospace, monospace";
+const FIGURES = "'UNRLZD Figures', 'Schibsted Grotesk', sans-serif";
 const UI = "'Schibsted Grotesk', system-ui, -apple-system, sans-serif";
 
 const PAPER = "244,244,242";
 const ACC = "#50e397";
 const ACC_RGB = "80,227,151";
-const SELL = "#f16a6a";
-const SELL_RGB = "241,106,106";
+const SELL = "#ff5d4d";
+const SELL_RGB = "255, 93, 77";
 const BLUE = "#5b8cff";
 const BLUE_RGB = "91,140,255";
 const BG_PAGE = "#0a0a0a";
@@ -67,7 +67,7 @@ export function drawStyles(): DeepPartial<OverlayStyle> {
       style: "fill",
       color: BG_PAGE,
       size: 11,
-      family: MONO,
+      family: FIGURES,
       weight: 600,
       borderStyle: "solid",
       borderDashedValue: [2, 2],
@@ -292,7 +292,7 @@ export function registerMvpDrawOverlays(): void {
             color: TEXT_2,
             backgroundColor: "transparent",
             size: 10.5,
-            family: MONO,
+            family: FIGURES,
             paddingLeft: 2,
             paddingRight: 2,
             paddingTop: 0,

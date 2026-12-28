@@ -1,0 +1,228 @@
+/*
+ * The look: soft surfaces on black, liquid glass cards one gap apart, and numbers in the text face. "UNRLZD Figures" is
+ * Schibsted Grotesk cut to figures of one width (OFL, 2.8 KB a weight). Loaded last, over the older sheets.
+ */
+@font-face {
+  font-family: "UNRLZD Figures";
+  font-weight: 400;
+  font-display: block;
+  src: url("./fonts/figures-400.woff") format("woff");
+}
+@font-face {
+  font-family: "UNRLZD Figures";
+  font-weight: 500;
+  font-display: block;
+  src: url("./fonts/figures-500.woff") format("woff");
+}
+@font-face {
+  font-family: "UNRLZD Figures";
+  font-weight: 600;
+  font-display: block;
+  src: url("./fonts/figures-600.woff") format("woff");
+}
+@font-face {
+  font-family: "UNRLZD Figures";
+  font-weight: 700;
+  font-display: block;
+  src: url("./fonts/figures-700.woff") format("woff");
+}
+@font-face {
+  font-family: "UNRLZD Figures";
+  font-weight: 800;
+  font-display: block;
+  src: url("./fonts/figures-800.woff") format("woff");
+}
+
+:root:root {
+  /* the one distance: at the sides, over the footer and between cards */
+  --edge: 10px;
+  --font-num: "UNRLZD Figures", "Schibsted Grotesk", system-ui, sans-serif;
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --bg-page: #000;
+  --bg-canvas: #000;
+  --bg-ticket: #131313;
+  --bg-panel: #131313;
+  --bg-raised: #212121;
+  --bg-raised-2: #2c2c2c;
+  --bg-hover: #1b1b1b;
+  --bg-sel: #212121;
+  --bg-floating: #1e1e1e;
+  --bg-modal: #1a1a1a;
+  --bg-drawer: #101010;
+  --border: #212121;
+  --border-panel: #212121;
+  --border-strong: #303030;
+  --border-row: #1c1c1c;
+  --border-active: #4a4a4a;
+  --text-2: #a6a6a6;
+  --text-3: #808080;
+  --acc-hover: #86efb9;
+  --focus: 1.5px solid rgba(244, 244, 242, 0.7);
+  --shadow-float: 0 24px 60px rgba(0, 0, 0, 0.55);
+  /* what floats over the cards: the browser's own blur, never drawn by script */
+  --glass: color-mix(in srgb, var(--bg-floating) 80%, transparent);
+  --glass-blur: blur(20px) saturate(180%);
+  --glass-rim:
+    inset 0 1px 0 rgba(244, 244, 242, 0.2), inset 0 0 0 0.5px rgba(244, 244, 242, 0.13),
+    inset 0 -10px 18px -14px rgba(244, 244, 242, 0.14);
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root:root {
+    --glass: var(--bg-floating);
+    --glass-blur: none;
+  }
+}
+body {
+  background: var(--bg-page);
+}
+/* numbers sit in words: no letterspacing of their own */
+.num {
+  font-variant-numeric: normal;
+}
+
+/* ---- the picture behind the page, from a tablet up ---- */
+[data-wall] {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 500ms ease;
+}
+:root[data-backdrop] {
+  background: #000;
+}
+:root[data-backdrop] [data-wall] {
+  opacity: 1;
+}
+:root[data-backdrop] :is(body, .topbar, .poc-stage, .eg-shell) {
+  background: transparent;
+}
+@media (min-width: 960px) {
+  :root[data-backdrop] :is(.mvp-ticker-bar, .poc-footer-bar) {
+    background: transparent;
+  }
+}
+/* here the page scrolls under the bar */
+@media (max-width: 959px) {
+  :root[data-backdrop] .topbar {
+    background: rgba(0, 0, 0, 0.6);
+    -webkit-backdrop-filter: blur(20px);
+    backdrop-filter: blur(20px);
+  }
+}
+.bg-switch {
+  position: relative;
+  display: none;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #000 center / 260% no-repeat;
+  box-shadow: inset 0 0 0 1.5px rgba(244, 244, 242, 0.5);
+  cursor: pointer;
+  transition: box-shadow 150ms ease, transform 160ms var(--ease-out);
+}
+.bg-switch::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+}
+.bg-switch:hover {
+  box-shadow: inset 0 0 0 1.5px var(--text-1);
+}
+.bg-switch:active {
+  transform: scale(0.9);
+}
+:root[data-backdrop] .bg-switch {
+  display: block;
+}
+
+/* ---- the logo ---- */
+.logo {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+.logo-face {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+}
+.logo-word {
+  display: block;
+  width: auto;
+  height: 39px;
+}
+@media (min-resolution: 1.5dppx) {
+  .logo-word {
+    height: 32px;
+  }
+}
+/* below a full desktop the header has room for the portrait only */
+@media (max-width: 1299px) {
+  .topbar-logo picture {
+    display: none;
+  }
+}
+.solver-face {
+  border-radius: 4px;
+}
+
+/* ---- a card ---- */
+.glass {
+  position: relative;
+  isolation: isolate;
+  border-radius: 20px;
+  background: var(--bg-panel);
+}
+[data-pane] {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  pointer-events: none;
+}
+/* on glass, what sits on a card is a lighter film of it, and quiet words go up a step */
+:root[data-glass] .glass:has(> [data-pane]) {
+  background: transparent;
+  --bg-page: transparent;
+  --bg-panel: transparent;
+  --bg-canvas: transparent;
+  --bg-ticket: transparent;
+  --bg-raised: rgba(244, 244, 242, 0.09);
+  --bg-raised-2: rgba(244, 244, 242, 0.16);
+  --bg-hover: rgba(244, 244, 242, 0.055);
+  --bg-sel: rgba(244, 244, 242, 0.09);
+  --border: rgba(244, 244, 242, 0.08);
+  --border-panel: rgba(244, 244, 242, 0.09);
+  --border-row: rgba(244, 244, 242, 0.06);
+  --border-strong: rgba(244, 244, 242, 0.15);
+  --border-active: rgba(244, 244, 242, 0.3);
+  --text-2: #c2c2c4;
+  --text-3: #a2a2a6;
+}
+
+/* the pill of a row, under its words */
+.glass-thumb {
+  background: rgba(244, 244, 242, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(244, 244, 242, 0.22),
+    inset 0 0 0 0.5px rgba(244, 244, 242, 0.14);
+}
+
+/* what floats: menus, notices */
+.glass-float {
+  border: 0;
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), var(--shadow-float);
+}

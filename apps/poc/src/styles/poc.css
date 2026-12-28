@@ -13,7 +13,7 @@
   --ep-t1: #f4f4f2;
   --ep-t2: #989896;
   --ep-t3: #646462;
-  --ep-red: #f16a6a;
+  --ep-red: #ff5d4d;
 }
 
 /* ---------- 1. Access Gate (.eg-*) ---------- */
@@ -45,13 +45,6 @@
 
 .eg-wordmark-wrap {
   margin-bottom: 28px;
-}
-
-.eg-wordmark {
-  height: 36px;
-  width: auto;
-  max-width: 100%;
-  display: block;
 }
 
 .eg-headline {
@@ -162,8 +155,8 @@
   margin-top: 10px;
   padding: 9px 12px;
   border-radius: 7px;
-  background: rgba(241, 106, 106, 0.1);
-  border: 1px solid rgba(241, 106, 106, 0.28);
+  background: rgba(255, 93, 77, 0.1);
+  border: 1px solid rgba(255, 93, 77, 0.28);
   color: #ffb4ac;
   font-size: 12px;
 }
@@ -979,14 +972,14 @@
 }
 
 .ep-sell-pct-btn:hover:not(:disabled) {
-  border-color: rgba(241, 106, 106, 0.5);
-  background: rgba(241, 106, 106, 0.12);
+  border-color: rgba(255, 93, 77, 0.5);
+  background: rgba(255, 93, 77, 0.12);
   color: var(--ep-red);
 }
 
 .ep-sell-pct-btn.is-full {
-  border-color: rgba(241, 106, 106, 0.34);
-  background: rgba(241, 106, 106, 0.09);
+  border-color: rgba(255, 93, 77, 0.34);
+  background: rgba(255, 93, 77, 0.09);
   color: var(--ep-red);
   font-weight: 600;
 }
@@ -2597,10 +2590,6 @@
 
   .eg-wordmark-wrap {
     margin-bottom: 22px;
-  }
-
-  .eg-wordmark {
-    height: 26px;
   }
 
   .eg-headline {

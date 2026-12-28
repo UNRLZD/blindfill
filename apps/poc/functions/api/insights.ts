@@ -1,4 +1,5 @@
 import { fetchGeckoTrades, type GeckoEnv } from "./_gecko";
+import { fetchUpstreamJson, jsonResponse, readEdgeCache, writeEdgeCache } from "./_upstream";
 
 const CHAIN_TO_GECKO: Readonly<Record<string, string>> = {
   solana: "solana",
@@ -28,35 +29,34 @@ function tokenExplorerUrl(chain: string, address: string): string | null {
 
 export async function onRequest(context: { readonly request: Request; readonly env?: GeckoEnv }): Promise<Response> {
   if (context.request.method.toUpperCase() !== "GET") {
-    return new Response(JSON.stringify({ error: "Method not allowed" }), { status: 405 });
+    return jsonResponse({ error: "Method not allowed" }, "no-store", 405);
   }
   const url = new URL(context.request.url);
   const chain = (url.searchParams.get("chain") ?? "").toLowerCase();
   const address = (url.searchParams.get("address") ?? "").trim();
   const dsChain = CHAIN_TO_DS[chain];
   if (!dsChain || !address || address.length > 128) {
-    return new Response(JSON.stringify({ insights: null }), { status: 400 });
+    return jsonResponse({ insights: null }, "no-store", 400);
   }
+
+  const cacheKeyUrl = `https://confidential.unrealized.trade/api/insights?v=1&chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(chain === "solana" ? address : address.toLowerCase())}`;
+  const cached = await readEdgeCache(cacheKeyUrl);
+  if (cached) return cached;
 
   const tradesPromise =
     chain === "near"
-      ? fetch(`https://api.unrealized.trade/api/token/${encodeURIComponent(address)}/trades?limit=40`, {
-          headers: { accept: "application/json" },
-          signal: AbortSignal.timeout(4_500),
-        })
-          .then((r) => (r.ok ? r.json() : []))
-          .then((j) => (Array.isArray(j) ? j : (j as { trades?: unknown[] })?.trades ?? []))
-          .catch(() => [])
+      ? fetchUpstreamJson<{ trades?: unknown[] } | unknown[]>(
+          `https://api.unrealized.trade/api/token/${encodeURIComponent(address)}/trades?limit=40`,
+          { timeoutMs: 4_500, ttlMs: 20_000, staleTtlMs: 5 * 60_000 },
+        ).then(({ data }) => (Array.isArray(data) ? data : data?.trades ?? []))
       : CHAIN_TO_GECKO[chain]
         ? fetchGeckoTrades(CHAIN_TO_GECKO[chain]!, address, context.env, 40)
         : Promise.resolve([]);
 
-  const dsPromise = fetch(`https://api.dexscreener.com/tokens/v1/${dsChain}/${encodeURIComponent(address)}`, {
-    headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(4_000),
-  })
-    .then((r) => (r.ok ? r.json() : null))
-    .catch(() => null);
+  const dsPromise = fetchUpstreamJson<unknown>(
+    `https://api.dexscreener.com/tokens/v1/${dsChain}/${encodeURIComponent(address)}`,
+    { timeoutMs: 4_000, ttlMs: 20_000, staleTtlMs: 5 * 60_000 },
+  ).then(({ data }) => data);
 
   const [dsRaw, recentTrades] = await Promise.all([dsPromise, tradesPromise]);
 
@@ -74,15 +74,7 @@ export async function onRequest(context: { readonly request: Request; readonly e
   const top = pairs[0];
 
   if (!top && recentTrades.length === 0) {
-    return new Response(JSON.stringify({ insights: null }), {
-      status: 200,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "content-security-policy": "default-src 'none'; sandbox",
-      },
-    });
+    return jsonResponse({ insights: null }, "public, max-age=15");
   }
 
   const tx24 = (top?.txns as { h24?: { buys?: number; sells?: number } } | undefined)?.h24;
@@ -95,8 +87,8 @@ export async function onRequest(context: { readonly request: Request; readonly e
   const pc = top?.priceChange as { m5?: number; h1?: number; h24?: number } | undefined;
   const info = top?.info as { websites?: Array<{ url?: string }>; socials?: Array<{ type?: string; url?: string }> } | undefined;
 
-  return new Response(
-    JSON.stringify({
+  const res = jsonResponse(
+    {
       insights: {
         changes: {
           m5: typeof pc?.m5 === "number" ? pc.m5 : null,
@@ -116,15 +108,9 @@ export async function onRequest(context: { readonly request: Request; readonly e
         holders: null,
         createdAtMs: typeof top?.pairCreatedAt === "number" ? top.pairCreatedAt : null,
       },
-    }),
-    {
-      status: 200,
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "public, max-age=20",
-        "x-content-type-options": "nosniff",
-        "content-security-policy": "default-src 'none'; sandbox",
-      },
     },
+    "public, max-age=20, s-maxage=45, stale-while-revalidate=90",
   );
+  await writeEdgeCache(cacheKeyUrl, res);
+  return res;
 }

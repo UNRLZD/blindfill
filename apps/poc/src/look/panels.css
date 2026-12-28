@@ -1,0 +1,446 @@
+/* What opens over a page: the share card, the token list and the command panel. */
+.mvp-share-backdrop,
+.mvp-sheet-backdrop {
+  background: rgba(4, 5, 4, 0.72);
+  backdrop-filter: blur(6px);
+}
+:is(.mvp-share-close, .mvp-sheet-close, .agent-dock-close) {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 17px;
+  background: var(--bg-raised-2);
+  color: var(--text-2);
+  transition: color 150ms ease, transform 160ms var(--ease-out);
+}
+:is(.mvp-share-close, .mvp-sheet-close, .agent-dock-close):hover {
+  border: 0;
+  background: var(--bg-raised-2);
+  color: var(--text-1);
+}
+:is(.mvp-share-close, .mvp-sheet-close, .agent-dock-close):active {
+  transform: scale(0.92);
+}
+
+/* on these lighter windows a control is a film of light, not a fixed grey */
+:is(.mvp-share-dialog, .mvp-sheet) {
+  --bg-hover: rgba(244, 244, 242, 0.05);
+  --bg-raised: rgba(244, 244, 242, 0.08);
+  --bg-raised-2: rgba(244, 244, 242, 0.13);
+}
+
+/* ---- share: the picture is the window, everything else stands under it ---- */
+.mvp-share-dialog {
+  width: min(860px, 94vw, (100dvh - 320px) * 16 / 9 + 48px);
+  padding: 20px 24px 24px;
+  border: 0;
+  border-radius: 28px;
+  background: var(--bg-floating);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5);
+  scrollbar-width: none;
+}
+.mvp-share-head {
+  margin-bottom: 16px;
+}
+.mvp-share-h {
+  font-size: 20px;
+  letter-spacing: -0.03em;
+}
+.mvp-share-stack {
+  gap: 16px;
+}
+.mvp-share-cardbox {
+  border-radius: 18px;
+  box-shadow: none;
+}
+.mvp-share-field {
+  gap: 10px;
+}
+.mvp-share-casttabs {
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--bg-raised);
+}
+.mvp-share-casttab {
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.mvp-share-casttab.active {
+  background: var(--paper);
+  color: var(--on-paper);
+}
+.mvp-share-pickname {
+  font-size: 14px;
+}
+.mvp-share-none {
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 999px;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 600;
+}
+.mvp-share-none.on {
+  background: var(--paper);
+  box-shadow: none;
+  color: var(--on-paper);
+}
+.mvp-share-strip {
+  margin: 0 -24px;
+  padding: 4px 24px;
+  scrollbar-width: none;
+}
+.mvp-share-tile {
+  border-radius: 16px;
+  background: var(--bg-raised);
+  box-shadow: none;
+}
+.mvp-share-tile:hover {
+  background: var(--bg-raised-2);
+  box-shadow: none;
+}
+.mvp-share-tile.on {
+  box-shadow: 0 0 0 2px var(--paper);
+}
+.mvp-share-tile:focus-within:has(:focus-visible) {
+  box-shadow: 0 0 0 2px var(--paper), 0 0 0 5px rgba(244, 244, 242, 0.3);
+}
+.mvp-share-footer {
+  padding-top: 4px;
+  border: 0;
+}
+.mvp-share-switchrow {
+  gap: 14px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 14px;
+}
+.mvp-share-switch {
+  width: 40px;
+  height: 24px;
+  border-radius: 12px;
+}
+.mvp-share-switch > span {
+  width: 20px;
+  height: 20px;
+  background: var(--paper);
+  transition: transform 200ms var(--ease-out), background-color 150ms ease;
+}
+.mvp-share-switch[data-on="true"] > span {
+  transform: translateX(16px);
+}
+.mvp-share-primary,
+.mvp-share-sec {
+  height: 44px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 999px;
+  font-size: 14px;
+  letter-spacing: -0.015em;
+  transition: background-color 150ms ease, transform 160ms var(--ease-out);
+}
+.mvp-share-sec:hover:not(:disabled) {
+  background: var(--bg-raised-2);
+}
+.mvp-share-primary:hover {
+  background: #fff;
+  opacity: 1;
+}
+:is(.mvp-share-primary, .mvp-share-sec):active {
+  transform: scale(0.97);
+}
+
+/* ---- the token list ---- */
+.mvp-sheet {
+  border: 0;
+  border-radius: 28px 28px 0 0;
+  background: var(--bg-floating);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5);
+}
+.mvp-sheet-handle {
+  background: var(--border-strong);
+}
+.mvp-sheet-head {
+  padding: 8px 14px 12px 20px;
+  border: 0;
+}
+.mvp-sheet-title {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+@media (min-width: 769px) {
+  .mvp-sheet {
+    border-radius: 28px;
+  }
+  .mvp-sheet-head {
+    padding-top: 18px;
+  }
+}
+
+/* ---- the token picker: search first, one row of tabs, then the markets ---- */
+.mvp-sheet-tokens {
+  position: relative;
+  height: 92dvh;
+  max-height: 92dvh;
+  background: #141414;
+}
+.mvp-sheet-tokens .mvp-sheet-head {
+  position: absolute;
+  top: 28px;
+  right: 16px;
+  z-index: 1;
+  padding: 0;
+}
+.mvp-sheet-tokens .mvp-sheet-close {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+.mvp-sheet-tokens-body {
+  padding-top: 8px;
+}
+.mvp-sheet-tokens .mvp-rail-search {
+  height: 44px;
+  margin: 0 68px 14px 16px;
+  padding: 0 14px 0 16px;
+  gap: 10px;
+  border: 0;
+  border-radius: 999px;
+  background: #242424;
+  color: var(--text-2);
+}
+.mvp-sheet-tokens .mvp-rail-search svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+}
+.mvp-sheet-tokens .mvp-rail-search input {
+  height: 100%;
+  font-size: 16px;
+  letter-spacing: -0.015em;
+}
+.mvp-sheet-tokens .mvp-rail-search-clear {
+  align-self: stretch;
+  width: 32px;
+  margin-right: -8px;
+  font-size: 20px;
+}
+.mvp-sheet-tokens .mvp-rail-sorts {
+  gap: 22px;
+  justify-content: flex-start;
+  padding: 0 20px 12px;
+}
+.mvp-sheet-tokens .mvp-rail-sort-btn {
+  height: 36px;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--text-3);
+  font-size: 19px;
+  letter-spacing: -0.03em;
+}
+.mvp-sheet-tokens .mvp-rail-sort-btn.active {
+  color: var(--text-1);
+}
+.mvp-sheet-tokens .mvp-rail-sort-btn:last-child {
+  justify-content: flex-end;
+  min-width: 36px;
+  margin-left: auto;
+}
+.mvp-sheet-tokens .mvp-rail-sort-btn svg {
+  width: 19px;
+  height: 19px;
+}
+.mvp-sheet-tokens .mvp-rail-sort-btn.active svg {
+  fill: currentColor;
+}
+.mvp-sheet-tokens .mvp-rail-chains {
+  gap: 8px;
+  justify-content: flex-start;
+  padding: 0 16px 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.mvp-sheet-tokens .mvp-rail-chain-btn {
+  height: 36px;
+  padding: 0 14px 0 9px;
+  gap: 7px;
+  background: #212121;
+  color: var(--text-2);
+  font-size: 14px;
+}
+.mvp-sheet-tokens .mvp-rail-chain-btn:first-child {
+  padding: 0 16px;
+}
+.mvp-sheet-tokens .mvp-rail-chain-btn.active {
+  background: var(--text-1);
+  color: #0a0a0a;
+}
+.mvp-sheet-tokens .mvp-rail-chain-btn img {
+  display: block;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+}
+.mvp-sheet-tokens .mvp-rail-list {
+  padding: 0 8px 24px;
+  -webkit-mask-image: linear-gradient(#000 calc(100% - 48px), transparent);
+  mask-image: linear-gradient(#000 calc(100% - 48px), transparent);
+}
+.mvp-sheet-tokens .mvp-tok-row {
+  border-radius: 18px;
+}
+.mvp-sheet-tokens .mvp-tok-row-main {
+  padding: 10px 0 10px 8px;
+}
+.mvp-sheet-tokens .mvp-tok-left {
+  gap: 13px;
+}
+.mvp-sheet-tokens .mvp-tok-sym {
+  font-size: 16.5px;
+  letter-spacing: -0.025em;
+}
+.mvp-sheet-tokens .mvp-tok-mc {
+  font-size: 16.5px;
+  letter-spacing: -0.02em;
+}
+.mvp-sheet-tokens :is(.mvp-tok-price, .mvp-tok-chg) {
+  margin-top: 3px;
+  font-size: 14px;
+}
+.mvp-sheet-tokens .mvp-tok-star {
+  position: static;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  background: none;
+  opacity: 0.6;
+}
+.mvp-sheet-tokens .mvp-tok-star.on {
+  opacity: 1;
+}
+
+/* ---- the command panel ---- */
+.agent-dock-console {
+  width: 460px;
+  border: 0;
+  border-radius: 24px;
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-rim), var(--shadow-float);
+  transform-origin: 100% 100%;
+  scrollbar-width: none;
+}
+.agent-dock-head {
+  padding: 16px 14px 8px 20px;
+  border: 0;
+  background: none;
+}
+.agent-dock-head-title {
+  font-size: 16px;
+  letter-spacing: -0.025em;
+}
+.agent-dock-body {
+  gap: 12px;
+  padding: 4px 14px 14px;
+}
+.agent-dock-controls {
+  flex-wrap: nowrap;
+}
+.agent-dock-seg {
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(244, 244, 242, 0.09);
+  box-shadow: none;
+}
+.agent-dock-seg-btn {
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  font-size: 13px;
+  letter-spacing: -0.01em;
+  color: var(--text-2);
+}
+.agent-dock-seg-pill {
+  border-radius: 999px;
+  background: var(--paper);
+  box-shadow: none;
+}
+.agent-dock-codebox {
+  border: 0;
+  border-radius: 16px;
+  background: rgba(0, 0, 0, 0.36);
+  box-shadow: none;
+}
+.agent-dock-codebar {
+  min-height: 42px;
+  padding: 0 8px 0 16px;
+  border: 0;
+  background: none;
+}
+.agent-dock-status {
+  font-size: 13px;
+  color: var(--text-2);
+}
+.agent-dock-mask-btn {
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(244, 244, 242, 0.09);
+  font-size: 12.5px;
+  color: var(--text-1);
+}
+/* one height for every command: the panel keeps its size */
+.agent-dock-pre {
+  height: 208px;
+  max-height: none;
+  padding: 2px 16px 16px;
+  font-size: 12.5px;
+  line-height: 19px;
+  scrollbar-width: none;
+  mask-image: linear-gradient(#000 calc(100% - 22px), transparent);
+}
+.agent-dock-caption {
+  padding-left: 6px;
+  font-size: 12.5px;
+  line-height: 17px;
+  color: var(--text-2);
+}
+.agent-dock-copy-btn {
+  min-width: 150px;
+  height: 44px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--paper);
+  box-shadow: none;
+  font-size: 14px;
+  letter-spacing: -0.015em;
+}
+
+/* the picker as a window on a tablet and the desktop */
+@media (min-width: 769px) {
+  .mvp-sheet-tokens {
+    height: min(720px, 86dvh);
+  }
+  .mvp-sheet-tokens .mvp-sheet-head {
+    top: 16px;
+  }
+  .mvp-sheet-tokens-body {
+    padding-top: 16px;
+  }
+}

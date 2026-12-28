@@ -20,10 +20,10 @@
   --acc-tint: rgba(80, 227, 151, 0.13);
   --acc-border: rgba(80, 227, 151, 0.34);
   --on-acc: #0a0a0a;
-  --sell: #f16a6a;
-  --sell-hover: #f58484;
-  --sell-tint: rgba(241, 106, 106, 0.13);
-  --sell-border: rgba(241, 106, 106, 0.4);
+  --sell: #ff5d4d;
+  --sell-hover: #ff7a6d;
+  --sell-tint: rgba(255, 93, 77, 0.13);
+  --sell-border: rgba(255, 93, 77, 0.4);
   --warn: #f2b543;
   --warn-tint: rgba(242, 181, 67, 0.13);
   --blue: #5b8cff;
@@ -375,13 +375,6 @@ input::placeholder {
   align-items: center;
   gap: 16px;
   min-width: 0;
-}
-
-.topbar-wordmark {
-  height: 19px;
-  width: auto;
-  display: block;
-  flex-shrink: 0;
 }
 
 /* Machined UNRLZD MVP | POC Mode Switcher + Obsidian Inspector Tooltips */
@@ -1071,16 +1064,20 @@ input::placeholder {
   display: inline-block;
   flex: none;
   vertical-align: middle;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.tok-avatar:has(.tok-curve) {
+  background: var(--bg-page);
 }
 
 .tok-face {
   position: absolute;
   display: grid;
   place-items: center;
-  border-radius: 24%;
   overflow: hidden;
   background: var(--bg-raised);
-  color: var(--text-2);
+  color: var(--text-1);
   font: 600 11px var(--font-num);
 }
 
@@ -1123,11 +1120,12 @@ input::placeholder {
 }
 
 .tok-symbol {
-  gap: 2px 4px;
+  gap: 6px;
 }
 
 .tok-contract {
   max-width: 100%;
+  gap: 6px;
 }
 
 .tok-ticker {
@@ -1138,19 +1136,19 @@ input::placeholder {
 
 .tok-suffix {
   flex: none;
-  color: var(--text-2);
-  font-size: 10px;
+  color: var(--text-3);
+  font-size: 10.5px;
   font-weight: 400;
 }
 
 .tok-percent {
   flex: none;
-  padding: 0 3px;
+  padding: 1px 4px;
   border-radius: 4px;
   font-size: 10px;
-  font-weight: 500;
-  line-height: 15px;
-  background: color-mix(in srgb, currentColor 12%, transparent);
+  font-weight: 600;
+  line-height: 1.35;
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
 .tok-venue {
@@ -3103,10 +3101,6 @@ input::placeholder {
     gap: 12px;
   }
 
-  .topbar-wordmark {
-    height: 18px;
-  }
-
   .top-search-wrap {
     width: clamp(180px, 28vw, 360px);
     max-width: 100%;
@@ -3393,10 +3387,6 @@ input::placeholder {
   .topbar-left {
     gap: 10px;
     flex-shrink: 0;
-  }
-
-  .topbar-wordmark {
-    height: 15px;
   }
 
   .mode-switcher-btn {
@@ -3725,7 +3715,7 @@ input::placeholder {
 }
 
 [data-sonner-toaster].unrlzd-toaster [data-sonner-toast][data-type="error"] [data-icon] {
-  color: #f16a6a;
+  color: #ff5d4d;
 }
 
 [data-sonner-toaster].unrlzd-toaster [data-sonner-toast][data-type="warning"] [data-icon] {

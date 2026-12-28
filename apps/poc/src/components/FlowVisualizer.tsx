@@ -1,11 +1,11 @@
 import { useState } from "react";
-import { ArrowUpRight, Check, ChevronDown, KeyRound, ShieldCheck, Wallet } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, KeyRound, ShieldCheck, Wallet, X } from "lucide-react";
 import { motion } from "motion/react";
 import type { TraceStep } from "@unrlzd/blindfill";
 import type { CatalogToken } from "../api.js";
 import { resolveLaunchpad } from "../lib/launchpad.js";
 import { formatUserError, type ErrorStage } from "../lib/formatError.js";
-import { HalftoneDotField } from "./UnrlzdDotArt.js";
+import { Pane } from "../look/Glass.js";
 import "../styles/poc.css";
 
 interface ChainVisual {
@@ -163,7 +163,7 @@ function sanitizeStepDetail(detail: string | undefined): string | undefined {
 
 function humanizeStep(step: TraceStep): { title: string; subtitle?: string; tone: "mint" | "blue" } {
   const detail = sanitizeStepDetail(step.detail);
-  switch (step.step) {
+  switch (baseStepName(step.step)) {
     case "far-balance":
       return { title: "Private balance verified", subtitle: detail, tone: "mint" };
     case "derive-w":
@@ -192,6 +192,20 @@ function humanizeStep(step: TraceStep): { title: string; subtitle?: string; tone
   }
 }
 
+function StepMark(props: { readonly n: number; readonly state: string | undefined }) {
+  return (
+    <span className="ep-mf-idx" aria-hidden="true">
+      {props.state === "done" ? (
+        <Check size={12} strokeWidth={3} />
+      ) : props.state === "failed" ? (
+        <X size={12} strokeWidth={3} />
+      ) : (
+        props.n
+      )}
+    </span>
+  );
+}
+
 export function FlowVisualizer(props: {
   readonly steps: readonly TraceStep[];
   readonly running: boolean;
@@ -218,6 +232,8 @@ export function FlowVisualizer(props: {
   const buyH2Ms = sumStepMs(props.steps, ["local-sign", "far-sign", "far-submit", "far-finality"]);
   const buyH3Ms = sumStepMs(props.steps, ["solver-quote", "quote", "dex-fill"]);
   const buyH4Done = props.steps.some((s) => baseStepName(s.step) === "dex-fill");
+  // signed is not paid: the payment is done once the shard has it
+  const buyH2Done = buyH4Done || props.steps.some((s) => /^far-(submit|finality)$/.test(baseStepName(s.step)));
 
   const sellH1Ms = sumStepMs(props.steps, ["sell-prepare", "sell-sign"]);
   const sellH2Ms = sumStepMs(props.steps, ["sell-submit"]);
@@ -251,18 +267,25 @@ export function FlowVisualizer(props: {
       ]
     : [
         buyH1Ms !== null ? "done" : props.running ? "active" : "idle",
-        buyH2Ms !== null ? "done" : buyH1Ms !== null && props.running ? "active" : "idle",
-        buyH4Done ? "done" : buyH2Ms !== null && props.running ? "active" : "idle",
+        buyH2Done ? "done" : buyH1Ms !== null && props.running ? "active" : "idle",
+        buyH4Done ? "done" : buyH2Done && props.running ? "active" : "idle",
         buyH4Done ? "done" : "idle",
       ];
 
   const hopStates = baseHopStates.map((st, idx) => (idx === failedHopIdx ? "failed" : st));
 
+  // the message stands with the step that stopped
+  const errorLine = isFailed ? (
+    <p className="ep-mf-error" role="alert">
+      {props.error}
+    </p>
+  ) : null;
+
   const maxStepMs = props.steps.reduce((m, s) => Math.max(m, s.ms), 1);
 
   return (
-    <div className={`ep-mf ${collapsed ? "is-collapsed" : ""}`}>
-      <HalftoneDotField variant="corner" focalX={0.94} focalY={0.92} opacity={0.1} className="ep-mf-halftone" />
+    <div className={`ep-mf glass ${collapsed ? "is-collapsed" : ""}`}>
+      <Pane />
       <div className="ep-mf-inner">
         <div className="ep-mf-head">
         <div className="ep-mf-head-l">
@@ -310,6 +333,7 @@ export function FlowVisualizer(props: {
       </div>
 
       <div className="ep-mf-content">
+      {errorLine && (view === "log" || failedHopIdx < 0) && errorLine}
       {view === "log" ? (
         props.steps.length === 0 ? (
           <div className="ep-mf-log-empty">
@@ -361,7 +385,7 @@ export function FlowVisualizer(props: {
         <div className="ep-mf-ledger" aria-label="Buy money flow across chains">
           {/* Hop 01 */}
           <div className={`ep-mf-row is-${hopStates[0]}`}>
-            <span className="ep-mf-idx num">01</span>
+            <StepMark n={1} state={hopStates[0]} />
             <div className="ep-mf-body">
               <div className="ep-mf-top">
                 <span className="ep-mf-title">Fresh Wallet Derived</span>
@@ -392,24 +416,25 @@ export function FlowVisualizer(props: {
                     height={14}
                     className={chain.chainIcon === "/chains/sol.png" ? "ep-sol-ring" : undefined}
                   />
-                  <span className="num">{walletPreview ?? "Fresh W_k"}</span>
+                  <span className="num">{walletPreview ?? "Fresh wallet"}</span>
                 </span>
               </div>
               <div className="ep-mf-sub num">
                 <span>0 prior txs</span>
                 <span>Private key stays on device</span>
               </div>
+              {failedHopIdx === 0 && errorLine}
             </div>
           </div>
 
           {/* Hop 02 */}
           <div className={`ep-mf-row is-${hopStates[1]}`}>
-            <span className="ep-mf-idx num">02</span>
+            <StepMark n={2} state={hopStates[1]} />
             <div className="ep-mf-body">
               <div className="ep-mf-top">
                 <span className="ep-mf-title">Private Payment</span>
                 <span className="ep-mf-meta num">
-                  {buyH2Ms !== null ? `${buyH2Ms}ms` : "NEAR Intents · intents.far"}
+                  {buyH2Done && buyH2Ms !== null ? `${buyH2Ms}ms` : "NEAR Intents · intents.far"}
                 </span>
               </div>
               <div className="ep-mf-transfer">
@@ -433,7 +458,7 @@ export function FlowVisualizer(props: {
                   </div>
                 </div>
                 <span className="ep-mf-node">
-                  <img src="/brand/mark-dots-header-1.25x.svg" alt="Solver" width={14} height={14} />
+                  <img className="solver-face" src="/brand/pfp-header.png" alt="Solver" width={14} height={14} />
                   <span>Solver Vault</span>
                 </span>
               </div>
@@ -441,16 +466,17 @@ export function FlowVisualizer(props: {
                 <span>{amountLabel}</span>
                 <span>0 public deposit txs</span>
               </div>
+              {failedHopIdx === 1 && errorLine}
             </div>
           </div>
 
           {/* Hop 03 */}
           <div className={`ep-mf-row is-${hopStates[2]}`}>
-            <span className="ep-mf-idx num">03</span>
+            <StepMark n={3} state={hopStates[2]} />
             <div className="ep-mf-body">
               <div className="ep-mf-top">
                 <span className="ep-mf-title">Atomic DEX Swap</span>
-                <span className="ep-mf-meta num">{buyH3Ms !== null ? `${buyH3Ms}ms` : chain.label}</span>
+                <span className="ep-mf-meta num">{buyH4Done && buyH3Ms !== null ? `${buyH3Ms}ms` : chain.label}</span>
               </div>
               <div className="ep-mf-transfer">
                 <span className="ep-mf-node">
@@ -492,7 +518,7 @@ export function FlowVisualizer(props: {
                     height={14}
                     className={chain.chainIcon === "/chains/sol.png" ? "ep-sol-ring" : undefined}
                   />
-                  <span className="num">{walletPreview ?? "Fresh W_k"}</span>
+                  <span className="num">{walletPreview ?? "Fresh wallet"}</span>
                 </span>
               </div>
               <div className="ep-mf-sub num">
@@ -506,12 +532,13 @@ export function FlowVisualizer(props: {
                   <span>{chain.label} mainnet</span>
                 )}
               </div>
+              {failedHopIdx === 2 && errorLine}
             </div>
           </div>
 
           {/* Hop 04 */}
           <div className={`ep-mf-row is-${hopStates[3]}`}>
-            <span className="ep-mf-idx num">04</span>
+            <StepMark n={4} state={hopStates[3]} />
             <div className="ep-mf-body">
               <div className="ep-mf-top">
                 <span className="ep-mf-title">Sovereign Delivery</span>
@@ -527,10 +554,11 @@ export function FlowVisualizer(props: {
               <div className="ep-mf-delivery">
                 <span className="ep-mf-node is-target">
                   <ShieldCheck size={13} className="ep-ico-mono" aria-hidden="true" />
-                  <span className="num">{walletPreview ?? "Fresh W_k"}</span>
+                  <span className="num">{walletPreview ?? "Fresh wallet"}</span>
                 </span>
                 <span>Zero link to funding wallet</span>
               </div>
+              {failedHopIdx === 3 && errorLine}
             </div>
           </div>
         </div>
@@ -538,7 +566,7 @@ export function FlowVisualizer(props: {
         /* FLAT ARCHITECTURAL SELL EXIT MONEY-FLOW LEDGER */
         <div className="ep-mf-ledger" aria-label="Sell exit money flow across chains">
           <div className={`ep-mf-row is-${hopStates[0]}`}>
-            <span className="ep-mf-idx num">01</span>
+            <StepMark n={1} state={hopStates[0]} />
             <div className="ep-mf-body">
               <div className="ep-mf-top">
                 <span className="ep-mf-title">Local Exit Signature</span>
@@ -547,7 +575,7 @@ export function FlowVisualizer(props: {
               <div className="ep-mf-transfer">
                 <span className="ep-mf-node is-target">
                   <Wallet size={13} className="ep-ico-mono" aria-hidden="true" />
-                  <span className="num">{walletPreview ?? "Fresh W_k"}</span>
+                  <span className="num">{walletPreview ?? "Fresh wallet"}</span>
                 </span>
                 <div className="ep-mf-wire-col">
                   <span className="ep-mf-via">signs exit</span>
@@ -564,11 +592,12 @@ export function FlowVisualizer(props: {
                   <span>{chain.dexName}</span>
                 </span>
               </div>
+              {failedHopIdx === 0 && errorLine}
             </div>
           </div>
 
           <div className={`ep-mf-row is-${hopStates[1]}`}>
-            <span className="ep-mf-idx num">02</span>
+            <StepMark n={2} state={hopStates[1]} />
             <div className="ep-mf-body">
               <div className="ep-mf-top">
                 <span className="ep-mf-title">On-Chain Swap to Solver Float</span>
@@ -607,11 +636,12 @@ export function FlowVisualizer(props: {
                   <span>Solver Float</span>
                 </span>
               </div>
+              {failedHopIdx === 1 && errorLine}
             </div>
           </div>
 
           <div className={`ep-mf-row is-${hopStates[2]}`}>
-            <span className="ep-mf-idx num">03</span>
+            <StepMark n={3} state={hopStates[2]} />
             <div className="ep-mf-body">
               <div className="ep-mf-top">
                 <span className="ep-mf-title">Private Vault Credit</span>
@@ -619,7 +649,7 @@ export function FlowVisualizer(props: {
               </div>
               <div className="ep-mf-transfer">
                 <span className="ep-mf-node">
-                  <img src="/brand/mark-dots-header-1.25x.svg" alt="Solver" width={14} height={14} />
+                  <img className="solver-face" src="/brand/pfp-header.png" alt="Solver" width={14} height={14} />
                   <span>Solver Vault</span>
                 </span>
                 <div className="ep-mf-wire-col">
@@ -634,6 +664,7 @@ export function FlowVisualizer(props: {
                   <span>Private Vault</span>
                 </span>
               </div>
+              {failedHopIdx === 2 && errorLine}
             </div>
           </div>
         </div>

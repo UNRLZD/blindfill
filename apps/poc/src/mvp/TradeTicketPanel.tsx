@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import type { ChainId, TraceStep } from "@unrlzd/blindfill";
 import {
   AlertTriangle,
@@ -7,13 +7,11 @@ import {
   Cpu,
   ExternalLink,
   Globe,
-  Lock,
   Search,
   Share2,
   ShieldCheck,
   Wallet,
 } from "lucide-react";
-import { motion } from "motion/react";
 import type { CatalogToken, PositionRecord, TokenInsightsResponse } from "../api.js";
 import type { ExecMode, LastExecutionBanner } from "../components/MvpTrenches.js";
 import { SlippageControl } from "../components/SlippageControl.js";
@@ -31,11 +29,12 @@ import {
   groupClosedPositionsByToken,
   groupOpenPositionsByToken,
   parseRawBigInt,
-  planMultiWalletSell,
   tokenGroupKey,
   type AggregatedClosedPosition,
   type AggregatedTokenPosition,
 } from "../lib/positionGroups.js";
+import { Pane } from "../look/Glass.js";
+import { nowOf } from "../look/TradeToast.js";
 import { DotPrivacyShield } from "./dotArt/ConfidentialDotArt.js";
 import {
   CHAIN_META,
@@ -55,46 +54,15 @@ import {
   xSearchUrl,
 } from "./format.js";
 
+/** the field is as wide as its figures, so the amount stays centred: a point takes about a third of a figure */
+function figuresWidth(v: string): string {
+  const points = v.includes(".") ? 1 : 0;
+  return `${((v.length - points) * 0.62 + points * 0.3 + 0.08).toFixed(2)}em`;
+}
+
 export const SELL_PCT_PRESETS = [25, 50, 75, 100] as const;
 
 const MIN_PARTIAL_SELL_USD = 0.05;
-
-function PnlSemiGauge(props: { readonly pct: number; readonly hasLivePrice?: boolean }) {
-  const hasPrice = props.hasLivePrice ?? true;
-  const up = props.pct >= 0;
-  const arcLen = Math.PI * 38;
-  const fillFrac = Math.min(1, Math.max(0.1, Math.sqrt(Math.abs(props.pct) / 100)));
-  const dashOffset = arcLen * (1 - fillFrac);
-
-  return (
-    <div className="mvp-pnl-gauge" aria-hidden="true">
-      <svg width="92" height="52" viewBox="0 0 92 52">
-        <path
-          d="M 8 46 A 38 38 0 0 1 84 46"
-          fill="none"
-          stroke="#1e1e1e"
-          strokeWidth="6"
-          strokeLinecap="round"
-        />
-        {hasPrice && (
-          <path
-            d="M 8 46 A 38 38 0 0 1 84 46"
-            fill="none"
-            stroke={up ? "#50e397" : "#f16a6a"}
-            strokeWidth="6"
-            strokeLinecap="round"
-            strokeDasharray={arcLen}
-            strokeDashoffset={dashOffset}
-            style={{ transition: "stroke-dashoffset 320ms cubic-bezier(0.23, 1, 0.32, 1)" }}
-          />
-        )}
-      </svg>
-      <span className={`mvp-pnl-gauge-pct num ${hasPrice ? (up ? "pos" : "neg") : "td-muted"}`}>
-        {hasPrice ? formatSignedPct(props.pct) : EMPTY_DASH}
-      </span>
-    </div>
-  );
-}
 
 function PressureRow(props: {
   readonly leftVal: string;
@@ -124,7 +92,10 @@ function PressureRow(props: {
   );
 }
 
-/** Consumer-friendly 4-hop visual execution stepper shown below the CTA while filling or after completion. */
+/** logos drawn to their own edge; the others are marks and get room around them */
+const FILLED_LOGO = /\/(?:usdc|jupiter|aerodrome|letsbonk)\./;
+
+/** The way a trade goes, always on the form: its four stops by name, and under them one line that says what is happening now, how it ended, or the stop it failed at and why. */
 export function VisualFillStepper(props: {
   readonly running: boolean;
   readonly error: string | null;
@@ -133,149 +104,129 @@ export function VisualFillStepper(props: {
   readonly lastExec: LastExecutionBanner | null;
   readonly chainMeta: { label: string; short: string; icon: string };
   readonly dexLabel: string;
+  readonly dexLogo: string;
+  /** a sale goes the other way: from the wallet to private cash */
+  readonly selling?: boolean;
+  /** no trade to tell of: the line holds `children`, an option of the next order */
+  readonly idle?: boolean;
+  readonly split?: boolean;
+  readonly children?: ReactNode;
   readonly onInspectInPoc: () => void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
+  useEffect(() => {
+    if (props.running) setDetailsOpen(false);
+  }, [props.running]);
+  // the steps stay while they are being read
+  const idle = props.idle && !detailsOpen;
 
-  const isFailed = !props.running && Boolean(props.error) && props.lastExec === null;
-  const isDone = !props.running && !isFailed && props.lastExec !== null;
-  const activeHop = useMemo(() => {
-    if (isDone) return 4;
-    const count = props.steps.length;
-    if (count === 0) return 0;
-    if (count === 1) return 1;
-    if (count === 2) return 2;
-    return 3;
-  }, [isDone, props.steps.length]);
+  // a sale over several wallets can stop half way: it has a last fill and an error
+  const isFailed = !idle && !props.running && Boolean(props.error);
+  // up to the signature each step is this page's own; past it the solver pays, buys and delivers and answers once
+  const [, leg, step] = /^(?:leg(\d+)-)?(.*)$/.exec(props.steps[props.steps.length - 1]?.step ?? "")!;
+  const [now, , inSolver] = nowOf({ kind: props.selling ? "sell" : "buy", step, dex: props.dexLabel });
+  const activeHop = step === "" ? 0 : 1;
 
-  const resolvedStage: ErrorStage | undefined = useMemo(() => {
+  const failedStage: ErrorStage | undefined = useMemo(() => {
     if (props.errorStage) return props.errorStage;
     if (props.error) return formatUserError(props.error).stage;
     return undefined;
   }, [props.errorStage, props.error]);
 
-  const failedHopIdx = useMemo(() => {
-    if (resolvedStage === "vault") return 0;
-    if (resolvedStage === "solver") return 1;
-    if (resolvedStage === "dex") return 2;
-    if (resolvedStage === "wallet") return 3;
-    return activeHop;
-  }, [resolvedStage, activeHop]);
-
-  const effectiveHop = isFailed ? failedHopIdx : activeHop;
-  const progressPct = isDone ? 100 : Math.min(92, Math.max(16, effectiveHop * 28 + 14));
-
-  const hops = [
-    { id: "vault", label: "Private Vault", kind: "vault" as const },
-    { id: "solver", label: "Solver", kind: "solver" as const },
-    { id: "dex", label: props.dexLabel, kind: "dex" as const },
-    { id: "wallet", label: "Fresh Wallet W", kind: "wallet" as const },
+  const path = [
+    { id: "vault", label: "Private cash", logo: "/logos/usdc.svg" },
+    { id: "solver", label: "Solver", logo: null },
+    { id: "dex", label: props.dexLabel, logo: props.dexLogo },
+    { id: "wallet", label: props.selling ? "Wallet" : props.split ? "New wallets" : "New wallet", logo: null },
   ];
+  const hops = props.selling ? path.reverse() : path;
+  const failedHop = isFailed ? hops.findIndex((h) => h.id === failedStage) : -1;
+  const stateOf = (idx: number) => {
+    if (failedHop >= 0) return idx === failedHop ? "failed" : idx < failedHop ? "done" : "";
+    if (!props.running || idx < activeHop) return "done";
+    return inSolver || idx === activeHop ? "active" : "";
+  };
 
   return (
-    <div className={`mvp-stepper ${isFailed ? "is-failed" : ""}`} data-testid="visual-fill-stepper">
-      <div className="mvp-stepper-head">
-        <span className="mvp-stepper-status">
-          {isFailed ? (
-            <>
-              <AlertTriangle size={13} className="neg" />
-              <span>Execution halted</span>
-            </>
-          ) : isDone ? (
-            <>
-              <Check size={13} className="pos" />
-              <span>
-                {props.lastExec!.kind === "sell" ? "Sold" : "Filled"} {props.lastExec!.symbol}
+    <div className="mvp-stepper" data-testid="visual-fill-stepper">
+      <div className="mvp-stepper-hops" data-run={(props.running && inSolver) || undefined}>
+        {hops.map((hop, idx) => (
+          <div key={hop.id} data-hop={hop.id} className={`mvp-hop ${stateOf(idx)}`}>
+            <span className="mvp-hop-node">
+              {hop.logo && <img src={hop.logo} alt="" data-filled={FILLED_LOGO.test(hop.logo) || undefined} />}
+              {hop.id === "solver" && <Cpu size={16} />}
+              {hop.id === "wallet" && (
+                <>
+                  <Wallet size={16} />
+                  <img src={props.chainMeta.icon} alt="" className="mvp-hop-chain" />
+                </>
+              )}
+            </span>
+            <span className="mvp-hop-lbl">{hop.label}</span>
+          </div>
+        ))}
+      </div>
+
+      <div className="mvp-stage">
+        {idle ? (
+          props.children
+        ) : (
+          <div className="mvp-stepper-end">
+            {isFailed ? (
+              <span className="mvp-stepper-err" role="alert">
+                {props.error}
               </span>
-            </>
-          ) : (
-            <>
-              <span className="mvp-spinner" aria-hidden="true" />
-              <span>Routing privately...</span>
-            </>
-          )}
-        </span>
+            ) : (
+              <>
+                {!props.running && <Check size={16} strokeWidth={2.6} aria-hidden="true" />}
+                <span className="mvp-stepper-status num" role="status">
+                  {props.running
+                    ? Number(leg) > 1
+                      ? `${now}, wallet ${leg}`
+                      : now
+                    : props.lastExec
+                      ? `${props.lastExec.kind === "sell" ? "Sold" : "Bought"} ${props.lastExec.symbol} in ${(props.lastExec.ms / 1000).toFixed(1)}s`
+                      : "Done"}
+                </span>
+              </>
+            )}
+            {!props.running && props.steps.length > 0 && (
+              <button
+                type="button"
+                className="mvp-stepper-detbtn"
+                aria-expanded={detailsOpen}
+                onClick={() => setDetailsOpen((o) => !o)}
+              >
+                Details
+              </button>
+            )}
+          </div>
+        )}
 
-        <span className="mvp-stepper-meta num">
-          {isDone && <span>{(props.lastExec!.ms / 1000).toFixed(1)}s</span>}
-          {isDone && props.lastExec!.explorerUrl && (
-            <a
-              href={props.lastExec!.explorerUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="mvp-stepper-tx"
-            >
-              <span>View tx</span>
-              <ExternalLink size={11} />
-            </a>
-          )}
-        </span>
-      </div>
-
-      <div className="mvp-stepper-track" aria-hidden="true">
-        <motion.div
-          className={`mvp-stepper-fill ${isFailed ? "is-failed" : ""}`}
-          initial={{ width: "12%" }}
-          animate={{ width: `${progressPct}%` }}
-          transition={{ duration: 0.35, ease: [0.23, 1, 0.32, 1] }}
-        />
-      </div>
-
-      <div className="mvp-stepper-hops">
-        {hops.map((hop, idx) => {
-          const completed = isDone || idx < effectiveHop;
-          const failed = isFailed && idx === effectiveHop;
-          const active = !isDone && !isFailed && idx === activeHop;
-          return (
-            <div
-              key={hop.id}
-              data-hop={hop.id}
-              className={`mvp-hop ${completed ? "done" : ""} ${active ? "active" : ""} ${failed ? "failed" : ""}`}
-            >
-              <div className="mvp-hop-node">
-                {hop.kind === "vault" && <Lock size={12} />}
-                {hop.kind === "solver" && <Cpu size={12} />}
-                {hop.kind === "dex" && (
-                  <img src={props.chainMeta.icon} alt="" width={13} height={13} className="mvp-hop-chain" />
-                )}
-                {hop.kind === "wallet" && <Wallet size={12} />}
+        {detailsOpen && props.steps.length > 0 && (
+          <div className="mvp-stepper-details glass-float">
+            {props.steps.map((st, idx) => (
+              <div key={`${st.step}-${idx}`} className="mvp-stepper-detrow">
+                <div className="mvp-stepper-dettop">
+                  <span className="mvp-stepper-detlbl">{st.label}</span>
+                  <span className="num td-muted">{st.ms}ms</span>
+                </div>
+                {st.detail && <div className="mvp-stepper-detmsg num">{st.detail}</div>}
               </div>
-              <span className="mvp-hop-lbl">{hop.label}</span>
+            ))}
+            <div className="mvp-stepper-links">
+              {props.lastExec?.explorerUrl && (
+                <a href={props.lastExec.explorerUrl} target="_blank" rel="noopener noreferrer">
+                  Explorer
+                </a>
+              )}
+              <button type="button" onClick={props.onInspectInPoc}>
+                Open in POC
+              </button>
             </div>
-          );
-        })}
+          </div>
+        )}
       </div>
-
-      {props.steps.length > 0 && (
-        <div className="mvp-stepper-foot">
-          <button
-            type="button"
-            className="mvp-stepper-detbtn"
-            aria-expanded={detailsOpen}
-            onClick={() => setDetailsOpen((o) => !o)}
-          >
-            <span>{detailsOpen ? "Hide details" : "Details"}</span>
-            <ChevronDown size={12} className={detailsOpen ? "is-open" : undefined} />
-          </button>
-          <button type="button" className="mvp-stepper-detbtn" onClick={props.onInspectInPoc}>
-            Open POC view
-          </button>
-        </div>
-      )}
-
-      {detailsOpen && props.steps.length > 0 && (
-        <div className="mvp-stepper-details">
-          {props.steps.map((st, idx) => (
-            <div key={`${st.step}-${idx}`} className="mvp-stepper-detrow">
-              <div className="mvp-stepper-dettop">
-                <span className="mvp-stepper-detlbl">{st.label}</span>
-                <span className="num td-muted">{st.ms}ms</span>
-              </div>
-              {st.detail && <div className="mvp-stepper-detmsg num">{st.detail}</div>}
-            </div>
-          ))}
-        </div>
-      )}
     </div>
   );
 }
@@ -353,13 +304,7 @@ export function TradeOrderForm(
 
   const token = props.token;
   const busy = props.running || props.busySellId !== null;
-  const stepperChain: ChainId = props.execChain ?? token?.chain ?? "solana";
-  const stepperChainMeta = CHAIN_META[stepperChain];
-  const route = token ? resolveLaunchpad(token).executionVenueLabel : undefined;
-  const stepperDexLabel = resolveStepperDexLabel(
-    stepperChain,
-    token?.chain === stepperChain ? route : undefined,
-  );
+  const venue = token ? resolveLaunchpad(token) : null;
 
   const selectedOpenGroup = useMemo(() => {
     if (!token) return null;
@@ -371,22 +316,9 @@ export function TradeOrderForm(
     );
   }, [props.positions, props.catalog, props.extraPrices, token]);
 
-  const heldSummary = useMemo(() => {
-    if (!selectedOpenGroup) return { tokenQty: 0, valueUsd: 0, walletCount: 0 };
-    return {
-      tokenQty: selectedOpenGroup.totalTokenQty,
-      valueUsd: selectedOpenGroup.totalValueUsd,
-      walletCount: selectedOpenGroup.wallets.length,
-    };
-  }, [selectedOpenGroup]);
-
   const sellSliceTokenQty = selectedOpenGroup ? (selectedOpenGroup.totalTokenQty * sellPct) / 100 : 0;
   const sellSliceUsd = selectedOpenGroup ? (selectedOpenGroup.totalValueUsd * sellPct) / 100 : 0;
   const sellTooSmall = Boolean(selectedOpenGroup && sellPct < 100 && sellSliceUsd < MIN_PARTIAL_SELL_USD);
-  const sellPlanLegCount = useMemo(
-    () => (selectedOpenGroup ? planMultiWalletSell(selectedOpenGroup.wallets, sellPct).length : 0),
-    [selectedOpenGroup, sellPct],
-  );
   const isSellingSelected = Boolean(
     selectedOpenGroup &&
       (props.busySellId === selectedOpenGroup.key ||
@@ -448,10 +380,64 @@ export function TradeOrderForm(
   const hasEstReceive = Boolean(token && Number.isFinite(parsedUsd) && parsedUsd > 0 && token.priceUsd > 0);
   const estReceiveNum = hasEstReceive && token ? parsedUsd / token.priceUsd : 0;
   const estReceive = hasEstReceive ? formatTokenQty(estReceiveNum) : EMPTY_DASH;
-  const estReceiveUsd = hasEstReceive && token ? estReceiveNum * token.priceUsd : null;
+
+  // four choices: the most this order can spend takes the last place when it is not one of them
+  const presets = getBuyPresets(props.maxSwapUsd);
+  const maxUsd = buyLimits.effectiveMaxUsd;
+  const showMax = maxUsd > 0 && Number(presets[presets.length - 1]!.value) !== maxUsd;
+  const split = props.execMode === "split";
 
   const steps = props.traceSteps ?? [];
-  const showStepper = busy || props.lastExec !== null || steps.length > 0;
+  const order = `${token?.chain}:${token?.address}:${ticketSide}:${props.usdInput}:${sellPct}:${props.execMode}`;
+  const [seenAt, setSeenAt] = useState<string | null>(null);
+  useEffect(() => setSeenAt(null), [busy]);
+  useEffect(() => {
+    setSeenAt((cur) => cur ?? order);
+  }, [order, busy]);
+  // a finished trade says so for a moment, then the form is ready for the next one; a failed one stays
+  const [wasBusy, setWasBusy] = useState(busy);
+  const [justDone, setJustDone] = useState(false);
+  const [soldLast, setSoldLast] = useState(false);
+  if (busy !== wasBusy) {
+    setWasBusy(busy);
+    if (busy) setSoldLast(props.busySellId !== null);
+    setJustDone(!busy && !props.error);
+  }
+  useEffect(() => {
+    if (!justDone) return;
+    const id = setTimeout(() => setJustDone(false), 8_000);
+    return () => clearTimeout(id);
+  }, [justDone]);
+  const showStepper =
+    busy ||
+    ((justDone || (Boolean(props.error) && steps.length > 0)) && (seenAt === null || seenAt === order));
+  const stepperChain: ChainId = (showStepper ? props.execChain : null) ?? token?.chain ?? "solana";
+  const stepperChainMeta = CHAIN_META[stepperChain];
+  // the name and the logo come from one place, so they can never disagree
+  const stepperVenue =
+    token?.chain === stepperChain && venue ? venue : resolveLaunchpad({ chain: stepperChain, address: "", venue: "" });
+  const stepperDexLabel = resolveStepperDexLabel(stepperChain, stepperVenue.executionVenueLabel);
+  const flow = (option: ReactNode) => (
+    <VisualFillStepper
+      key={`${token?.chain}:${token?.address}`}
+      idle={!showStepper}
+      running={busy}
+      error={props.error}
+      errorStage={props.errorStage}
+      steps={steps}
+      lastExec={props.lastExec}
+      chainMeta={stepperChainMeta}
+      dexLabel={stepperDexLabel}
+      dexLogo={stepperVenue.executionVenueLogo}
+      selling={showStepper ? soldLast : ticketSide === "sell"}
+      split={split}
+      onInspectInPoc={props.onInspectInPoc}
+    >
+      {option}
+    </VisualFillStepper>
+  );
+  // a trade's own error stands on the form and in the notice; this is one with no trade behind it, such as a balance that did not load
+  const plainError = props.error && !showStepper && steps.length === 0 ? props.error : null;
 
   return (
     <div className="mvp-ticket-sec" data-testid="sidebar-sec-trade">
@@ -480,69 +466,44 @@ export function TradeOrderForm(
 
       {ticketSide === "buy" ? (
         <>
-          <div className="mvp-subtabs">
-            <div className="mvp-subtab-group" role="tablist" aria-label="Execution mode">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={props.execMode === "direct"}
-                className={`mvp-subtab ${props.execMode === "direct" ? "active" : ""}`}
-                onClick={() => props.onExecModeChange("direct")}
-              >
-                Direct
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={props.execMode === "split"}
-                className={`mvp-subtab ${props.execMode === "split" ? "active" : ""}`}
-                onClick={() => props.onExecModeChange("split")}
-              >
-                Stealth Split
-              </button>
-            </div>
-            <span className="mvp-avail num">
-              {props.farUsdc !== null ? `$${props.farUsdc.toFixed(2)} available` : `${EMPTY_DASH} available`}
+          <label className="mvp-amount" data-empty={props.usdInput === "" || undefined}>
+            <span className="mvp-amount-row">
+              <span className="mvp-amount-sign">$</span>
+              <input
+                className="mvp-amount-input num"
+                type="text"
+                inputMode="decimal"
+                value={props.usdInput}
+                size={Math.max(1, props.usdInput.length || 4)}
+                style={{ width: figuresWidth(props.usdInput || "0.00") }}
+                onChange={(e) => {
+                  const v = e.target.value.replace(/[^0-9.]/g, "");
+                  if ((v.match(/\./g) ?? []).length <= 1) props.onUsdInputChange(v);
+                }}
+                placeholder="0.00"
+                aria-label="Buy amount in USDC"
+              />
             </span>
-          </div>
-
-          <div className="mvp-amount-box">
-            <input
-              className="mvp-amount-input num"
-              type="text"
-              inputMode="decimal"
-              value={props.usdInput}
-              onChange={(e) => {
-                const v = e.target.value.replace(/[^0-9.]/g, "");
-                if ((v.match(/\./g) ?? []).length <= 1) props.onUsdInputChange(v);
-              }}
-              placeholder="0.00"
-              aria-label="Buy amount in USDC"
-            />
-            <div className="mvp-amount-right">
-              <span className="mvp-amount-ccy">
-                <img src="/chains/usdc.svg" alt="" width={14} height={14} />
-                <span>USDC</span>
-              </span>
-              <button
-                type="button"
-                className="mvp-amount-max mvp-amount-max-btn num"
-                data-testid="buy-max-btn"
-                disabled={busy || buyLimits.effectiveMaxUsd <= 0}
-                onClick={() => props.onUsdInputChange(buyLimits.effectiveMaxUsd.toFixed(2))}
-              >
-                Max {formatMaxUsd(buyLimits.effectiveMaxUsd, buyLimits.cappedByBalance)}
-              </button>
-            </div>
-          </div>
+            <span className="mvp-amount-sub">
+              {buyInlineWarn ? (
+                <span className="mvp-inline-warn" role="alert" data-testid="buy-inline-warn">
+                  {buyInlineWarn}
+                </span>
+              ) : (
+                <span className="num" data-testid="buy-est-receive">
+                  {`${hasEstReceive ? "≈ " : ""}${estReceive} ${token?.symbol ?? ""}`}
+                </span>
+              )}
+            </span>
+          </label>
 
           <div className="mvp-presets mvp-presets-4">
-            {getBuyPresets(props.maxSwapUsd).map((p) => {
+            {(showMax ? presets.slice(0, -1) : presets).map((p) => {
               const presetVal = Number(p.value);
               const presetDisabled =
                 busy ||
-                (props.farUsdc !== null && presetVal > buyLimits.effectiveMaxUsd + 1e-9) ||
-                (props.execMode === "split" && presetVal < MIN_STEALTH_SPLIT_USD);
+                (props.farUsdc !== null && presetVal > maxUsd + 1e-9) ||
+                (split && presetVal < MIN_STEALTH_SPLIT_USD);
               const active = Number(props.usdInput) === presetVal && props.usdInput !== "" && !presetDisabled;
               return (
                 <button
@@ -552,41 +513,38 @@ export function TradeOrderForm(
                   className={`mvp-preset-btn buy num ${active ? "active" : ""}`}
                   onClick={() => props.onUsdInputChange(p.value)}
                 >
-                  {p.label}
+                  {p.label.replace(/\.00$/, "")}
                 </button>
               );
             })}
+            {showMax && (
+              <button
+                type="button"
+                className={`mvp-preset-btn buy num ${Number(props.usdInput) === maxUsd ? "active" : ""}`}
+                data-testid="buy-max-btn"
+                disabled={busy}
+                onClick={() => props.onUsdInputChange(maxUsd.toFixed(2))}
+              >
+                Max {formatMaxUsd(maxUsd, buyLimits.cappedByBalance)}
+              </button>
+            )}
           </div>
 
-          {buyInlineWarn && (
-            <div className="mvp-inline-warn" role="alert" data-testid="buy-inline-warn">
-              {buyInlineWarn}
-            </div>
+          {flow(
+            <button
+              type="button"
+              role="switch"
+              aria-checked={split}
+              data-testid="ticket-split"
+              className="mvp-opt"
+              title="Splits the buy over 2 to 3 new wallets"
+              onClick={() => props.onExecModeChange(split ? "direct" : "split")}
+            >
+              <span>Stealth Split</span>
+              {split && <span className="mvp-opt-val">2-3 new wallets</span>}
+              <i className="mvp-switch" aria-hidden="true" />
+            </button>,
           )}
-
-          <div className="mvp-summary">
-            <div className="mvp-summary-row">
-              <span>You receive</span>
-              <span className="num mvp-summary-val" data-testid="buy-est-receive">
-                {token && hasEstReceive && estReceiveUsd !== null ? (
-                  <>
-                    {`≈ ${estReceive} ${token.symbol} `}
-                    <span className="mvp-summary-usd">{`($${estReceiveUsd.toFixed(2)})`}</span>
-                  </>
-                ) : (
-                  EMPTY_DASH
-                )}
-              </span>
-            </div>
-            <div className="mvp-summary-row">
-              <span>Route · gas</span>
-              <span className="num mvp-summary-val">
-                {props.execMode === "split"
-                  ? "2-3 fresh wallets · Included"
-                  : `${route ?? "Best"} · Included`}
-              </span>
-            </div>
-          </div>
 
           <button
             type="button"
@@ -596,48 +554,36 @@ export function TradeOrderForm(
             onClick={props.onBuy}
           >
             {props.running
-              ? `Buying ${token?.symbol ?? ""}...`
+              ? "Buying"
               : props.execMode === "split"
                 ? `Stealth Split ${token?.symbol ?? ""}`
-                : `Buy ${token?.symbol ?? ""}`}
+                : `Private Buy ${token?.symbol ?? ""}`}
           </button>
         </>
       ) : (
         <>
-          <div className="mvp-subtabs">
-            <div className="mvp-subtab-group" role="tablist" aria-label="Sell order type">
-              <button type="button" role="tab" aria-selected="true" className="mvp-subtab active">
-                Market
-              </button>
-            </div>
-            <div className="mvp-avail-stack num">
-              <span className="mvp-avail">
-                {heldSummary.tokenQty > 0
-                  ? `${formatTokenQty(heldSummary.tokenQty)} ${token?.symbol ?? ""} held`
-                  : `0 ${token?.symbol ?? ""} held`}
+          <div className="mvp-amount">
+            <span className="mvp-amount-row">
+              <span className="mvp-amount-readout num" data-testid="sell-slice-amount">
+                {selectedOpenGroup ? formatTokenQty(sellSliceTokenQty) : "0"}
               </span>
-              {heldSummary.walletCount > 1 && (
-                <span className="mvp-wallet-note" data-testid="sell-wallet-note">
-                  Across {heldSummary.walletCount} fresh wallets
+              <span className="mvp-amount-unit">{token?.symbol ?? "TOKEN"}</span>
+            </span>
+            <span className="mvp-amount-sub">
+              {sellTooSmall ? (
+                <span className="mvp-inline-warn" role="alert">
+                  This part is worth less than $0.05. Pick a larger one.
+                </span>
+              ) : (
+                <span className="num" data-testid="sell-slice-usd">
+                  {selectedOpenGroup
+                    ? selectedOpenGroup.hasLivePrice
+                      ? `≈ $${sellSliceUsd.toFixed(2)}`
+                      : EMPTY_DASH
+                    : null}
                 </span>
               )}
-            </div>
-          </div>
-
-          <div className="mvp-amount-box">
-            <div className="mvp-amount-readout num" data-testid="sell-slice-amount">
-              {selectedOpenGroup ? formatTokenQty(sellSliceTokenQty) : "0.00"}
-            </div>
-            <div className="mvp-amount-right">
-              <span className="mvp-amount-ccy">{token?.symbol ?? "TOKEN"}</span>
-              <span className="mvp-amount-max num" data-testid="sell-slice-usd">
-                {selectedOpenGroup
-                  ? selectedOpenGroup.hasLivePrice
-                    ? `≈ $${sellSliceUsd.toFixed(2)}`
-                    : EMPTY_DASH
-                  : "$0.00"}
-              </span>
-            </div>
+            </span>
           </div>
 
           <div className="mvp-presets mvp-presets-4" role="group" aria-label="Sell percentage presets">
@@ -647,6 +593,7 @@ export function TradeOrderForm(
                 type="button"
                 data-testid={`sell-pct-${pct}`}
                 className={`mvp-preset-btn sell num ${sellPct === pct ? "active" : ""}`}
+                disabled={busy}
                 onClick={() => setSellPct(pct)}
               >
                 {pct}%
@@ -654,31 +601,14 @@ export function TradeOrderForm(
             ))}
           </div>
 
-          <div className="mvp-summary">
-            <div className="mvp-summary-row">
-              <span>Private credit</span>
-              <span className="num mvp-summary-val">
-                {selectedOpenGroup && selectedOpenGroup.hasLivePrice
-                  ? `≈ $${sellSliceUsd.toFixed(2)} USDC`
-                  : EMPTY_DASH}
+          {flow(
+            <div className="mvp-opt">
+              <span>Paid to</span>
+              <span className="mvp-opt-val">
+                <img src="/logos/usdc.svg" alt="" width={16} height={16} />
+                Private cash
               </span>
-            </div>
-            <div className="mvp-summary-row">
-              <span>Route · gas</span>
-              <span className="num mvp-summary-val">
-                {selectedOpenGroup && sellPlanLegCount > 1
-                  ? `${sellPlanLegCount} fresh wallets · Included`
-                  : token
-                    ? `${route} · Included`
-                    : EMPTY_DASH}
-              </span>
-            </div>
-          </div>
-
-          {sellTooSmall && (
-            <div className="mvp-inline-warn" role="alert">
-              Partial slice is below the $0.05 minimum. Pick a larger percentage or sell 100%.
-            </div>
+            </div>,
           )}
 
           <button
@@ -691,36 +621,31 @@ export function TradeOrderForm(
             }}
           >
             {isSellingSelected
-              ? `Selling ${sellPct}% ${token?.symbol ?? ""}...`
+              ? "Selling"
               : selectedOpenGroup
-                ? `Sell ${sellPct}% ${token?.symbol ?? ""}`
+                ? `Private Sell ${token?.symbol ?? ""}`
                 : `No ${token?.symbol ?? "token"} held`}
           </button>
         </>
       )}
 
-      <SlippageControl
-        slippageBps={props.slippageBps ?? DEFAULT_BUY_SLIPPAGE_BPS}
-        onChange={(bps) => props.onSlippageBpsChange?.(bps)}
-        disabled={busy}
-        className="mvp-exec-foot-wrap"
-        testIdPrefix="mvp-slippage"
-      />
-
-      {showStepper && (
-        <VisualFillStepper
-          running={busy}
-          error={props.error}
-          errorStage={props.errorStage}
-          steps={steps}
-          lastExec={props.lastExec}
-          chainMeta={stepperChainMeta}
-          dexLabel={stepperDexLabel}
-          onInspectInPoc={props.onInspectInPoc}
+      <div className="mvp-ticket-foot">
+        {venue && (
+          <span className="mvp-route" title="Network fee included">
+            <img src={venue.executionVenueLogo} alt="" width={16} height={16} />
+            {venue.executionVenueLabel}
+          </span>
+        )}
+        <SlippageControl
+          slippageBps={props.slippageBps ?? DEFAULT_BUY_SLIPPAGE_BPS}
+          onChange={(bps) => props.onSlippageBpsChange?.(bps)}
+          disabled={busy}
+          className="mvp-exec-foot-wrap"
+          testIdPrefix="mvp-slippage"
         />
-      )}
+      </div>
 
-      {props.error && <div className="err-banner">{props.error}</div>}
+      {plainError && <div className="err-banner">{plainError}</div>}
     </div>
   );
 }
@@ -818,59 +743,43 @@ export function PositionSummarySection(props: {
 
       {posSummary && activeGroup ? (
         <div className="mvp-pos-body">
-          <div className="mvp-pos-toprow">
-            <PnlSemiGauge pct={posSummary.pnlPct} hasLivePrice={posSummary.hasLivePrice} />
-            <div className="mvp-pos-nums">
-              <div className="mvp-pos-lbl">{posTab === "open" ? "Unrealized" : "Realized"}</div>
-              {posSummary.hasLivePrice ? (
+          <div className="mvp-pos-toprow num">
+            <span className="mvp-pos-hero">
+              {posSummary.hasLivePrice ? `$${posSummary.valueUsd.toFixed(2)}` : EMPTY_DASH}
+            </span>
+            {posSummary.hasLivePrice ? (
+              <span className={`mvp-pos-pnl ${posSummary.pnlUsd >= 0 ? "pos" : "neg"}`}>
+                <b>{formatSignedUsd(posSummary.pnlUsd)}</b>
+                <span>{formatSignedPct(posSummary.pnlPct)}</span>
+              </span>
+            ) : (
+              <span className="td-muted">No live quote</span>
+            )}
+          </div>
+
+          <dl className="mvp-pos-facts num">
+            <div>
+              <dt>Cost</dt>
+              <dd>${posSummary.costUsd.toFixed(2)}</dd>
+            </div>
+            <div>
+              <dt>Average price</dt>
+              <dd>{posSummary.avgEntryUsd > 0 ? formatTokenPrice(posSummary.avgEntryUsd) : EMPTY_DASH}</dd>
+            </div>
+            <div>
+              {posTab === "open" ? (
                 <>
-                  <div className={`mvp-pos-hero num ${posSummary.pnlUsd >= 0 ? "pos" : "neg"}`}>
-                    {formatSignedUsd(posSummary.pnlUsd)}
-                  </div>
-                  <div className="mvp-pos-sub num">
-                    ${posSummary.costUsd.toFixed(2)} -&gt; ${posSummary.valueUsd.toFixed(2)}
-                  </div>
+                  <dt>Held</dt>
+                  <dd>{formatTokenQty(posSummary.tokenQty)}</dd>
                 </>
               ) : (
                 <>
-                  <div className="mvp-pos-hero num td-muted">{EMPTY_DASH}</div>
-                  <div className="mvp-pos-sub num">Cost ${posSummary.costUsd.toFixed(2)} · No live quote</div>
+                  <dt>Received</dt>
+                  <dd>${posSummary.valueUsd.toFixed(2)}</dd>
                 </>
               )}
             </div>
-            <button
-              type="button"
-              className="mvp-pos-share-btn"
-              data-testid="ticket-share-pnl-btn"
-              onClick={() => props.onOpenShareGroup(activeGroup)}
-            >
-              <Share2 size={13} />
-              <span>Share</span>
-            </button>
-          </div>
-
-          <div className="mvp-pos-meta-row num">
-            <span>
-              {posTab === "open" && posSummary.tokenQty > 0
-                ? `${formatTokenQty(posSummary.tokenQty)} ${token?.symbol ?? ""}`
-                : `${posSummary.wallets.length} ${posSummary.wallets.length === 1 ? "fill" : "fills"}`}
-              {posSummary.avgEntryUsd > 0 ? ` · Avg ${formatTokenPrice(posSummary.avgEntryUsd)}` : ""}
-            </span>
-            {posSummary.wallets.length > 1 ? (
-              <button
-                type="button"
-                className="mvp-wallet-toggle num"
-                aria-expanded={walletsOpen}
-                data-testid="your-position-wallets-toggle"
-                onClick={() => setWalletsOpen((o) => !o)}
-              >
-                <span>{posSummary.wallets.length} fresh wallets</span>
-                <ChevronDown size={11} className={walletsOpen ? "is-open" : undefined} />
-              </button>
-            ) : (
-              <span className="td-muted">W#{posSummary.wallets[0]!.walletIndex + 1}</span>
-            )}
-          </div>
+          </dl>
 
           {walletsOpen && posSummary.wallets.length > 1 && (
             <div className="mvp-wallet-list" data-testid="your-position-wallets-list">
@@ -879,7 +788,7 @@ export function PositionSummarySection(props: {
                 return (
                   <div key={w.id} className="mvp-wallet-row num">
                     <span className="mvp-wallet-row-l">
-                      <span className="mvp-wallet-badge">W#{w.walletIndex + 1}</span>
+                      <span className="mvp-wallet-badge">Wallet {w.walletIndex + 1}</span>
                       <span className="td-muted">{shortAddr(w.walletAddressW, 5, 4)}</span>
                     </span>
                     <span className="mvp-wallet-row-r">
@@ -932,6 +841,41 @@ export function PositionSummarySection(props: {
               })}
             </div>
           )}
+
+          <div className="mvp-pos-foot">
+            {posSummary.wallets.length > 1 ? (
+              <button
+                type="button"
+                className="mvp-wallet-toggle num"
+                aria-expanded={walletsOpen}
+                data-testid="your-position-wallets-toggle"
+                onClick={() => setWalletsOpen((o) => !o)}
+              >
+                <span>{posSummary.wallets.length} wallets</span>
+                <ChevronDown size={13} className={walletsOpen ? "is-open" : undefined} />
+              </button>
+            ) : (
+              <span className="num mvp-pos-wallet">
+                Wallet {posSummary.wallets[0]!.walletIndex + 1}
+                <a
+                  href={posSummary.wallets[0]!.sellExplorerUrl ?? posSummary.wallets[0]!.buyExplorerUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {shortAddr(posSummary.wallets[0]!.walletAddressW, 5, 4)}
+                </a>
+              </span>
+            )}
+            <button
+              type="button"
+              className="mvp-pos-share-btn"
+              data-testid="ticket-share-pnl-btn"
+              onClick={() => props.onOpenShareGroup(activeGroup)}
+            >
+              <Share2 size={13} />
+              <span>Share</span>
+            </button>
+          </div>
         </div>
       ) : (
         <div className="mvp-pos-empty" data-testid="your-position-empty">
@@ -940,7 +884,7 @@ export function PositionSummarySection(props: {
           </span>
           <span className="mvp-pos-empty-txt">
             {posTab === "open"
-              ? `No open ${token?.symbol ?? "token"} position.`
+              ? `You don't hold ${token?.symbol ?? "this token"} yet.`
               : `No closed ${token?.symbol ?? "token"} trades yet.`}
           </span>
         </div>
@@ -1011,13 +955,13 @@ export function TokenInfoSections(props: {
             const up = val >= 0;
             const alpha = hasVal ? Math.min(0.18, heatAlpha(val) * 0.34) : 0;
             const bg = hasVal
-              ? `rgba(${up ? "80,227,151" : "241,106,106"}, ${alpha.toFixed(3)})`
-              : "#141414";
-            const fg = !hasVal ? "#6e6e6e" : up ? "#50e397" : "#f16a6a";
+              ? `rgba(${up ? "80,227,151" : "255, 93, 77"}, ${alpha.toFixed(3)})`
+              : "var(--bg-raised)";
+            const fg = !hasVal ? "var(--text-3)" : up ? "#50e397" : "#ff5d4d";
 
             return (
               <div key={tile.label} className="mvp-heat-cell" style={{ background: bg, color: fg }}>
-                <span className="mvp-heat-tf" style={{ color: "#8a8a8a" }}>
+                <span className="mvp-heat-tf" style={{ color: "var(--text-3)" }}>
                   {tile.label}
                 </span>
                 <span className="mvp-heat-val num">{hasVal ? formatSignedPct(val) : EMPTY_DASH}</span>
@@ -1113,6 +1057,8 @@ export function TradeTicketPanel(props: TradeTicketProps) {
 
   return (
     <aside className="mvp-ticket mvp-side" aria-label="Trade ticket" data-testid="mvp-ticket">
+      <div className="glass mvp-ticket-card">
+      <Pane />
       <TradeOrderForm
         token={props.token}
         catalog={props.catalog}
@@ -1137,7 +1083,11 @@ export function TradeTicketPanel(props: TradeTicketProps) {
         onSellGroup={props.onSellGroup}
         onInspectInPoc={props.onInspectInPoc}
       />
+      </div>
 
+      <div className="glass mvp-facts-card">
+      <Pane />
+      <div className="mvp-facts-scroll">
       <PositionSummarySection
         token={props.token}
         catalog={props.catalog}
@@ -1149,6 +1099,8 @@ export function TradeTicketPanel(props: TradeTicketProps) {
       />
 
       <TokenInfoSections token={props.token} insights={props.insights} />
+      </div>
+      </div>
     </aside>
   );
 }

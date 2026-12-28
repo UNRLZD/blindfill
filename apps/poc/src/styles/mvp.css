@@ -161,14 +161,6 @@
   color: var(--text-1);
 }
 
-.mvp-rail-chain-ico {
-  display: block;
-  flex: none;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-}
-
 .mvp-rail-search {
   margin: 0 8px 8px;
   height: 30px;
@@ -250,7 +242,7 @@
 }
 
 @keyframes mvpFlashDown {
-  0% { background: rgba(241, 106, 106, 0.18); }
+  0% { background: rgba(255, 93, 77, 0.18); }
   100% { background: transparent; }
 }
 
@@ -288,10 +280,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.mvp-tok-sym .tok-symbol {
-  flex-wrap: wrap;
 }
 
 .mvp-tok-price {
@@ -1134,7 +1122,7 @@
 }
 
 .mvp-mc-side.sell {
-  background: rgba(241, 106, 106, 0.16);
+  background: rgba(255, 93, 77, 0.16);
   color: var(--sell);
 }
 
@@ -1645,7 +1633,7 @@
 }
 
 .mvp-size-bar.buy { background: rgba(80, 227, 151, 0.11); }
-.mvp-size-bar.sell { background: rgba(241, 106, 106, 0.12); }
+.mvp-size-bar.sell { background: rgba(255, 93, 77, 0.12); }
 
 .mvp-pos-tokcell {
   display: inline-flex;
@@ -2202,7 +2190,7 @@
 
 .mvp-hop.failed .mvp-hop-node {
   border-color: var(--sell);
-  background: rgba(241, 106, 106, 0.14);
+  background: rgba(255, 93, 77, 0.14);
   color: var(--sell);
 }
 
@@ -3872,7 +3860,7 @@
 
   .mvp-draw-mob-danger {
     color: var(--sell);
-    border-color: rgba(241, 106, 106, 0.32);
+    border-color: rgba(255, 93, 77, 0.32);
   }
 
   /* Clean 4-Tab Lower Panel: Trades | Position | Privacy | Info */

@@ -13,8 +13,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && tsc -p tsconfig.functions.json --noEmit && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.functions.json --noEmit",
     "test": "vitest run src",
     "preview": "vite preview"
   },

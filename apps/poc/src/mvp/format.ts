@@ -103,7 +103,10 @@ export function formatTokenQty(qty: number): string {
 }
 
 export function formatTriPct(v: number | null | undefined): { text: string; cls: "pos" | "neg" | "flat" } {
-  if (v === null || v === undefined || !Number.isFinite(v) || Math.abs(v) < 0.05) {
+  if (v === null || v === undefined || !Number.isFinite(v)) {
+    return { text: EMPTY_DASH, cls: "flat" };
+  }
+  if (Math.abs(v) < 0.05) {
     return { text: "0.0%", cls: "flat" };
   }
   const abs = Math.abs(v);

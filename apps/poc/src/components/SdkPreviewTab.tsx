@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
-import { ArrowDown, ArrowUp, ArrowUpRight, Check, Code2, Copy, ShieldCheck, Zap } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpRight, Check, Code2, Copy } from "lucide-react";
 import { toast } from "sonner";
 import type { AttestationReport } from "@unrlzd/blindfill";
-import { evaluateLiveAttestation, type RebalanceRoute } from "../api.js";
-import { DotEnclaveRing, HalftoneDotField, InteractiveNearDots } from "./UnrlzdDotArt.js";
+import { type RebalanceRoute } from "../api.js";
+import { useVerifiedAttestation } from "../proof/useVerifiedAttestation.js";
+import { Pane } from "../look/Glass.js";
+import { DotEnclaveRing, InteractiveNearDots } from "./UnrlzdDotArt.js";
 import "../styles/poc.css";
 
 const RAW_SNIPPET = `import { BlindFillClient, deriveFarAccount, deriveFreshWallet } from "@unrlzd/blindfill";
@@ -75,9 +77,9 @@ const LIVE_SPECS = [
   { label: "Enclave", value: "Attested Intel TDX Enclave (Phala dstack) live on mainnet" },
   { label: "Execution", value: "5 chains (Solana, Base, Robinhood, BNB, NEAR)" },
   { label: "Settlement", value: "$0.000 private shard fee · 0 public deposit links" },
-  { label: "Measured Speed", value: "≈ 3.5-4.8 s end-to-end fills (1Click HTTP transport)" },
-  { label: "Custody", value: "$0 resting custody · client-derived fresh W wallets" },
-  { label: "Developer SDK", value: "@unrlzd/blindfill (7.7 KB gzip, MIT/Apache-2.0)" },
+  { label: "Measured Speed", value: "≈ 3.5-4.8 s from payment to tokens (1Click HTTP transport)" },
+  { label: "Custody", value: "$0 resting custody · fresh wallets made from your key" },
+  { label: "Developer SDK", value: "@unrlzd/blindfill (7.8 KB gzip, MIT/Apache-2.0)" },
 ] as const;
 
 const SLOT_UNLOCK_SPECS = [
@@ -134,14 +136,24 @@ function useNearDotsSize(): 88 | 112 | 148 {
 
 export function SdkPreviewTab(props: {
   readonly attestation: AttestationReport | null;
+  readonly attestationDown?: boolean;
   readonly rebalanceRoutes: readonly RebalanceRoute[];
 }) {
   const [copied, setCopied] = useState(false);
   const nearDotsSize = useNearDotsSize();
-  const attEval = evaluateLiveAttestation(props.attestation);
-  const isTdxLive = attEval.verified;
-  const enclaveNodeLabel =
-    props.attestation?.mode === "phase1-non-tee" ? "Phase 1: Non-TEE Preview" : "Live: Sealed Enclave";
+  const attState = useVerifiedAttestation(props.attestation);
+  const isTdxLive = attState.verified;
+  const enclaveNodeLabel = isTdxLive
+    ? "Live: Sealed Enclave"
+    : attState.checking
+      ? "Checking..."
+      : props.attestation?.mode === "phase1-non-tee"
+        ? "Phase 1: Non-TEE Preview"
+        : props.attestation
+          ? "Attestation Check Failed"
+          : props.attestationDown
+            ? "No answer"
+            : "Checking...";
 
   function copySnippet() {
     navigator.clipboard?.writeText(RAW_SNIPPET).then(() => {
@@ -152,10 +164,11 @@ export function SdkPreviewTab(props: {
   }
 
   return (
-    <div className="ep-page">
+    <div className="sdk-stage glass">
+      <Pane />
+      <div className="ep-page sdk-page">
       {/* 1. Hero + Bespoke Technical Vector SVG Protocol Schematic */}
       <section className="ep-hero-full">
-        <HalftoneDotField variant="header" focalX={0.86} focalY={0.28} opacity={0.72} className="ep-hero-halftone" />
 
         <div className="ep-sdk-hero-top">
           <h1 className="ep-h1 ep-sdk-hero-title">
@@ -163,7 +176,7 @@ export function SdkPreviewTab(props: {
           </h1>
 
           <div className="ep-sdk-hero-sculpture">
-            <InteractiveNearDots size={nearDotsSize} />
+            <InteractiveNearDots size={nearDotsSize} showPlate={false} />
           </div>
 
           <p className="ep-lead ep-sdk-hero-lead">
@@ -173,9 +186,8 @@ export function SdkPreviewTab(props: {
 
         {/* Desktop & Tablet Technical SVG Blueprint */}
         <div className="ep-svg-blueprint" aria-label="NEAR Confidential Intents protocol architecture schematic">
-          <HalftoneDotField variant="plate" focalX={0.37} focalY={0.5} opacity={0.78} className="ep-blueprint-halftone" />
           <svg
-            viewBox="0 0 1120 340"
+            viewBox="0 0 1134 340"
             className="ep-blueprint-svg"
             role="img"
             aria-label="Technical protocol diagram showing 35+ deposit chains and UNRLZD clients routing through NEAR Confidential Intents and BlindFill Solver to Solana, Base, Robinhood, BNB, NEAR, and any chain NEAR Intents reaches (35+ chains)"
@@ -185,11 +197,6 @@ export function SdkPreviewTab(props: {
                 <stop offset="0%" stopColor="#ffffff" stopOpacity="0.065" />
                 <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
               </radialGradient>
-
-              <linearGradient id="hubCardBg" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#161616" />
-                <stop offset="100%" stopColor="#101010" />
-              </linearGradient>
 
               <marker id="arrSilver" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
                 <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d4d4d4" />
@@ -228,7 +235,7 @@ export function SdkPreviewTab(props: {
             <path d="M 224 255 C 260 255, 256 191, 290 187" fill="none" stroke="#d4d4d4" strokeWidth="1.2" strokeOpacity="0.45" className="ep-svg-flow" />
 
             {/* LEFT INGRESS NODE 1: 35+ Deposit Chains */}
-            <rect x="20" y="51" width="204" height="68" rx="8" fill="#111111" stroke="rgba(255,255,255,0.14)" />
+            <rect x="20" y="51" width="204" height="68" rx="14" fill="rgba(244,244,242,0.06)" />
             <image href="/chains/usdc.svg" x="34" y="65" width="16" height="16" clipPath="url(#clipUsdc)" />
             <image href="/logos/eth.svg" x="48" y="65" width="16" height="16" clipPath="url(#clipEth)" />
             <image href="/chains/sol.png" x="62" y="65" width="16" height="16" clipPath="url(#clipSolIn)" preserveAspectRatio="xMidYMid slice" />
@@ -236,32 +243,32 @@ export function SdkPreviewTab(props: {
             <text x="86" y="77" fill="#f4f4f2" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
               35+ Deposit Chains
             </text>
-            <text x="34" y="101" fill="#828280" fontSize="10" fontFamily="Chivo Mono, monospace">
+            <text x="34" y="101" fill="#a3a3a1" fontSize="11.5" fontFamily="Schibsted Grotesk, sans-serif">
               One private funding balance
             </text>
 
             {/* LEFT INGRESS NODE 2: UNRLZD Terminal & SDK */}
-            <rect x="20" y="136" width="204" height="68" rx="8" fill="#111111" stroke="rgba(255,255,255,0.14)" />
-            <image href="/brand/mark-dots-header-1.25x.svg" x="34" y="150" width="18" height="18" />
+            <rect x="20" y="136" width="204" height="68" rx="14" fill="rgba(244,244,242,0.06)" />
+            <image href="/brand/pfp-header.png" x="34" y="150" width="18" height="18" />
             <text x="58" y="163" fill="#f4f4f2" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
               UNRLZD Terminal &amp; SDK
             </text>
-            <text x="34" y="186" fill="#828280" fontSize="10" fontFamily="Chivo Mono, monospace">
+            <text x="34" y="186" fill="#a3a3a1" fontSize="11.5" fontFamily="Schibsted Grotesk, sans-serif">
               Client-signed · local keys
             </text>
 
             {/* LEFT INGRESS NODE 3: Zero Bridging at Tap */}
-            <rect x="20" y="221" width="204" height="68" rx="8" fill="#111111" stroke="rgba(255,255,255,0.14)" />
+            <rect x="20" y="221" width="204" height="68" rx="14" fill="rgba(244,244,242,0.06)" />
             <path d="M 41 236 L 35 245 H 41 L 39 252 L 47 242 H 41 Z" fill="#f4f4f2" />
             <text x="56" y="248" fill="#f4f4f2" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
               Zero Bridging at Tap
             </text>
-            <text x="34" y="271" fill="#828280" fontSize="10" fontFamily="Chivo Mono, monospace">
+            <text x="34" y="271" fill="#a3a3a1" fontSize="11.5" fontFamily="Schibsted Grotesk, sans-serif">
               No pre-warmed wallets or gas
             </text>
 
             {/* CENTER HUB: NEAR Confidential Intents (Pure monochrome architectural hub) */}
-            <rect x="294" y="67" width="236" height="206" rx="10" fill="url(#hubCardBg)" stroke="rgba(255,255,255,0.28)" strokeWidth="1.2" />
+            <rect x="294" y="67" width="236" height="206" rx="18" fill="rgba(244,244,242,0.1)" />
             <image href="/logos/near-intents.jpg" x="312" y="89" width="34" height="34" clipPath="url(#clipNearIntents)" preserveAspectRatio="xMidYMid slice" />
             <text x="356" y="103" fill="#f4f4f2" fontSize="14" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="700">
               NEAR Confidential
@@ -269,56 +276,56 @@ export function SdkPreviewTab(props: {
             <text x="356" y="120" fill="#f4f4f2" fontSize="14" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="700">
               Intents
             </text>
-            <text x="312" y="146" fill="#b5b5b3" fontSize="10.5" fontFamily="Chivo Mono, monospace">
+            <text x="312" y="146" fill="#b5b5b3" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif">
               intents.far private shard
             </text>
             <line x1="312" y1="161" x2="512" y2="161" stroke="rgba(255,255,255,0.1)" />
-            <text x="312" y="185" fill="#f4f4f2" fontSize="10.5" fontFamily="Chivo Mono, monospace">
+            <text x="312" y="185" fill="#f4f4f2" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif">
               $0.000 fee · 0 public txs
             </text>
-            <text x="312" y="207" fill="#a3a3a1" fontSize="10.5" fontFamily="Chivo Mono, monospace">
+            <text x="312" y="207" fill="#a3a3a1" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif">
               SHIELD screened · PBFT
             </text>
-            <text x="312" y="229" fill="#828280" fontSize="10" fontFamily="Chivo Mono, monospace">
+            <text x="312" y="229" fill="#a3a3a1" fontSize="11.5" fontFamily="Schibsted Grotesk, sans-serif">
               Unified private USDC vault
             </text>
-            <text x="312" y="255" fill="#d4d4d2" fontSize="10" fontFamily="Chivo Mono, monospace">
+            <text x="312" y="255" fill="#d4d4d2" fontSize="11.5" fontFamily="Schibsted Grotesk, sans-serif">
               Self-custodial clearing layer
             </text>
 
             {/* BIDIRECTIONAL SETTLEMENT BUS (x=530 -> x=628) */}
             <path d="M 530 153 L 625 153" fill="none" stroke="rgba(255,255,255,0.34)" strokeWidth="1.35" markerEnd="url(#arrSilver)" />
             <path d="M 530 153 L 625 153" fill="none" stroke="#f4f4f2" strokeWidth="1.4" strokeOpacity="0.68" className="ep-svg-flow" />
-            <text x="579" y="141" textAnchor="middle" fill="#d4d4d2" fontSize="9" fontFamily="Chivo Mono, monospace">
+            <text x="579" y="141" textAnchor="middle" fill="#d4d4d2" fontSize="11" fontFamily="Schibsted Grotesk, sans-serif">
               intents.far pay
             </text>
 
             <path d="M 533 187 L 628 187" fill="none" stroke="#525250" strokeWidth="1.2" strokeDasharray="3 3" markerStart="url(#arrLeftDim)" />
-            <text x="580" y="204" textAnchor="middle" fill="#848482" fontSize="9" fontFamily="Chivo Mono, monospace">
+            <text x="580" y="204" textAnchor="middle" fill="#a3a3a1" fontSize="11" fontFamily="Schibsted Grotesk, sans-serif">
               sell credit
             </text>
 
             {/* MID-RIGHT NODE: BlindFill Fast-Fill Solver */}
-            <rect x="630" y="79" width="202" height="182" rx="10" fill="#131313" stroke="rgba(255,255,255,0.16)" strokeWidth="1.1" />
-            <image href="/brand/mark-dots-header-1.25x.svg" x="646" y="97" width="22" height="22" />
+            <rect x="630" y="79" width="202" height="182" rx="18" fill="rgba(244,244,242,0.1)" />
+            <image href="/brand/pfp-header.png" x="646" y="97" width="22" height="22" />
             <text x="676" y="108" fill="#f4f4f2" fontSize="13.5" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="700">
               BlindFill Solver
             </text>
-            <text x="676" y="123" fill="#8e8e8c" fontSize="9.5" fontFamily="Chivo Mono, monospace">
+            <text x="676" y="123" fill="#a3a3a1" fontSize="11" fontFamily="Schibsted Grotesk, sans-serif">
               Fast-Fill Router
             </text>
             <line x1="646" y1="139" x2="816" y2="139" stroke="rgba(255,255,255,0.09)" />
-            <text x="646" y="161" fill="#e2e2e0" fontSize="10.5" fontFamily="Schibsted Grotesk, sans-serif">
+            <text x="646" y="161" fill="#e2e2e0" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif">
               Working float execution
             </text>
-            <text x="646" y="181" fill="#a3a3a1" fontSize="10.5" fontFamily="Schibsted Grotesk, sans-serif">
+            <text x="646" y="181" fill="#a3a3a1" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif">
               Atomic multi-chain DEX fills
             </text>
-            <text x="646" y="201" fill="#828280" fontSize="10" fontFamily="Chivo Mono, monospace">
+            <text x="646" y="201" fill="#a3a3a1" fontSize="11.5" fontFamily="Schibsted Grotesk, sans-serif">
               $0 resting user custody
             </text>
-            <rect x="646" y="217" width="170" height="28" rx="6" fill="#0b0b0b" stroke="rgba(255,255,255,0.18)" />
-            <text x="731" y="235" textAnchor="middle" fill="#c8c8c6" fontSize="9.5" fontFamily="Chivo Mono, monospace">
+            <rect x="646" y="217" width="170" height="28" rx="14" fill="rgba(244,244,242,0.1)" />
+            <text x="731" y="235" textAnchor="middle" fill="#c8c8c6" fontSize="11" fontFamily="Schibsted Grotesk, sans-serif">
               {enclaveNodeLabel}
             </text>
 
@@ -331,19 +338,19 @@ export function SdkPreviewTab(props: {
                   <path d={path} fill="none" stroke="#525250" strokeWidth="1.25" markerEnd="url(#arrSilver)" />
                   <path d={path} fill="none" stroke="#d4d4d4" strokeWidth="1.2" strokeOpacity="0.6" className="ep-svg-flow" />
                   <g transform={`translate(0 ${y})`}>
-                    <rect x="898" y="-23" width="202" height="46" rx="8" fill="#111111" stroke="rgba(255,255,255,0.14)" />
+                    <rect x="898" y="-23" width="216" height="46" rx="14" fill="rgba(244,244,242,0.06)" />
                     <image href={v.chainIcon} x="910" y="-10" width="20" height="20" clipPath={v.chainRound ? "url(#clipSolOut)" : undefined} />
                     <text x="938" y="-5" fill="#f4f4f2" fontSize="12.5" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
                       {v.chain}
                     </text>
                     <image href={v.dexIcon} x="938.5" y="3.5" width="13" height="13" clipPath={v.dexRound ? "url(#clipDex)" : undefined} />
-                    <text x="956" y="14" fill="#8f8f8d" fontSize="9.5" fontFamily="Chivo Mono, monospace">
-                      {v.dex}{!v.rpc && " · Fresh W"}
+                    <text x="956" y="14" fill="#a3a3a1" fontSize="11" fontFamily="Schibsted Grotesk, sans-serif">
+                      {v.dex}{!v.rpc && " · Fresh wallet"}
                     </text>
                     {v.rpc && (
                       <>
                         <image href={v.rpc.icon} x="1017.5" y="3.5" width="13" height="13" clipPath="url(#clipHelius)" />
-                        <text x="1035" y="14" fill="#8f8f8d" fontSize="9.5" fontFamily="Chivo Mono, monospace">
+                        <text x="1035" y="14" fill="#a3a3a1" fontSize="11" fontFamily="Schibsted Grotesk, sans-serif">
                           {v.rpc.label}
                         </text>
                       </>
@@ -354,16 +361,16 @@ export function SdkPreviewTab(props: {
             })}
             <path d="M 832 220 C 864 220, 864 305, 894 305" fill="none" stroke="#767674" strokeWidth="1.25" strokeDasharray="4 4" markerEnd="url(#arrMono)" />
             <g transform="translate(0 9)">
-              <rect x="898" y="273" width="202" height="46" rx="8" fill="#0d0d0d" stroke="rgba(255,255,255,0.24)" strokeDasharray="3 3" />
+              <rect x="898" y="273" width="216" height="46" rx="14" fill="none" stroke="rgba(255,255,255,0.24)" strokeDasharray="3 3" />
               <image href="/logos/near-intents.jpg" x="910" y="286" width="20" height="20" clipPath="url(#clipAnyIntents)" preserveAspectRatio="xMidYMid slice" />
               <rect x="910" y="286" width="20" height="20" rx="5" fill="none" stroke="rgba(255,255,255,0.18)" strokeWidth="0.9" />
               <text x="938" y="290" fill="#f4f4f2" fontSize="12" fontFamily="Schibsted Grotesk, sans-serif" fontWeight="600">
                 Any Intents Chain
               </text>
-              <text x="1088" y="289" textAnchor="end" fill="#a3a3a1" fontSize="9.5" fontFamily="Chivo Mono, monospace">
+              <text x="1102" y="289" textAnchor="end" fill="#a3a3a1" fontSize="11" fontFamily="Schibsted Grotesk, sans-serif">
                 35+
               </text>
-              <text x="938" y="311" fill="#8f8f8d" fontSize="9.2" fontFamily="Chivo Mono, monospace">
+              <text x="938" y="311" fill="#a3a3a1" fontSize="11" fontFamily="Schibsted Grotesk, sans-serif">
                 All chains Intents reach
               </text>
             </g>
@@ -372,13 +379,6 @@ export function SdkPreviewTab(props: {
 
         {/* Technical Mobile Vertical Architecture Blueprint (<= 959px) */}
         <div className="ep-hub-mobile" aria-label="NEAR Confidential Intents flow summary">
-          <HalftoneDotField
-            variant="plate"
-            focalX={0.5}
-            focalY={0.42}
-            opacity={0.62}
-            className="ep-blueprint-halftone"
-          />
 
           <div className="ep-hub-mob-inner">
             {/* Stage 1: Ingress */}
@@ -439,7 +439,7 @@ export function SdkPreviewTab(props: {
             {/* Stage 3: BlindFill Solver */}
             <div className="ep-hub-mob-card is-solver">
               <div className="ep-hub-mob-top">
-                <img src="/brand/mark-dots-header-1.25x.svg" alt="BlindFill" width={20} height={20} />
+                <img className="solver-face" src="/brand/pfp-header.png" alt="BlindFill" width={20} height={20} />
                 <div className="ep-hub-mob-core-meta">
                   <span className="ep-hub-title">BlindFill Solver</span>
                   <span className="ep-hub-sub num">Working float · $0 resting custody</span>
@@ -453,7 +453,7 @@ export function SdkPreviewTab(props: {
               <span className="ep-hub-mob-rail is-bright" />
               <span className="ep-hub-mob-conn-lbl num">
                 <ArrowDown size={11} strokeWidth={2.2} />
-                <span>atomic DEX fills → fresh W</span>
+                <span>atomic DEX fills → fresh wallet</span>
               </span>
             </div>
 
@@ -505,7 +505,7 @@ export function SdkPreviewTab(props: {
                   <span className="ep-hub-dest-tag num">35+ chains</span>
                 </div>
                 <div className="ep-hub-dest-tile-sub num">
-                  Every chain NEAR Intents reaches · Fresh W
+                  Every chain NEAR Intents reaches · Fresh wallet
                 </div>
               </div>
             </div>
@@ -517,23 +517,15 @@ export function SdkPreviewTab(props: {
       <section className="ep-proof-strip" aria-label="Live mainnet metrics">
         <div className="ep-proof-metric">
           <div className="ep-proof-metric-top">
-            <span className="ep-proof-num num">≈ 4.4s</span>
-            <span className="ep-logo-stack">
-              <img src="/chains/sol.png" alt="" width={15} height={15} className="ep-sol-ring" />
-              <img src="/chains/base.svg" alt="" width={15} height={15} />
-              <img src="/chains/hood.svg" alt="" width={15} height={15} />
-              <img src="/chains/bnb.svg" alt="" width={15} height={15} />
-              <img src="/chains/near.svg" alt="" width={15} height={15} />
-            </span>
+            <span className="ep-proof-num num">3.5-4.8s</span>
           </div>
-          <div className="ep-proof-label">End-to-end private fill</div>
-          <div className="ep-proof-sub">5 chains</div>
+          <div className="ep-proof-label">Private fill</div>
+          <div className="ep-proof-sub">Base, Robinhood and Solana</div>
         </div>
 
         <div className="ep-proof-metric">
           <div className="ep-proof-metric-top">
             <span className="ep-proof-num num">$0.000</span>
-            <img src="/logos/near-intents.jpg" alt="NEAR Intents" width={20} height={20} className="ep-logo-sq" />
           </div>
           <div className="ep-proof-label">Private settlement fee</div>
           <div className="ep-proof-sub num">intents.far shard transfer</div>
@@ -542,19 +534,17 @@ export function SdkPreviewTab(props: {
         <div className="ep-proof-metric">
           <div className="ep-proof-metric-top">
             <span className="ep-proof-num num">0</span>
-            <ShieldCheck size={19} className="ep-ico-mono" strokeWidth={1.9} aria-hidden="true" />
           </div>
           <div className="ep-proof-label">Public wallet links</div>
-          <div className="ep-proof-sub">Fresh unlinkable wallet W derived per fill</div>
+          <div className="ep-proof-sub">A fresh wallet for every fill</div>
         </div>
 
         <div className="ep-proof-metric">
           <div className="ep-proof-metric-top">
-            <span className="ep-proof-num num">&lt; 1s</span>
-            <Zap size={19} className="ep-ico-mono" strokeWidth={1.9} aria-hidden="true" />
+            <span className="ep-proof-num num">0.56s</span>
           </div>
-          <div className="ep-proof-label">Chain execution leg</div>
-          <div className="ep-proof-sub">Direct primary RPC finality on Base and Solana</div>
+          <div className="ep-proof-label">Fastest chain leg</div>
+          <div className="ep-proof-sub">Measured on Base mainnet</div>
         </div>
       </section>
 
@@ -573,7 +563,6 @@ export function SdkPreviewTab(props: {
                 <div className="ep-spec-title">Live Today</div>
                 <div className="ep-spec-sub">Attested Intel TDX Enclave (Phala dstack) + 1Click HTTP (≈ 3.5-4.8 s)</div>
               </div>
-              <span className="ep-spec-tag num">SHIPPED</span>
             </div>
 
             <div className="ep-spec-rows">
@@ -601,7 +590,6 @@ export function SdkPreviewTab(props: {
                   </div>
                 </div>
               </div>
-              <span className="ep-spec-tag is-solid num">SOLVER SLOT</span>
             </div>
 
             <div className="ep-spec-rows">
@@ -654,7 +642,7 @@ export function SdkPreviewTab(props: {
                 <Code2 size={17} className="ep-ico-light" strokeWidth={2} aria-hidden="true" />
                 <span className="num" style={{ fontSize: 11.5, color: "#d4d4d2" }}>@unrlzd/blindfill</span>
               </span>
-              <span className="ep-state-text num">7.7 KB gzip</span>
+              <span className="ep-state-text num">7.8 KB gzip</span>
             </div>
             <div className="ep-pillar-title">Open SDK Distribution</div>
             <p className="ep-pillar-copy">
@@ -670,7 +658,7 @@ export function SdkPreviewTab(props: {
           <div className="ep-pane-head">
             <span className="ep-pane-title">
               <span>@unrlzd/blindfill</span>
-              <span className="ep-state-text num">7.7 KB gzip · MIT / Apache-2.0</span>
+              <span className="ep-state-text num">7.8 KB gzip · MIT / Apache-2.0</span>
             </span>
             <button
               type="button"
@@ -747,11 +735,15 @@ export function SdkPreviewTab(props: {
             >
               {isTdxLive
                 ? "Sealed Enclave (Verified)"
-                : props.attestation?.mode === "phase1-non-tee"
-                  ? "Phase 1 Non-TEE"
-                  : props.attestation
-                    ? "Attestation Check Failed"
-                    : "Checking..."}
+                : attState.checking
+                  ? "Checking..."
+                  : props.attestation?.mode === "phase1-non-tee"
+                    ? "Phase 1 Non-TEE"
+                    : props.attestation
+                      ? "Attestation Check Failed"
+                      : props.attestationDown
+                        ? "No answer"
+                        : "Checking..."}
             </span>
           </div>
 
@@ -837,6 +829,7 @@ export function SdkPreviewTab(props: {
             </p>
           </div>
         </section>
+      </div>
       </div>
     </div>
   );

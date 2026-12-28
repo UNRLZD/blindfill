@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Copy, Cpu, Download, KeyRound, ShieldCheck, Wallet } from "lucide-react";
+import { Check, ChevronDown, Copy } from "lucide-react";
 import { toast } from "sonner";
 import {
   deriveFarAccount,
@@ -9,12 +9,25 @@ import {
   type ChainId,
   type SovereignScanReport,
 } from "@unrlzd/blindfill";
-import { evaluateLiveAttestation, hexToBytes, SOLVER_URL, type DemoAuthSession } from "../api.js";
+import { hexToBytes, SOLVER_URL, type DemoAuthSession } from "../api.js";
+import { useVerifiedAttestation } from "../proof/useVerifiedAttestation.js";
 import { CHAIN_META } from "./TokenFeedRail.js";
-import { DotLinkBreaker, HalftoneDotField } from "./UnrlzdDotArt.js";
+import { Pane } from "../look/Glass.js";
+import { DotLinkBreaker } from "./UnrlzdDotArt.js";
 import "../styles/poc.css";
 
 const CHAINS: readonly ChainId[] = ["solana", "base", "robinhood", "bnb", "near"];
+
+export function extractFailedScanChains(
+  report: Pick<SovereignScanReport, "errors">,
+  fetchNoAnswer: ReadonlySet<ChainId> = new Set(),
+): Set<ChainId> {
+  const failed = new Set<ChainId>(fetchNoAnswer);
+  for (const item of report.errors ?? []) {
+    if (CHAINS.includes(item.chain)) failed.add(item.chain);
+  }
+  return failed;
+}
 
 function shortHex(val: string, head = 14, tail = 10): string {
   if (val.length <= head + tail + 1) return val;
@@ -26,10 +39,12 @@ export function ZeroCustodyInspector(props: {
   readonly lastSignedPayload: string | null;
   readonly walletIndex: number;
   readonly attestation?: AttestationReport | null;
+  readonly attestationDown?: boolean;
 }) {
   const [scan, setScan] = useState<SovereignScanReport | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [unread, setUnread] = useState<ReadonlySet<ChainId>>(new Set());
   const [showRaw, setShowRaw] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -48,8 +63,23 @@ export function ZeroCustodyInspector(props: {
   async function runSovereignExitScan() {
     setScanning(true);
     setScanError(null);
+    // the scan counts a chain that did not answer as empty: note which ones, to say so
+    const noAnswer = new Set<ChainId>();
     try {
       const report = await scanDerivedWallets(root, {
+        fetchFn: async (url, init) => {
+          const chain = CHAINS.find((c) => String(url).endsWith(`/${c}`));
+          try {
+            const res = await fetch(url, init);
+            // NEAR answers with an error for an address that was never used
+            const failed = !res.ok || (chain !== "near" && "error" in (await res.clone().json()));
+            if (failed && chain) noAnswer.add(chain);
+            return res;
+          } catch (err) {
+            if (chain) noAnswer.add(chain);
+            throw err;
+          }
+        },
         maxIndex: Math.max(3, props.walletIndex + 1),
         rpcs: {
           near: `${SOLVER_URL}/v1/rpc-proxy/near`,
@@ -60,6 +90,12 @@ export function ZeroCustodyInspector(props: {
         },
       });
       setScan(report);
+      const failedChains = extractFailedScanChains(report, noAnswer);
+      if (failedChains.size > 0) {
+        const labels = CHAINS.filter((c) => failedChains.has(c)).map((c) => CHAIN_META[c].label).join(", ");
+        setScanError(`Incomplete balance read: no answer from ${labels}. Do not assume empty; scan again.`);
+      }
+      setUnread(failedChains);
     } catch (err) {
       setScanError((err as Error).message);
     } finally {
@@ -67,465 +103,279 @@ export function ZeroCustodyInspector(props: {
     }
   }
 
-  const hitsByChain = (chain: ChainId) =>
-    scan ? scan.nonZeroWallets.filter((w) => w.chain === chain).length : 0;
-
   const attestation = props.attestation ?? null;
-  const attEval = evaluateLiveAttestation(attestation);
+  const attState = useVerifiedAttestation(attestation);
+  const attEval = attState.attEval;
+
+  const copyBtn = (key: string, val: string, label: string, text = "Copy") => (
+    <button
+      type="button"
+      className={`ep-action-btn ${copiedKey === key ? "is-copied" : ""}`}
+      aria-label={`${text} ${label}`}
+      onClick={() => copyValue(key, val, label)}
+    >
+      {copiedKey === key ? <Check size={12} /> : <Copy size={12} />}
+      <span>{copiedKey === key ? "Copied" : text}</span>
+    </button>
+  );
 
   return (
-    <div className="ep-page">
-      {/* Institutional Hero + Flat Hairline Custody Schematic */}
-      <section className="ep-hero">
-        <HalftoneDotField variant="header" focalX={0.78} focalY={0.44} opacity={0.85} className="ep-hero-halftone" />
+    <div className="zc-stage">
+      {/* who holds what */}
+      <section className="zc-hold glass" aria-label="Non-custodial architecture">
+        <Pane />
+        <h1 className="ep-h1">Non-custodial by design</h1>
+        <p className="ep-lead">
+          Cash stays in your own NEAR Confidential Intents account, and every fill settles into a wallet only your key
+          opens. If UNRLZD goes offline, your key still recovers both.
+        </p>
 
-        <div className="ep-hero-copy">
-          <h1 className="ep-h1">Non-custodial by design</h1>
-          <p className="ep-lead">
-            User capital stays in self-custodial NEAR Confidential Intents accounts, and every filled position settles directly into deterministic client-derived wallets. Even under complete UNRLZD infrastructure downtime, traders retain sovereign recovery over public RPCs with zero custodial balance-sheet liability.
+        <div className="zc-art">
+          <DotLinkBreaker variant="hero" className="ep-custody-breaker" />
+        </div>
+
+        <div className="zc-parts">
+          <div>
+            <h2>Client Key</h2>
+            <p>Made and kept in this browser. It signs every payment here.</p>
+          </div>
+          <div>
+            <h2>Derived Wallet</h2>
+            <p>A new receiving address for every fill, with no history.</p>
+          </div>
+          <div>
+            <h2>Direct Ownership</h2>
+            <p>Tokens arrive in wallets you control on 5 chains.</p>
+          </div>
+        </div>
+
+        <div className="zc-foot">
+          <span className="zc-zero num">$0</span>
+          <p>
+            <strong>Resting Custody</strong>
+            The solver fills from its own float and never holds your keys.
           </p>
-
-          <div className="ep-hero-kpis">
-            <div>
-              <div className="ep-kpi-val num">$0</div>
-              <div className="ep-kpi-lbl">Custodial balance-sheet liability</div>
-            </div>
-            <div>
-              <div className="ep-kpi-val">Client-Only</div>
-              <div className="ep-kpi-lbl">BIP-44 and SLIP-0010 derivation</div>
-            </div>
-            <div>
-              <div className="ep-kpi-val num">5 chains</div>
-              <div className="ep-kpi-lbl">Solana, Base, Robinhood, BNB, NEAR</div>
-            </div>
-          </div>
-        </div>
-
-        {/* Flat 3-Column Custody Boundary Schematic + Interactive Halftone Link-Breaker */}
-        <div className="ep-custody-schematic" aria-label="Non-custodial architecture schematic">
-          <div className="ep-custody-breaker-stage">
-            <DotLinkBreaker variant="hero" className="ep-custody-breaker" />
-            <div className="ep-custody-breaker-vignette" aria-hidden="true" />
-          </div>
-
-          <div className="ep-custody-cols">
-            <div className="ep-custody-col">
-              <div className="ep-custody-col-head">
-                <span className="ep-custody-col-title">
-                  <KeyRound size={14} className="ep-ico-mono" aria-hidden="true" />
-                  <span>Client Key</span>
-                </span>
-                <span className="ep-state-text num">01</span>
-              </div>
-              <div className="ep-custody-col-copy">
-                Root seed lives in client memory and signs private intents.far transfers locally.
-              </div>
-              <div className="ep-custody-marks">
-                <img src="/logos/near-intents.jpg" alt="NEAR Intents" width={16} height={16} className="ep-logo-sq" />
-                <img src="/logos/usdc.svg" alt="USDC" width={16} height={16} />
-              </div>
-            </div>
-
-            <div className="ep-custody-col">
-              <div className="ep-custody-col-head">
-                <span className="ep-custody-col-title">
-                  <Wallet size={14} className="ep-ico-mono" aria-hidden="true" />
-                  <span>Derived W</span>
-                </span>
-                <span className="ep-state-text num">02</span>
-              </div>
-              <div className="ep-custody-col-copy">
-                Deterministic m/44&apos;/.../k recipient key generated per fill with zero prior history.
-              </div>
-              <div className="ep-custody-marks">
-                <span className="ep-state-text num">Public address only</span>
-              </div>
-            </div>
-
-            <div className="ep-custody-col">
-              <div className="ep-custody-col-head">
-                <span className="ep-custody-col-title">
-                  <ShieldCheck size={14} className="ep-ico-mono" aria-hidden="true" />
-                  <span>Direct Ownership</span>
-                </span>
-                <span className="ep-state-text num">03</span>
-              </div>
-              <div className="ep-custody-col-copy">
-                Each trade settles into a wallet you control on one of 5 chains.
-              </div>
-              <div className="ep-custody-marks">
-                <img src="/chains/sol.png" alt="Solana" width={15} height={15} className="ep-sol-ring" />
-                <img src="/chains/base.svg" alt="Base" width={15} height={15} />
-                <img src="/chains/hood.svg" alt="Robinhood" width={15} height={15} />
-                <img src="/chains/bnb.svg" alt="BNB Chain" width={15} height={15} />
-                <img src="/chains/near.svg" alt="NEAR" width={15} height={15} />
-              </div>
-            </div>
-          </div>
-
-          <div className="ep-custody-foot">
-            <span>BlindFill Solver fills from its own working float and receives only signed intents plus public recipient W.</span>
-            <strong className="num">$0 Resting Custody</strong>
-          </div>
         </div>
       </section>
 
-      {/* Live Hardware Enclave Attestation Band */}
+      {/* the solver's report */}
       <section
-        className="ep-tdx-band"
+        className="zc-tdx glass"
         data-testid="tdx-attestation-panel"
-        aria-label="Live Sealed Enclave"
+        aria-label={attState.verified ? "Live Sealed Enclave" : "Solver Enclave Attestation"}
       >
-        <div className="ep-tdx-head">
-          <span className="ep-pane-title">
-            <Cpu size={15} strokeWidth={1.9} aria-hidden="true" />
-            <span>
-              {attEval.isLiveTdx ? "Live Sealed Enclave" : "Solver Enclave Attestation"}
-            </span>
-          </span>
-          <div className="ep-tdx-head-r">
-            {attEval.isLiveTdx ? (
-              <span className={`ep-state-text ${attEval.check?.ok ? "is-bright" : "is-warn"}`}>
-                {attEval.check?.ok ? "Intel TDX · MRTD & report_data bound" : "Attestation Check Failed"}
-              </span>
-            ) : attestation?.mode === "phase1-non-tee" ? (
-              <span className="ep-state-text is-neutral">Phase 1 Non-TEE Mode</span>
-            ) : attestation ? (
-              <span className="ep-state-text is-warn">Unverified</span>
-            ) : (
-              <span className="ep-state-text">Loading</span>
-            )}
-            {attEval.isLiveTdx && attEval.verificationUrl && (
-              <a
-                href={attEval.verificationUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="ep-action-btn ep-tdx-verify-link"
-                data-testid="tdx-trust-center-link"
-              >
-                <span>Verify full DCAP quote on Phala Trust Center ↗</span>
-              </a>
-            )}
-          </div>
+        <Pane />
+        <div className="zc-head">
+          <h2 className="poc-col-title">{attState.verified ? "Live Sealed Enclave" : "Solver Enclave Attestation"}</h2>
+          {attState.verified ? (
+            <span className="ep-state-text is-bright">Intel TDX · MRTD &amp; report_data bound</span>
+          ) : attState.checking ? (
+            <span className="ep-state-text">Checking...</span>
+          ) : attestation?.mode === "phase1-non-tee" ? (
+            <span className="ep-state-text is-neutral">Phase 1 Non-TEE Mode</span>
+          ) : attestation ? (
+            <span className="ep-state-text is-warn">Attestation Check Failed</span>
+          ) : (
+            <span className="ep-state-text">{props.attestationDown ? "No answer" : "Loading"}</span>
+          )}
         </div>
 
-        {attEval.isLiveTdx && attestation ? (
-          <div className="ep-tdx-body">
-            <div className="ep-tdx-grid">
-              <div className="ep-tdx-row">
-                <span className="ep-tdx-k">MRTD</span>
-                <div className="ep-tdx-v">
-                  <span className="ep-tdx-val num" title={attestation.measurementSha384 ?? undefined}>
+        <div className="zc-scroll">
+          {attEval.isLiveTdx && attestation ? (
+            <>
+              <dl className="zc-rows">
+                <div>
+                  <dt>MRTD</dt>
+                  <dd className="num" title={attestation.measurementSha384 ?? undefined}>
                     {attestation.measurementSha384 ? shortHex(attestation.measurementSha384, 14, 10) : "Unavailable"}
-                  </span>
-                  {attestation.measurementSha384 && (
-                    <button
-                      type="button"
-                      className={`ep-action-btn ${copiedKey === "tdx-mrtd" ? "is-copied" : ""}`}
-                      onClick={() => copyValue("tdx-mrtd", attestation.measurementSha384!, "MRTD")}
-                    >
-                      {copiedKey === "tdx-mrtd" ? <Check size={10} /> : <Copy size={10} />}
-                      <span>{copiedKey === "tdx-mrtd" ? "Copied" : "Copy"}</span>
-                    </button>
-                  )}
+                  </dd>
+                  {attestation.measurementSha384 && copyBtn("tdx-mrtd", attestation.measurementSha384, "MRTD")}
                 </div>
-              </div>
-
-              <div className="ep-tdx-row">
-                <span className="ep-tdx-k">Compose Hash</span>
-                <div className="ep-tdx-v">
-                  <span className="ep-tdx-val num" title={attestation.composeHash ?? undefined}>
+                <div>
+                  <dt>Compose Hash</dt>
+                  <dd className="num" title={attestation.composeHash ?? undefined}>
                     {attestation.composeHash ? shortHex(attestation.composeHash, 14, 10) : "Unavailable"}
-                  </span>
-                  {attestation.composeHash && (
-                    <button
-                      type="button"
-                      className={`ep-action-btn ${copiedKey === "tdx-compose" ? "is-copied" : ""}`}
-                      onClick={() => copyValue("tdx-compose", attestation.composeHash!, "Compose hash")}
-                    >
-                      {copiedKey === "tdx-compose" ? <Check size={10} /> : <Copy size={10} />}
-                      <span>{copiedKey === "tdx-compose" ? "Copied" : "Copy"}</span>
-                    </button>
-                  )}
+                  </dd>
+                  {attestation.composeHash && copyBtn("tdx-compose", attestation.composeHash, "Compose hash")}
                 </div>
-              </div>
-
-              <div className="ep-tdx-row">
-                <span className="ep-tdx-k">App ID</span>
-                <div className="ep-tdx-v">
-                  <span className="ep-tdx-val ep-tdx-appid num" title={attestation.appId ?? undefined}>
+                <div>
+                  <dt>App ID</dt>
+                  <dd className="num" title={attestation.appId ?? undefined}>
                     {attestation.appId ?? "Unavailable"}
-                  </span>
-                  {attestation.appId && (
-                    <button
-                      type="button"
-                      className={`ep-action-btn ${copiedKey === "tdx-appid" ? "is-copied" : ""}`}
-                      onClick={() => copyValue("tdx-appid", attestation.appId!, "App ID")}
-                    >
-                      {copiedKey === "tdx-appid" ? <Check size={10} /> : <Copy size={10} />}
-                      <span>{copiedKey === "tdx-appid" ? "Copied" : "Copy"}</span>
-                    </button>
-                  )}
+                  </dd>
+                  {attestation.appId && copyBtn("tdx-appid", attestation.appId, "App ID")}
                 </div>
-              </div>
-
-              <div className="ep-tdx-row">
-                <span className="ep-tdx-k">report_data Binding Check</span>
-                <div className="ep-tdx-v">
-                  <span className={`ep-tdx-val num ${attEval.check?.ok ? "is-bright" : "is-warn"}`}>
-                    {attEval.check?.ok
+                <div className="is-long">
+                  <dt>report_data Binding Check</dt>
+                  <dd className={attState.verified ? undefined : attState.checking ? undefined : "is-warn"}>
+                    {attState.verified
                       ? `Bound · pinned MRTD, compose hash, enclave app_cert, solverFarId + ${Object.keys(attestation.chainAddresses).length} chain floats`
-                      : `Failed · ${attEval.check?.reason ?? "Binding mismatch"}`}
-                  </span>
+                      : attState.checking
+                        ? "Checking hardware quote signatures against Intel root key..."
+                        : `Failed · ${attState.failedReason ?? "Binding mismatch"}`}
+                  </dd>
                 </div>
-              </div>
-
-              <div className="ep-tdx-row">
-                <span className="ep-tdx-k">Raw DCAP Quote</span>
-                <div className="ep-tdx-v">
-                  <span className="ep-tdx-val num">
+                <div>
+                  <dt>Raw DCAP Quote</dt>
+                  <dd className="num">
                     {attEval.rawQuoteBytes > 0 ? `${attEval.rawQuoteBytes.toLocaleString("en-US")} bytes` : "Unavailable"}
-                  </span>
-                  {attestation.rawQuoteHex && (
-                    <button
-                      type="button"
-                      className={`ep-action-btn ${copiedKey === "tdx-quote" ? "is-copied" : ""}`}
-                      onClick={() => copyValue("tdx-quote", attestation.rawQuoteHex!, "Raw DCAP quote hex")}
-                    >
-                      {copiedKey === "tdx-quote" ? <Check size={10} /> : <Copy size={10} />}
-                      <span>{copiedKey === "tdx-quote" ? "Copied" : "Copy Quote Hex"}</span>
-                    </button>
-                  )}
+                  </dd>
+                  {attestation.rawQuoteHex &&
+                    copyBtn("tdx-quote", attestation.rawQuoteHex, "Raw DCAP quote hex", "Copy Quote Hex")}
                 </div>
-              </div>
-            </div>
-
-            {attestation.disclosure && (
-              <div className="ep-tdx-foot">{attestation.disclosure}</div>
-            )}
-          </div>
-        ) : (
-          <div className="ep-tdx-fallback">
-            {attestation
-              ? attestation.disclosure?.trim() ||
-                "Solver did not return a pinned Intel TDX attestation report."
-              : "Fetching live hardware attestation report from solver."}
-          </div>
-        )}
-      </section>
-
-      {/* Balanced 2-Column Workspace */}
-      <div className="ep-two-col">
-        <section className="ep-pane">
-          <div className="ep-pane-head">
-            <span className="ep-pane-title">
-              <KeyRound size={15} strokeWidth={1.9} aria-hidden="true" />
-              <span>Client-Side Derivation</span>
-            </span>
-            <span className="ep-state-text is-neutral">Browser memory only</span>
-          </div>
-
-          <div className="ep-pane-body">
-            <p className="ep-body-copy">
-              Each order derives a deterministic child address locally from the session root. Private key material never leaves the client environment or touches solver infrastructure.
-            </p>
-
-            <div className="ep-key-table">
-              <div className="ep-key-row">
-                <div className="ep-key-left">
-                  <img src="/logos/near-intents.jpg" alt="" width={18} height={18} className="ep-logo-sq" />
-                  <div>
-                    <div className="ep-key-name">Private NEAR Account</div>
-                    <div className="ep-key-path num">intents.far · ed25519</div>
-                  </div>
-                </div>
-                <div className="ep-key-right">
-                  <span className="ep-key-addr num">
-                    {far.account.accountId.slice(0, 10)}…{far.account.accountId.slice(-6)}
-                  </span>
-                  <button
-                    type="button"
-                    className={`ep-action-btn ${copiedKey === "far" ? "is-copied" : ""}`}
-                    onClick={() => copyValue("far", far.account.accountId, "Private NEAR account")}
+              </dl>
+              <div className="zc-tdx-foot">
+                {attState.verified && attestation.disclosure && <p>{attestation.disclosure}</p>}
+                {attEval.verificationUrl && (
+                  <a
+                    href={attEval.verificationUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ep-link-inline"
+                    data-testid="tdx-trust-center-link"
                   >
-                    {copiedKey === "far" ? <Check size={10} /> : <Copy size={10} />}
-                    <span>{copiedKey === "far" ? "Copied" : "Copy"}</span>
-                  </button>
-                </div>
-              </div>
-
-              {sampleWallets.map((w) => {
-                const ch = CHAIN_META[w.chain];
-                const k = `${w.chain}-${w.index}`;
-                return (
-                  <div key={k} className="ep-key-row">
-                    <div className="ep-key-left">
-                      <img
-                        src={ch.icon}
-                        alt=""
-                        width={18}
-                        height={18}
-                        className={w.chain === "solana" ? "ep-sol-ring" : undefined}
-                      />
-                      <div>
-                        <div className="ep-key-name">
-                          {ch.label} Wallet #{w.index + 1}
-                        </div>
-                        <div className="ep-key-path num">{w.path}</div>
-                      </div>
-                    </div>
-                    <div className="ep-key-right">
-                      <span className="ep-key-addr num">
-                        {w.address.slice(0, 10)}…{w.address.slice(-6)}
-                      </span>
-                      <button
-                        type="button"
-                        className={`ep-action-btn ${copiedKey === k ? "is-copied" : ""}`}
-                        onClick={() => copyValue(k, w.address, `${ch.label} address`)}
-                      >
-                        {copiedKey === k ? <Check size={10} /> : <Copy size={10} />}
-                        <span>{copiedKey === k ? "Copied" : "Copy"}</span>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="ep-drawer-wrap">
-              <button
-                type="button"
-                className="ep-drawer-btn"
-                onClick={() => setShowRaw((v) => !v)}
-              >
-                <span>Inspect Last Locally Signed Intent Payload</span>
-                <span className="muted-xs num">{showRaw ? "Hide" : "Show"}</span>
-              </button>
-
-              {showRaw && (
-                <div className="ep-drawer-panel">
-                  <div className="ep-drawer-meta num">
-                    <span>verifying_contract: intents.far</span>
-                    <span>{props.lastSignedPayload ? "Verified locally" : "Awaiting trade"}</span>
-                  </div>
-                  <pre className="ep-code-plain num">
-                    {(() => {
-                      if (!props.lastSignedPayload) {
-                        return "Execute a fill in Trade or MVP to inspect the signed JSON intent created on the client.";
-                      }
-                      try {
-                        return JSON.stringify(JSON.parse(props.lastSignedPayload), null, 2);
-                      } catch {
-                        return props.lastSignedPayload;
-                      }
-                    })()}
-                  </pre>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-
-        <section className="ep-pane">
-          <div className="ep-pane-head">
-            <span className="ep-pane-title">
-              <Download size={15} strokeWidth={1.9} aria-hidden="true" />
-              <span>Sovereign Recovery Scanner</span>
-            </span>
-            <span className="ep-state-text">Direct public RPC</span>
-          </div>
-
-          <div className="ep-pane-body">
-            <p className="ep-body-copy">
-              Check derived wallet balances on Solana, Base, Robinhood, BNB, and NEAR.
-            </p>
-
-            {/* Per-chain recovery status */}
-            <div className="ep-chain-matrix" aria-label="Per-chain recovery status">
-              {CHAINS.map((c) => {
-                const ch = CHAIN_META[c];
-                const hits = hitsByChain(c);
-                const verified = scan !== null;
-                return (
-                  <div key={c} className={`ep-chain-cell ${verified ? "is-verified" : ""}`}>
-                    <div className="ep-chain-cell-l">
-                      <img
-                        src={ch.icon}
-                        alt=""
-                        width={18}
-                        height={18}
-                        className={c === "solana" ? "ep-sol-ring" : undefined}
-                      />
-                      <div>
-                        <div className="ep-chain-cell-name">{ch.label}</div>
-                        <div className="ep-chain-cell-sub num">
-                          {verified ? `${hits} active balance${hits === 1 ? "" : "s"}` : "Direct RPC ready"}
-                        </div>
-                      </div>
-                    </div>
-                    <span className={`ep-state-text ${verified ? "is-bright" : ""}`}>
-                      {verified ? "Verified" : "Ready"}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-
-            <button
-              type="button"
-              className="ep-scan-cta"
-              disabled={scanning}
-              onClick={runSovereignExitScan}
-            >
-              <ShieldCheck size={16} strokeWidth={2.1} aria-hidden="true" />
-              <span>{scanning ? "Scanning 5 chains..." : "Scan wallets across 5 chains"}</span>
-            </button>
-
-            {scanError && <div className="err-banner">{scanError}</div>}
-
-            {scan && (
-              <div className="ep-scan-box">
-                <div className="ep-scan-summary num">
-                  <span>Scanned {scan.allDerivedCount} derived addresses</span>
-                  <strong className="paper-text">{scan.nonZeroWallets.length} active found</strong>
-                </div>
-                {scan.nonZeroWallets.length === 0 ? (
-                  <div className="muted-xs" style={{ marginTop: 8 }}>
-                    All scanned wallets are swept clean with zero stranded native balances.
-                  </div>
-                ) : (
-                  <div className="ep-kv-list" style={{ marginTop: 10 }}>
-                    {scan.nonZeroWallets.map((hit) => (
-                      <div key={`${hit.chain}-${hit.index}`} className="ep-kv-row num">
-                        <span className="ep-kv-left">
-                          <img src={CHAIN_META[hit.chain].icon} alt="" width={14} height={14} />
-                          <span>
-                            W#{hit.index + 1} · {hit.address.slice(0, 10)}…
-                          </span>
-                        </span>
-                        <span className="ep-kv-val">
-                          {hit.nativeBalanceRaw} {hit.nativeSymbol}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
+                    Verify full DCAP quote on Phala Trust Center ↗
+                  </a>
                 )}
               </div>
-            )}
+            </>
+          ) : (
+            <p className="zc-note">
+              {attestation
+                ? (attState.verified ? attestation.disclosure?.trim() : null) ||
+                  "Solver did not return a verified Intel TDX attestation report."
+                : props.attestationDown
+                  ? "The solver did not answer. Its report cannot be checked right now."
+                  : "Fetching live hardware attestation report from solver."}
+            </p>
+          )}
+        </div>
+      </section>
 
-            <div className="ep-exit-notes">
-              <div className="ep-exit-note">
-                <Check size={13} className="ep-ico-mono" strokeWidth={2.2} aria-hidden="true" />
-                <span>Wallets use BIP-44 and SLIP-0010 derivation across all 5 chains.</span>
-              </div>
-              <div className="ep-exit-note">
-                <Check size={13} className="ep-ico-mono" strokeWidth={2.2} aria-hidden="true" />
-                <span>Zero timelocks, server whitelists, or operator co-signatures required to recover funds.</span>
-              </div>
-            </div>
-          </div>
-        </section>
-      </div>
+      {/* the addresses, made here */}
+      <section className="zc-keys glass" aria-label="Client-side derivation">
+        <Pane />
+        <div className="zc-head">
+          <h2 className="poc-col-title">Client-Side Derivation</h2>
+        </div>
+        <div className="zc-scroll">
+          <ul className="zc-list">
+            <li>
+              <img src="/logos/near-intents.jpg" alt="" width={26} height={26} className="ep-logo-round" />
+              <span className="zc-name">
+                Private NEAR Account
+                <small className="num">intents.far · ed25519</small>
+              </span>
+              <span className="zc-addr num">
+                {far.account.accountId.slice(0, 6)}…{far.account.accountId.slice(-4)}
+              </span>
+              {copyBtn("far", far.account.accountId, "Private NEAR account")}
+            </li>
+            {sampleWallets.map((w) => {
+              const ch = CHAIN_META[w.chain];
+              const k = `${w.chain}-${w.index}`;
+              return (
+                <li key={k}>
+                  <img
+                    src={ch.icon}
+                    alt=""
+                    width={26}
+                    height={26}
+                    className={w.chain === "solana" ? "ep-sol-ring" : undefined}
+                  />
+                  <span className="zc-name">
+                    {ch.label} Wallet {w.index + 1}
+                    <small className="num">{w.path}</small>
+                  </span>
+                  <span className="zc-addr num">
+                    {w.address.slice(0, 6)}…{w.address.slice(-4)}
+                  </span>
+                  {copyBtn(k, w.address, `${ch.label} address`)}
+                </li>
+              );
+            })}
+          </ul>
+
+          <button
+            type="button"
+            className="zc-drawer-btn"
+            aria-expanded={showRaw}
+            onClick={() => setShowRaw((v) => !v)}
+          >
+            <span>Last signed payment</span>
+            <ChevronDown size={15} strokeWidth={2} aria-hidden="true" />
+          </button>
+          {showRaw && (
+            <pre className="zc-raw num">
+              {(() => {
+                if (!props.lastSignedPayload) return "Make a trade to see the payment this browser signed.";
+                try {
+                  return JSON.stringify(JSON.parse(props.lastSignedPayload), null, 2);
+                } catch {
+                  return props.lastSignedPayload;
+                }
+              })()}
+            </pre>
+          )}
+        </div>
+      </section>
+
+      {/* finding them again */}
+      <section className="zc-find glass" aria-label="Sovereign recovery scanner">
+        <Pane />
+        <div className="zc-head">
+          <h2 className="poc-col-title">Sovereign Recovery Scanner</h2>
+        </div>
+        <div className="zc-scroll">
+          <ul className="zc-list" aria-label="Per-chain recovery status">
+            {CHAINS.map((c) => {
+              const ch = CHAIN_META[c];
+              const found = scan ? scan.nonZeroWallets.filter((w) => w.chain === c) : [];
+              return (
+                <li key={c}>
+                  <img
+                    src={ch.icon}
+                    alt=""
+                    width={26}
+                    height={26}
+                    className={c === "solana" ? "ep-sol-ring" : undefined}
+                  />
+                  <span className="zc-name">
+                    {ch.label}
+                    {found.map((hit) => (
+                      <small key={hit.index} className="num">
+                        Wallet {hit.index + 1} · {hit.nativeBalanceRaw} {hit.nativeSymbol}
+                      </small>
+                    ))}
+                  </span>
+                  <span className={`zc-found ${found.length > 0 ? "is-found" : ""}`} data-busy={scanning}>
+                    {scanning
+                      ? "Scanning"
+                      : scan === null
+                        ? "Not scanned"
+                        : unread.has(c)
+                          ? "No answer"
+                          : found.length === 0
+                            ? "Empty"
+                            : `${found.length} with a balance`}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+        <div className="zc-scan">
+          <p className={scanError ? "zc-note is-warn" : "zc-note"} role={scanError ? "alert" : undefined}>
+            {scanError ??
+              (scan
+                ? `Checked ${scan.allDerivedCount} addresses. ${scan.nonZeroWallets.length} hold a native balance.`
+                : "Reads every wallet your key made, through the solver.")}
+          </p>
+          <button type="button" className="ep-scan-cta" disabled={scanning} onClick={runSovereignExitScan}>
+            {scanning ? "Scanning 5 chains..." : "Scan wallets across 5 chains"}
+          </button>
+        </div>
+      </section>
     </div>
   );
 }

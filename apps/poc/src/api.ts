@@ -24,13 +24,50 @@ import {
   getMaxSafeQuoteOverheadUsd,
 } from "./lib/buyLimits.js";
 import { resolveLaunchpad, type Launchpad } from "./lib/launchpad.js";
-import { formatUserError } from "./lib/formatError.js";
+import { formatUserError, markPostSendError } from "./lib/formatError.js";
+import { createBackoffTracker } from "./lib/rateLimit.js";
+
+const upstreamBackoff = createBackoffTracker();
+let lastGoodCatalogCache: CatalogToken[] = [];
+
+export function resetApiBackoffForTests(): void {
+  upstreamBackoff.clear();
+  lastGoodCatalogCache = [];
+}
+
+function isJsonContentType(res: Response): boolean {
+  const ct = res.headers.get("content-type") ?? "";
+  return ct.toLowerCase().includes("application/json");
+}
+
+function optNum(v: unknown): number | undefined {
+  if (v === null || v === undefined || v === "") return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function normalizeUnknownZeroChange(token: CatalogToken): CatalogToken {
+  const ch24 = optNum(token.change24hPct);
+  const ch5m = optNum(token.change5mPct);
+  return {
+    ...token,
+    change24hPct: ch24 === 0 ? undefined : ch24,
+    change5mPct: ch5m === 0 ? undefined : ch5m,
+  };
+}
 
 export const DEFAULT_SOLVER_URL = "https://solver.unrealized.trade";
+export const PINNED_TDX_APP_ID = "61efc8efa1af05aded750b9ad0f7ca27e4601a3d";
 export const PINNED_TDX_MRTD =
   "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70";
 export const PINNED_TDX_COMPOSE_HASH =
   "9fb65415dc37549420747b4e7b3a58c381f5323f4e75262913e05849a8edca8a";
+export const PINNED_TDX_RTMR0 =
+  "68102e7b524af310f7b7d426ce75481e36c40f5d513a9009c046e9d37e31551f0134d954b496a3357fd61d03f07ffe96";
+export const PINNED_TDX_RTMR1 =
+  "21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a";
+export const PINNED_TDX_RTMR2 =
+  "d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6";
 export const PINNED_TDX_RTMR3 =
   "90dd76618ae36fead213fb8aa6547ce36bbb615642cb0db36c19ce944839c1af5fcb8c10ad73f0736ad8c6cd5aa71e45";
 export const SOLVER_URL = (import.meta.env.VITE_SOLVER_URL as string | undefined) ?? DEFAULT_SOLVER_URL;
@@ -422,19 +459,28 @@ export async function fetchCandles(
       }
     }
     if (isLiveBrowserEnv()) {
+      const key = "/api/candles";
+      if (upstreamBackoff.isBlocked(key)) return [];
       try {
         const edgeRes = await fetch(
           `/api/candles?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}&tf=${encodeURIComponent(tf)}`,
           { signal },
         );
-        if (edgeRes.ok) {
+        if (edgeRes.status === 429) {
+          upstreamBackoff.record429(key, edgeRes.headers.get("retry-after"));
+          return [];
+        }
+        if (edgeRes.ok && isJsonContentType(edgeRes)) {
+          upstreamBackoff.recordSuccess(key);
           const bars = normalizeCandles(await edgeRes.json());
           if (bars.length > 0) return bars;
         }
       } catch {
-        // Fall through to browser direct fallback
+        // Stay quiet in browser mode; never hammer GeckoTerminal directly from visitors' IPs.
       }
+      return [];
     }
+    if (upstreamBackoff.isBlocked("geckoterminal")) return [];
     return await fetchDirectFallbackCandles(chain, address, tf, signal);
   } catch {
     return [];
@@ -850,31 +896,39 @@ export async function fetchTokenInsights(
     // Fall through to direct fallback
   }
   if ((!result || result.recentTrades.length === 0) && isLiveBrowserEnv() && !signal?.aborted) {
-    try {
-      const edgeRes = await fetch(
-        `/api/insights?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}`,
-        { signal },
-      );
-      if (edgeRes.ok) {
-        const edgeInsights = normalizeTokenInsights(await edgeRes.json());
-        if (edgeInsights) {
-          if (!result) result = edgeInsights;
-          else if (edgeInsights.recentTrades.length > 0) {
-            result = { ...result, recentTrades: edgeInsights.recentTrades };
+    const key = "/api/insights";
+    if (!upstreamBackoff.isBlocked(key)) {
+      try {
+        const edgeRes = await fetch(
+          `/api/insights?chain=${encodeURIComponent(chain)}&address=${encodeURIComponent(address)}`,
+          { signal },
+        );
+        if (edgeRes.status === 429) {
+          upstreamBackoff.record429(key, edgeRes.headers.get("retry-after"));
+        } else if (edgeRes.ok && isJsonContentType(edgeRes)) {
+          upstreamBackoff.recordSuccess(key);
+          const edgeInsights = normalizeTokenInsights(await edgeRes.json());
+          if (edgeInsights) {
+            if (!result) result = edgeInsights;
+            else if (edgeInsights.recentTrades.length > 0) {
+              result = { ...result, recentTrades: edgeInsights.recentTrades };
+            }
           }
         }
+      } catch {
+        // Stay quiet in browser mode; never hammer GeckoTerminal or DexScreener directly from visitors' IPs.
       }
-    } catch {
-      // Fall through to browser direct fallback
     }
   }
-  if (!result && !signal?.aborted) {
-    result = await fetchDirectFallbackInsights(chain, address, signal);
-  }
-  if (result && result.recentTrades.length === 0 && !signal?.aborted) {
-    const liveTrades = await fetchDirectFallbackTrades(chain, address, signal);
-    if (liveTrades.length > 0) {
-      return { ...result, recentTrades: liveTrades };
+  if (!isLiveBrowserEnv()) {
+    if (!result && !signal?.aborted) {
+      result = await fetchDirectFallbackInsights(chain, address, signal);
+    }
+    if (result && result.recentTrades.length === 0 && !signal?.aborted) {
+      const liveTrades = await fetchDirectFallbackTrades(chain, address, signal);
+      if (liveTrades.length > 0) {
+        return { ...result, recentTrades: liveTrades };
+      }
     }
   }
   return result;
@@ -1086,10 +1140,6 @@ function fourMemeIcon(address: string) {
 
 const TARGET_PER_CHAIN = 20;
 const BALANCED_CHAIN_ORDER: readonly ChainId[] = ["solana", "base", "robinhood", "bnb", "near"];
-const BROWSER_STABLE_EXCLUSIONS = new Set([
-  "WBNB", "BNB", "USDT", "USDC", "USDC.E", "USDBC", "BUSD", "USD1", "FDUSD", "USDG", "DAI",
-  "WETH", "ETH", "CBETH", "CBBTC", "BTCB", "WBTC", "SOL", "WSOL", "NEAR", "WNEAR",
-]);
 
 function balanceChainsEqually(tokens: readonly CatalogToken[], perChain = TARGET_PER_CHAIN): CatalogToken[] {
   const buckets: Record<ChainId, Map<string, CatalogToken>> = {
@@ -1120,180 +1170,60 @@ function balanceChainsEqually(tokens: readonly CatalogToken[], perChain = TARGET
   return out;
 }
 
-async function fetchBrowserNearTokens(): Promise<CatalogToken[]> {
-  try {
-    const r = await fetch("https://api.unrealized.trade/v1/trending", {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(4_500),
-    });
-    if (!r.ok) return [];
-    const j = (await r.json()) as { upsert?: Array<Record<string, unknown>> };
-    const out: CatalogToken[] = [];
-    for (const raw of j.upsert ?? []) {
-      const address = typeof raw.id === "string" ? raw.id.trim().toLowerCase() : "";
-      const symbol = typeof raw.symbol === "string" ? raw.symbol.trim() : "";
-      if (!address || !symbol || BROWSER_STABLE_EXCLUSIONS.has(symbol.toUpperCase())) continue;
-      const priceUsd = Number(raw.priceUsd ?? 0);
-      const liquidityUsd = Number(raw.liquidityUsd ?? 0);
-      if (!Number.isFinite(priceUsd) || priceUsd <= 0 || !Number.isFinite(liquidityUsd) || liquidityUsd < 500) continue;
-      const stage = typeof raw.stage === "string" ? raw.stage : "";
-      const progressBps = typeof raw.progressBps === "number" ? raw.progressBps : null;
-      const bondingProgressPct = stage === "curve" && progressBps !== null && progressBps < 10_000 ? progressBps / 100 : undefined;
-      out.push({
-        chain: "near",
-        address,
-        symbol,
-        name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : symbol,
-        decimals: typeof raw.decimals === "number" ? raw.decimals : 18,
-        priceUsd,
-        liquidityUsd,
-        vol24hUsd: Number(raw.vol24hUsd ?? 0),
-        mcapUsd: Number(raw.mcapUsd ?? 0),
-        change5mPct: Number(raw.change5mPct ?? 0),
-        change24hPct: Number(raw.change24hPct ?? 0),
-        icon: cleanTokenIcon(raw.icon),
-        venue: "Rhea",
-        bondingProgressPct,
-      });
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-async function fetchBrowserGeckoChain(chain: ChainId, pages: readonly string[]): Promise<CatalogToken[]> {
-  const net = GECKO_CHAIN_NET[chain];
-  const jsons = await Promise.all(
-    pages.map((p) =>
-      fetch(`https://api.geckoterminal.com/api/v2/networks/${net}/${p}`, {
-        headers: { accept: "application/json" },
-        signal: AbortSignal.timeout(4_500),
-      })
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-    ),
-  );
-  const out: CatalogToken[] = [];
-  const seen = new Set<string>();
-  for (const j of jsons) {
-    if (!j || typeof j !== "object") continue;
-    const rec = j as {
-      data?: Array<{
-        attributes?: {
-          base_token_price_usd?: string;
-          reserve_in_usd?: string;
-          fdv_usd?: string;
-          market_cap_usd?: string | null;
-          volume_usd?: { h24?: string };
-          price_change_percentage?: { m5?: string; h24?: string };
-        };
-        relationships?: { base_token?: { data?: { id?: string } }; dex?: { data?: { id?: string } } };
-      }>;
-      included?: Array<{
-        id?: string;
-        type?: string;
-        attributes?: { address?: string; name?: string; symbol?: string; decimals?: number; image_url?: string | null };
-      }>;
-    };
-    const tokMap = new Map<string, { address: string; symbol: string; name: string; decimals: number; icon?: string }>();
-    for (const inc of rec.included ?? []) {
-      if (inc.type !== "token" || !inc.id || !inc.attributes?.address) continue;
-      const rawAddr = inc.attributes.address.trim();
-      const addr = chain === "solana" ? rawAddr : rawAddr.toLowerCase();
-      tokMap.set(inc.id, {
-        address: addr,
-        symbol: inc.attributes.symbol?.trim() || "TOKEN",
-        name: inc.attributes.name?.trim() || inc.attributes.symbol?.trim() || "Token",
-        decimals: typeof inc.attributes.decimals === "number" ? inc.attributes.decimals : (chain === "solana" ? 6 : 18),
-        icon: cleanTokenIcon(inc.attributes.image_url),
-      });
-    }
-    for (const pool of rec.data ?? []) {
-      const baseId = pool.relationships?.base_token?.data?.id;
-      if (!baseId) continue;
-      const tok = tokMap.get(baseId);
-      if (!tok || !tok.icon || seen.has(tok.address)) continue;
-      if (BROWSER_STABLE_EXCLUSIONS.has(tok.symbol.toUpperCase())) continue;
-      const priceUsd = Number(pool.attributes?.base_token_price_usd ?? 0);
-      const liquidityUsd = Number(pool.attributes?.reserve_in_usd ?? 0);
-      if (!Number.isFinite(priceUsd) || priceUsd <= 0 || !Number.isFinite(liquidityUsd) || liquidityUsd < 1_000) continue;
-      const dexId = (pool.relationships?.dex?.data?.id ?? "").toLowerCase();
-      const venue =
-        chain === "bnb" ? (dexId.includes("four") ? "Four.meme" : "PancakeSwap")
-        : chain === "solana" ? (dexId.includes("pump") ? "pump.fun · Jupiter" : "Jupiter")
-        : chain === "base" ? (dexId.includes("uniswap") ? "Uniswap v3" : "Aerodrome")
-        : chain === "robinhood" ? (dexId.includes("uniswap") ? "Uniswap v3" : "Uniswap")
-        : "Rhea";
-      seen.add(tok.address);
-      out.push({
-        chain,
-        address: tok.address,
-        symbol: tok.symbol,
-        name: tok.name,
-        decimals: tok.decimals,
-        priceUsd,
-        liquidityUsd,
-        vol24hUsd: Number(pool.attributes?.volume_usd?.h24 ?? 0),
-        mcapUsd: Number(pool.attributes?.market_cap_usd ?? pool.attributes?.fdv_usd ?? 0),
-        change5mPct: Number(pool.attributes?.price_change_percentage?.m5 ?? 0),
-        change24hPct: Number(pool.attributes?.price_change_percentage?.h24 ?? 0),
-        icon: tok.icon,
-        venue,
-      });
-    }
-  }
-  return out;
-}
-
 export async function fetchCatalog(): Promise<CatalogToken[]> {
-  const isLiveBrowser =
-    typeof window !== "undefined" &&
-    /^https?:$/i.test(window.location?.protocol ?? "") &&
-    !window.location.hostname.endsWith(".local");
+  const isLiveBrowser = isLiveBrowserEnv();
 
   let rawTokens: CatalogToken[] = [];
+  let loadedFromEdge = false;
   if (isLiveBrowser) {
-    try {
-      const er = await fetch("/api/catalog", { headers: { accept: "application/json" } });
-      if (er.ok) {
-        const ej = (await er.json()) as { tokens?: CatalogToken[] };
-        if (Array.isArray(ej.tokens) && ej.tokens.length > 0) {
-          rawTokens = ej.tokens;
+    const edgeKey = "/api/catalog";
+    if (!upstreamBackoff.isBlocked(edgeKey)) {
+      try {
+        const er = await fetch("/api/catalog", { headers: { accept: "application/json" } });
+        if (er.status === 429) {
+          upstreamBackoff.record429(edgeKey, er.headers.get("retry-after"));
+          if (lastGoodCatalogCache.length > 0) return lastGoodCatalogCache;
+        } else if (er.ok && isJsonContentType(er)) {
+          upstreamBackoff.recordSuccess(edgeKey);
+          const ej = (await er.json()) as { tokens?: CatalogToken[] };
+          if (Array.isArray(ej.tokens) && ej.tokens.length > 0) {
+            rawTokens = ej.tokens;
+            loadedFromEdge = true;
+          }
         }
+      } catch {
+        // Fall through to solver /v1/tokens; never hammer GeckoTerminal/Four.meme directly from browser.
       }
-    } catch {
-      // Fall through to solver /v1/tokens
+    } else if (lastGoodCatalogCache.length > 0) {
+      return lastGoodCatalogCache;
     }
   }
 
   if (rawTokens.length === 0) {
-    const r = await fetch(`${SOLVER_URL}/v1/tokens`);
+    const solverKey = `${SOLVER_URL}/v1/tokens`;
+    if (upstreamBackoff.isBlocked(solverKey)) return lastGoodCatalogCache;
+    const r = await fetch(solverKey);
+    if (r.status === 429) {
+      upstreamBackoff.record429(solverKey, r.headers.get("retry-after"));
+      return lastGoodCatalogCache;
+    }
+    if (!r.ok) {
+      if (lastGoodCatalogCache.length > 0) return lastGoodCatalogCache;
+      throw new Error(`Catalog HTTP ${r.status}`);
+    }
+    upstreamBackoff.recordSuccess(solverKey);
     const j = (await r.json()) as { tokens: CatalogToken[] };
-    rawTokens = j.tokens ?? [];
+    rawTokens = (j.tokens ?? []).map(normalizeUnknownZeroChange);
   }
 
   if (isLiveBrowser) {
-    const counts: Record<ChainId, number> = { solana: 0, base: 0, robinhood: 0, bnb: 0, near: 0 };
-    for (const t of rawTokens) if (t.chain in counts) counts[t.chain]++;
-    const jobs: Promise<CatalogToken[]>[] = [];
-    if (counts.near < TARGET_PER_CHAIN) jobs.push(fetchBrowserNearTokens());
-    if (counts.solana < TARGET_PER_CHAIN) jobs.push(fetchBrowserGeckoChain("solana", ["trending_pools?include=base_token&page=1", "pools?include=base_token&sort=h24_volume_usd_desc&page=1"]));
-    if (counts.base < TARGET_PER_CHAIN) jobs.push(fetchBrowserGeckoChain("base", ["trending_pools?include=base_token&page=1", "pools?include=base_token&sort=h24_volume_usd_desc&page=1"]));
-    if (counts.bnb < TARGET_PER_CHAIN) jobs.push(fetchBrowserGeckoChain("bnb", ["trending_pools?include=base_token&page=1", "pools?include=base_token&sort=h24_volume_usd_desc&page=1"]));
-    if (counts.robinhood < TARGET_PER_CHAIN) jobs.push(fetchBrowserGeckoChain("robinhood", ["pools?include=base_token&page=1", "pools?include=base_token&page=2"]));
-    if (jobs.length > 0) {
-      const extras = (await Promise.all(jobs)).flat();
-      rawTokens = balanceChainsEqually([...rawTokens, ...extras], TARGET_PER_CHAIN);
-    } else {
-      rawTokens = balanceChainsEqually(rawTokens, TARGET_PER_CHAIN);
-    }
+    rawTokens = balanceChainsEqually(rawTokens, TARGET_PER_CHAIN);
   }
 
   for (const [key, entry] of fourMemeIcons) {
     if (entry.expires <= Date.now()) fourMemeIcons.delete(key);
   }
-  return Promise.all(rawTokens.map(async (token) => {
+  const result = await Promise.all(rawTokens.map(async (token) => {
     const address = token.chain === "solana" ? token.address : token.address.toLowerCase();
     const key = `${token.chain}:${address}`;
     const originLaunchpad = catalogOrigins.get(key) ?? resolveLaunchpad(token).originLaunchpad;
@@ -1302,11 +1232,16 @@ export async function fetchCatalog(): Promise<CatalogToken[]> {
       catalogOrigins.set(key, originLaunchpad);
     }
     let icon = cleanTokenIcon(token.icon);
-    if (!icon && token.chain === "bnb" && originLaunchpad === "fourmeme") {
+    // Live browser relies on /api/catalog server-side icon enrichment; direct four.meme lookup runs only in non-browser tests.
+    if (!isLiveBrowser && !icon && token.chain === "bnb" && originLaunchpad === "fourmeme") {
       icon = await fourMemeIcon(token.address);
     }
     return { ...token, icon, originLaunchpad: originLaunchpad ?? undefined };
   }));
+  if (result.length > 0 && (loadedFromEdge || lastGoodCatalogCache.length === 0)) {
+    lastGoodCatalogCache = result;
+  }
+  return result;
 }
 
 const DEXSCREENER_TOKENS_URL = "https://api.dexscreener.com/latest/dex/tokens";
@@ -1377,6 +1312,42 @@ export async function fetchOffCatalogSpotPrices(
 
   if (requested.size === 0 || uniqueAddresses.length === 0) return {};
 
+  // Live browsers proxy off-catalog price lookups through /api/prices with edge caching & 429 backoff.
+  if (isLiveBrowserEnv()) {
+    const key = "/api/prices";
+    if (upstreamBackoff.isBlocked(key)) return {};
+    const out: Record<string, number> = {};
+    const reqList = Array.from(requested.values());
+    for (let i = 0; i < reqList.length; i += DEXSCREENER_CHUNK_SIZE) {
+      if (signal?.aborted || upstreamBackoff.isBlocked(key)) break;
+      const chunk = reqList.slice(i, i + DEXSCREENER_CHUNK_SIZE);
+      const targets = chunk.map((item) => `${item.chain}:${item.address}`).join(",");
+      const timed = createTimedFetchSignal(signal, DEXSCREENER_TIMEOUT_MS);
+      try {
+        const r = await fetch(`/api/prices?targets=${encodeURIComponent(targets)}`, { signal: timed.signal });
+        if (r.status === 429) {
+          upstreamBackoff.record429(key, r.headers.get("retry-after"));
+          break;
+        }
+        if (!r.ok || !isJsonContentType(r)) continue;
+        upstreamBackoff.recordSuccess(key);
+        const raw = (await r.json()) as { prices?: Record<string, unknown> };
+        for (const [k, v] of Object.entries(raw?.prices ?? {})) {
+          const n = Number(v);
+          if (Number.isFinite(n) && n > 0) out[k] = n;
+        }
+      } catch {
+        // Stay quiet in browser mode; never hammer DexScreener directly.
+      } finally {
+        timed.cleanup();
+      }
+    }
+    return out;
+  }
+
+  // Non-browser / unit-test path: query DexScreener directly with 429 backoff.
+  if (upstreamBackoff.isBlocked("dexscreener")) return {};
+
   // Index requested tokens by `${dexChainId}:${addressLower}` for O(1) lookup per pair
   const byChainAndAddrLower = new Map<
     string,
@@ -1392,13 +1363,18 @@ export async function fetchOffCatalogSpotPrices(
   const best = new Map<string, { readonly priceUsd: number; readonly liquidityUsd: number; readonly volume24h: number }>();
 
   for (let i = 0; i < uniqueAddresses.length; i += DEXSCREENER_CHUNK_SIZE) {
-    if (signal?.aborted) break;
+    if (signal?.aborted || upstreamBackoff.isBlocked("dexscreener")) break;
     const chunk = uniqueAddresses.slice(i, i + DEXSCREENER_CHUNK_SIZE);
     const url = `${DEXSCREENER_TOKENS_URL}/${chunk.map((a) => encodeURIComponent(a)).join(",")}`;
     const timed = createTimedFetchSignal(signal, DEXSCREENER_TIMEOUT_MS);
     try {
       const r = await fetch(url, { signal: timed.signal });
+      if (r.status === 429) {
+        upstreamBackoff.record429("dexscreener", r.headers.get("retry-after"));
+        break;
+      }
       if (!r.ok) continue;
+      upstreamBackoff.recordSuccess("dexscreener");
       const raw: unknown = await r.json();
       const pairs =
         raw && typeof raw === "object" && Array.isArray((raw as { pairs?: unknown }).pairs)
@@ -1478,6 +1454,11 @@ export interface EvaluatedAttestation {
   readonly verificationUrl: string | null;
 }
 
+/**
+ * Checks pinned solver attestation metadata (MRTD, composeHash, RTMR3, Trust Center URL).
+ * Metadata alone is NOT sufficient for "Verified" or "Live Sealed Enclave" badges; callers MUST
+ * also require cryptographic quote verification via `inspect()` in `src/proof/report.ts`.
+ */
 export function evaluateLiveAttestation(
   attestation: AttestationReport | null | undefined,
 ): EvaluatedAttestation {
@@ -1661,13 +1642,18 @@ export async function executePrivateBuy(params: {
   cb.onTraceUpdate([...steps], payloadToSign);
 
   cb.onWalletAttempted?.(walletIndex);
-  const fill = await client.fill({
-    quoteId: quote.quoteId,
-    recipientW: w.address,
-    signedPaymentIntent: signed,
-    depositAddress: depAddress,
-    userFarId: far.account.accountId,
-  });
+  let fill: SolverFillResponse;
+  try {
+    fill = await client.fill({
+      quoteId: quote.quoteId,
+      recipientW: w.address,
+      signedPaymentIntent: signed,
+      depositAddress: depAddress,
+      userFarId: far.account.accountId,
+    });
+  } catch (err) {
+    throw markPostSendError(err, "buy");
+  }
   const mergedSteps = [...steps, ...fill.traceSteps];
   cb.onTraceUpdate(mergedSteps, payloadToSign);
 
@@ -1962,13 +1948,18 @@ export async function executePrivateSell(params: {
   });
   cb.onTraceUpdate([...steps]);
 
-  const fill = await client.submitSell({
-    quoteId: prep.quoteId,
-    chain: position.chain,
-    userFarId: far.account.accountId,
-    walletAddressW: w.address,
-    signedPayload,
-  });
+  let fill: SolverFillResponse;
+  try {
+    fill = await client.submitSell({
+      quoteId: prep.quoteId,
+      chain: position.chain,
+      userFarId: far.account.accountId,
+      walletAddressW: w.address,
+      signedPayload,
+    });
+  } catch (err) {
+    throw markPostSendError(err, "sell");
+  }
   cb.onTraceUpdate([...steps, ...fill.traceSteps]);
   return fill;
 }

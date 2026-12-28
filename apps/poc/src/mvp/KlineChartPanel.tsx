@@ -73,7 +73,7 @@ const INDICATOR_DEFS: readonly IndicatorDef[] = [
   { id: "MA", label: "MA", sub: "20", pane: "main", calcParams: [20], colors: ["#60a5fa"] },
   { id: "EMA", label: "EMA", sub: "20", pane: "main", calcParams: [20], colors: ["#fbbf24"] },
   { id: "BOLL", label: "BOLL", sub: "20, 2", pane: "main", calcParams: [20, 2], colors: ["#e4e4e7", "#a1a1aa", "#e4e4e7"] },
-  { id: "VOL", label: "Volume", sub: "Pane", pane: "sub", calcParams: [], colors: ["#50e397", "#f16a6a"] },
+  { id: "VOL", label: "Volume", sub: "Pane", pane: "sub", calcParams: [], colors: ["#50e397", "#ff5d4d"] },
   { id: "RSI", label: "RSI", sub: "14", pane: "sub", calcParams: [14], colors: ["#60a5fa"] },
   { id: "MACD", label: "MACD", sub: "12, 26, 9", pane: "sub", calcParams: [12, 26, 9], colors: ["#60a5fa", "#fbbf24"] },
 ];
@@ -135,33 +135,33 @@ function pricePrecisionFor(samplePrice: number, mcMode: boolean): number {
   return 8;
 }
 
-const MONO = "'Chivo Mono', ui-monospace, monospace";
+const FIGURES = "'UNRLZD Figures', 'Schibsted Grotesk', sans-serif";
 
 function buildChartStyles(): DeepPartial<Styles> {
-  const tick = { color: "#6e6e6e", size: 11, family: MONO, weight: "normal" };
+  const tick = { color: "#a2a2a6", size: 11, family: FIGURES, weight: "normal" };
   const crossBox = {
     backgroundColor: "#2a2a2a",
     borderColor: "#383838",
     color: "#f4f4f2",
-    family: MONO,
+    family: FIGURES,
     size: 11,
   };
   return {
     grid: {
       show: true,
-      horizontal: { show: true, color: "#141414", size: 1, style: "solid" },
+      horizontal: { show: true, color: "rgba(244, 244, 242, 0.05)", size: 1, style: "solid" },
       vertical: { show: false },
     },
     candle: {
       bar: {
         upColor: "#50e397",
-        downColor: "#f16a6a",
+        downColor: "#ff5d4d",
         noChangeColor: "#a3a3a3",
         upBorderColor: "#50e397",
-        downBorderColor: "#f16a6a",
+        downBorderColor: "#ff5d4d",
         noChangeBorderColor: "#a3a3a3",
         upWickColor: "#50e397",
-        downWickColor: "#f16a6a",
+        downWickColor: "#ff5d4d",
         noChangeWickColor: "#a3a3a3",
       },
       priceMark: {
@@ -170,14 +170,14 @@ function buildChartStyles(): DeepPartial<Styles> {
         last: {
           show: true,
           upColor: "#50e397",
-          downColor: "#f16a6a",
+          downColor: "#ff5d4d",
           noChangeColor: "#a3a3a3",
           line: { show: true, style: "dashed", dashedValue: [2, 3], size: 1 },
           text: {
             show: true,
             color: "#0a0a0a",
             size: 11,
-            family: MONO,
+            family: FIGURES,
             weight: 600,
             borderRadius: 5,
             paddingLeft: 6,
@@ -190,7 +190,7 @@ function buildChartStyles(): DeepPartial<Styles> {
       tooltip: { showRule: "none" },
     },
     indicator: {
-      lines: ["#60a5fa", "#fbbf24", "#e4e4e7", "#50e397", "#f16a6a"].map((color) => ({
+      lines: ["#60a5fa", "#fbbf24", "#e4e4e7", "#50e397", "#ff5d4d"].map((color) => ({
         style: "solid" as const,
         smooth: false,
         size: 1.5,
@@ -212,7 +212,7 @@ function buildChartStyles(): DeepPartial<Styles> {
       tickLine: { show: false },
       tickText: { ...tick, marginStart: 8 },
     },
-    separator: { size: 1, color: "#1f1f1f" },
+    separator: { size: 1, color: "rgba(244, 244, 242, 0.06)" },
     crosshair: {
       horizontal: { line: { color: "#4a4a4a", style: "dashed", dashedValue: [3, 3] }, text: crossBox },
       vertical: { line: { color: "#4a4a4a", style: "dashed", dashedValue: [3, 3] }, text: crossBox },
@@ -836,7 +836,7 @@ export function KlineChartPanel(props: {
                 bars: [
                   {
                     upColor: "rgba(80,227,151,0.48)",
-                    downColor: "rgba(241,106,106,0.48)",
+                    downColor: "rgba(255, 93, 77,0.48)",
                     noChangeColor: "rgba(163,163,163,0.35)",
                   },
                 ],
@@ -875,7 +875,7 @@ export function KlineChartPanel(props: {
                       bars: [
                         {
                           upColor: "rgba(80,227,151,0.55)",
-                          downColor: "rgba(241,106,106,0.55)",
+                          downColor: "rgba(255, 93, 77,0.55)",
                           noChangeColor: "rgba(163,163,163,0.4)",
                         },
                       ],
@@ -1005,7 +1005,6 @@ export function KlineChartPanel(props: {
 
   const fmtVal = (v: number) => (effectiveMc ? formatCompactUsd(v) : formatTokenPrice(v));
   const activePopoverHit = pinnedHit ?? hoverHit;
-  const markerCount = props.fills?.length ?? 0;
 
   return (
     <div
@@ -1127,7 +1126,6 @@ export function KlineChartPanel(props: {
             <span className="mvp-bs-dot sell">S</span>
           </span>
           <span className="mvp-ct-lbl-full">Trades</span>
-          {markerCount > 0 && <span className="mvp-bs-cnt num">{markerCount}</span>}
         </button>
 
         {/* Mobile-only compact drawing tools toggle */}

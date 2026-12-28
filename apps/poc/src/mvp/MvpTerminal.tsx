@@ -36,7 +36,12 @@ import type { ErrorStage } from "../lib/formatError.js";
 import "../styles/tokens.css";
 import "../styles/mvp.css";
 import { extractUserFills } from "./chartMarkers/markers.js";
-import { DotPrivacyShield, DotVeilBridge, HalftoneCorner } from "./dotArt/ConfidentialDotArt.js";
+import { Pane } from "../look/Glass.js";
+import { PriceStrip } from "../look/PriceStrip.js";
+import { ProofPanel } from "../proof/ProofPanel.js";
+import type { ProofView } from "../proof/ProofWindow.js";
+import { inspect } from "../proof/report.js";
+import { DotPrivacyShield } from "./dotArt/ConfidentialDotArt.js";
 import { KlineChartPanel } from "./KlineChartPanel.js";
 import { TokenSymbol, TokenVenue } from "../components/TokenFeedRail.js";
 import { MvpTokenAvatar, RetractableRail } from "./RetractableRail.js";
@@ -72,7 +77,7 @@ import {
 } from "./format.js";
 import { isPlausibleLiveTick } from "./klineMath.js";
 
-const TICKER_ORDER = ["NEAR", "SOL", "ETH", "BNB", "BTC"] as const;
+const MAJORS = ["BTC", "ETH", "SOL", "BNB", "NEAR"] as const;
 
 type LowerTab = "trades" | "positions" | "privacy" | "info";
 
@@ -117,6 +122,7 @@ function InlineDivergingBar(props: { readonly pct: number; readonly maxAbs: numb
 }
 
 export interface MvpTerminalProps {
+  readonly onOpenProof?: (view: ProofView) => void;
   readonly agentDock?: React.ReactNode;
   readonly selectedSuffix?: string;
   readonly catalog: readonly CatalogToken[];
@@ -149,6 +155,8 @@ export interface MvpTerminalProps {
   readonly positions: readonly PositionRecord[];
   readonly tickers: readonly TickerQuote[];
   readonly attestation?: AttestationReport | null;
+  /** the last ask for the report got no answer */
+  readonly attestationDown?: boolean;
   readonly watchlist: ReadonlySet<string>;
   readonly onToggleWatch: (key: string) => void;
   readonly onOpenTokenPicker: () => void;
@@ -168,7 +176,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
   const [liveTrades, setLiveTrades] = useState<TokenRecentTrade[]>([]);
   const [freshTradeIds, setFreshTradeIds] = useState<Set<string>>(() => new Set());
   const [chartHeight, setChartHeight] = useState<number>(() =>
-    typeof window !== "undefined" && window.innerHeight <= 790 ? 390 : 430,
+    typeof window !== "undefined" ? Math.max(300, Math.min(600, window.innerHeight - 500)) : 400,
   );
   const [loadedCandles, setLoadedCandles] = useState<readonly CandleBar[]>([]);
   const [shareModalData, setShareModalData] = useState<SharePnlData | null>(null);
@@ -444,70 +452,35 @@ export function MvpTerminal(props: MvpTerminalProps) {
     [openGroups, closedGroups],
   );
 
-  const tickerDisplay = useMemo(() => {
-    const map = new Map<string, TickerQuote>();
-    for (const q of props.tickers) map.set(q.symbol.toUpperCase(), q);
-    for (const sym of TICKER_ORDER) {
-      if (!map.has(sym)) {
-        const match = props.catalog.find(
-          (c) => c.symbol.toUpperCase() === sym || c.symbol.toUpperCase() === `W${sym}`,
-        );
-        if (match && match.priceUsd > 0) {
-          map.set(sym, { symbol: sym, priceUsd: match.priceUsd, change24hPct: match.change24hPct ?? 0 });
-        }
-      }
-    }
-    return TICKER_ORDER.map((sym) => map.get(sym) ?? { symbol: sym, priceUsd: 0, change24hPct: 0 });
-  }, [props.tickers, props.catalog]);
-
   const chg24 = formatTriPct(token?.change24hPct);
   const selectedStarred = props.selectedKey ? props.watchlist.has(props.selectedKey) : false;
   const headerExplorer =
     insights?.socials.explorerUrl ?? (token ? defaultExplorerUrl(token.chain, token.address) : null);
 
   const shieldPositions = tokenPositions.length > 0 ? tokenPositions : props.positions;
-  const primaryShieldPos = shieldPositions[0] ?? null;
-  const tdxStatus = useMemo(() => {
-    const att = props.attestation;
-    if (!att) {
-      return {
-        verified: false,
-        solverLabel: "Pooled float",
-        valueText: "Checking...",
-        detailText: "Fetching live hardware attestation from solver.",
-        verificationUrl: null as string | null,
-      };
+  // the solver's own words about its report are not enough for "Verified": the signed report itself is checked here too
+  const [reportOk, setReportOk] = useState<boolean | null>(null);
+  useEffect(() => {
+    let live = true;
+    setReportOk(null);
+    if (props.attestation) {
+      inspect(props.attestation)
+        .then((r) => live && setReportOk(Object.values(r.ok).every(Boolean)))
+        .catch(() => live && setReportOk(false));
     }
-    const evalRes = evaluateLiveAttestation(att);
-    if (evalRes.verified) {
-      const mrtdShort = att.measurementSha384 ? shortAddr(att.measurementSha384, 6, 4) : "";
-      return {
-        verified: true,
-        solverLabel: "Sealed Enclave",
-        valueText: "Sealed Enclave (Verified)",
-        detailText: mrtdShort
-          ? `MRTD ${mrtdShort} · Pinned sealed enclave quote & HTTPS cert verified locally.`
-          : "Pinned sealed enclave quote & HTTPS cert verified locally.",
-        verificationUrl: evalRes.verificationUrl,
-      };
-    }
-    if (att.mode === "phase1-non-tee") {
-      return {
-        verified: false,
-        solverLabel: "Non-TEE preview",
-        valueText: "Phase 1 Non-TEE",
-        detailText: "Non-TEE preview mode active. Solver holds bounded working float only.",
-        verificationUrl: null,
-      };
-    }
-    return {
-      verified: false,
-      solverLabel: "Pooled float",
-      valueText: "Check failed",
-      detailText: evalRes.check?.reason ?? "Attestation verification failed.",
-      verificationUrl: evalRes.verificationUrl,
+    return () => {
+      live = false;
     };
   }, [props.attestation]);
+  const solverStatus = useMemo(() => {
+    const att = props.attestation;
+    if (!att) return { verified: false, valueText: props.attestationDown ? "No answer" : "Checking" };
+    const evalRes = evaluateLiveAttestation(att);
+    if (evalRes.verified && reportOk) return { verified: true, valueText: "Verified" };
+    if (evalRes.verified && reportOk === null) return { verified: false, valueText: "Checking" };
+    if (att.mode === "phase1-non-tee") return { verified: false, valueText: "Preview, no enclave" };
+    return { verified: false, valueText: "Check failed" };
+  }, [props.attestation, props.attestationDown, reportOk]);
 
   return (
     <div className="mvp-terminal-shell" data-testid="mvp-terminal">
@@ -530,6 +503,8 @@ export function MvpTerminal(props: MvpTerminalProps) {
 
         {/* Zone 2: Center Stage */}
         <section className="mvp-center-col" ref={centerRef} aria-label="Market chart and live tape">
+          <div className="glass mvp-market-card">
+          <Pane />
           {/* Native-App Grade Mobile Token Switcher Header (<= 768px only) */}
           <div className="mvp-mob-header" data-testid="mobile-token-header">
             {token ? (
@@ -542,7 +517,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                     onClick={props.onOpenTokenPicker}
                     aria-label={`Switch token, currently ${token.symbol}`}
                   >
-                    <MvpTokenAvatar token={token} size={34} />
+                    <MvpTokenAvatar token={token} size={40} />
                     <div className="mvp-mob-tokid">
                       <span className="mvp-mob-tokrow">
                         <span className="mvp-mob-sym">
@@ -562,9 +537,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                   </div>
                 </div>
 
-                <TokenVenue token={token} />
-
-                {/* Crisp 3-Cell Monochrome Stat Strip */}
+                {/* Stat strip */}
                 <div className="mvp-mob-stats num" data-testid="mobile-stat-strip">
                   <div className="mvp-mob-stat">
                     <span className="mvp-mob-stat-k">Market Cap</span>
@@ -577,6 +550,10 @@ export function MvpTerminal(props: MvpTerminalProps) {
                   <div className="mvp-mob-stat">
                     <span className="mvp-mob-stat-k">Liquidity</span>
                     <span className="mvp-mob-stat-v">{formatCompactUsd(token.liquidityUsd)}</span>
+                  </div>
+                  <div className="mvp-mob-stat">
+                    <span className="mvp-mob-stat-k">Venue</span>
+                    <TokenVenue token={token} />
                   </div>
                 </div>
               </>
@@ -616,7 +593,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                             title="Website"
                             aria-label="Website"
                           >
-                            <Globe size={12} />
+                            <Globe size={15} />
                           </a>
                         )}
                         <a
@@ -627,7 +604,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                           title={insights?.socials.twitter ? "X" : "Search on X"}
                           aria-label="Search on X"
                         >
-                          <Search size={12} />
+                          <Search size={15} />
                         </a>
                         {headerExplorer && (
                           <a
@@ -638,7 +615,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                             title="Explorer"
                             aria-label="Explorer"
                           >
-                            <ExternalLink size={12} />
+                            <ExternalLink size={15} />
                           </a>
                         )}
                         <button
@@ -649,7 +626,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                           aria-pressed={selectedStarred}
                           onClick={() => props.onToggleWatch(props.selectedKey)}
                         >
-                          <Star size={12} fill={selectedStarred ? "currentColor" : "none"} />
+                          <Star size={15} fill={selectedStarred ? "currentColor" : "none"} />
                         </button>
                       </div>
                     </div>
@@ -660,7 +637,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                       {insights?.createdAtMs && (
                         <>
                           <span className="mvp-hdr-bar">|</span>
-                          <span className="num">{formatRelativeAge(insights.createdAtMs)}</span>
+                          <span className="num" title="Token age">{formatRelativeAge(insights.createdAtMs)}</span>
                         </>
                       )}
                       <span className="mvp-hdr-bar">|</span>
@@ -724,6 +701,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
             onLivePrice={props.onLiveTokenPrice}
             onSettlementHealth={props.onSettlementHealth}
           />
+          </div>
 
           <div
             className="mvp-split-handle"
@@ -736,7 +714,8 @@ export function MvpTerminal(props: MvpTerminalProps) {
           </div>
 
           {/* Lower Panel: Desktop (Trades | My Position | Privacy Shield) / Mobile (Trades | Position | Privacy | Info) */}
-          <div className="mvp-lower-panel" data-testid="mvp-lower-panel">
+          <div className="glass mvp-lower-panel" data-testid="mvp-lower-panel">
+            <Pane />
             <div className="mvp-lower-head">
               <div className="mvp-lower-tabs" role="tablist" aria-label="Token tape, position, privacy and info">
                 <button
@@ -757,7 +736,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                   className={`mvp-lower-tab ${lowerTab === "positions" ? "active" : ""}`}
                   onClick={() => setLowerTab("positions")}
                 >
-                  <span className="mvp-tab-lbl-desk">My Position</span>
+                  <span className="mvp-tab-lbl-desk">My position</span>
                   <span className="mvp-tab-lbl-mob">Position</span>
                 </button>
                 <button
@@ -768,7 +747,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                   className={`mvp-lower-tab ${lowerTab === "privacy" ? "active" : ""}`}
                   onClick={() => setLowerTab("privacy")}
                 >
-                  <span className="mvp-tab-lbl-desk">Privacy Shield</span>
+                  <span className="mvp-tab-lbl-desk">Privacy proof</span>
                   <span className="mvp-tab-lbl-mob">Privacy</span>
                 </button>
                 <button
@@ -952,7 +931,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                   </button>
                                 ) : (
                                   <span className="td-muted num">
-                                    W#{group.wallets[0]!.walletIndex + 1} · {shortAddr(group.wallets[0]!.walletAddressW, 5, 4)}
+                                    Wallet {group.wallets[0]!.walletIndex + 1} · {shortAddr(group.wallets[0]!.walletAddressW, 5, 4)}
                                   </span>
                                 )}
                               </div>
@@ -963,7 +942,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                     return (
                                       <div key={w.id} className="mvp-wallet-row num">
                                         <span className="mvp-wallet-row-l">
-                                          <span className="mvp-wallet-badge">W#{w.walletIndex + 1}</span>
+                                          <span className="mvp-wallet-badge">Wallet {w.walletIndex + 1}</span>
                                           <span className="td-muted">{shortAddr(w.walletAddressW, 5, 4)}</span>
                                         </span>
                                         <span className="mvp-wallet-row-r">
@@ -1060,7 +1039,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                     <ChevronDown size={11} className={expanded ? "is-open" : undefined} />
                                   </button>
                                 ) : (
-                                  <span className="td-muted num">W#{group.wallets[0]!.walletIndex + 1}</span>
+                                  <span className="td-muted num">Wallet {group.wallets[0]!.walletIndex + 1}</span>
                                 )}
                                 <button
                                   type="button"
@@ -1076,7 +1055,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                   {group.wallets.map((w) => (
                                     <div key={w.id} className="mvp-wallet-row num">
                                       <span className="mvp-wallet-row-l">
-                                        <span className="mvp-wallet-badge">W#{w.walletIndex + 1}</span>
+                                        <span className="mvp-wallet-badge">Wallet {w.walletIndex + 1}</span>
                                         <span className="td-muted">{shortAddr(w.walletAddressW, 5, 4)}</span>
                                       </span>
                                       <span className="mvp-wallet-row-r">
@@ -1195,7 +1174,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                       </button>
                                     ) : (
                                       <span className="td-muted" title={solo.walletAddressW}>
-                                        W#{solo.walletIndex + 1}
+                                        {shortAddr(solo.walletAddressW, 5, 4)}
                                       </span>
                                     )}
                                   </td>
@@ -1239,7 +1218,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                           return (
                                             <div key={w.id} className="mvp-wallet-row num">
                                               <span className="mvp-wallet-row-l">
-                                                <span className="mvp-wallet-badge">W#{w.walletIndex + 1}</span>
+                                                <span className="mvp-wallet-badge">Wallet {w.walletIndex + 1}</span>
                                                 <span className="td-muted">{shortAddr(w.walletAddressW, 6, 4)}</span>
                                               </span>
                                               <span className="mvp-wallet-row-r">
@@ -1317,7 +1296,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                       </button>
                                     ) : (
                                       <span className="td-muted" title={solo.walletAddressW}>
-                                        W#{solo.walletIndex + 1}
+                                        {shortAddr(solo.walletAddressW, 5, 4)}
                                       </span>
                                     )}
                                   </td>
@@ -1342,7 +1321,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
                                         {group.wallets.map((w) => (
                                           <div key={w.id} className="mvp-wallet-row num">
                                             <span className="mvp-wallet-row-l">
-                                              <span className="mvp-wallet-badge">W#{w.walletIndex + 1}</span>
+                                              <span className="mvp-wallet-badge">Wallet {w.walletIndex + 1}</span>
                                               <span className="td-muted">{shortAddr(w.walletAddressW, 6, 4)}</span>
                                             </span>
                                             <span className="mvp-wallet-row-r">
@@ -1373,206 +1352,15 @@ export function MvpTerminal(props: MvpTerminalProps) {
                 </>
               )}
 
-              {/* Privacy Shield Tab */}
+              {/* Privacy proof */}
               {lowerTab === "privacy" && (
-                <div className="mvp-shield-wrap" data-testid="privacy-shield-panel">
-                  <div className="mvp-shield-grid">
-                    <div className="mvp-shield-col mvp-shield-tracker">
-                      <HalftoneCorner className="mvp-shield-halftone" />
-                      <div className="mvp-shield-head">
-                        <span className="mvp-shield-title">Tracker view (Bubblemaps · Arkham · GMGN)</span>
-                        <span className="mvp-shield-verdict num">0 links exposed</span>
-                      </div>
-
-                      <div className="mvp-broken-chain" aria-label="Broken funding link diagram">
-                        <div className="mvp-bc-node mvp-bc-shield">
-                          <span className="mvp-bc-shield-art">
-                            <DotPrivacyShield size={48} testId="shield-vault-art" />
-                          </span>
-                          <div className="mvp-bc-copy">
-                            <div className="mvp-bc-lbl">Funding vault</div>
-                            <div className="mvp-bc-sub num">Shielded</div>
-                          </div>
-                        </div>
-
-                        <div className="mvp-bc-break" title="No on-chain funding path">
-                          <DotVeilBridge width={60} height={44} testId="shield-veil-bridge" />
-                          <span className="num mvp-bc-break-lbl">No link</span>
-                        </div>
-
-                        <div className="mvp-bc-node">
-                          <span className="mvp-bc-ico-badge">
-                            <Cpu size={15} />
-                          </span>
-                          <div className="mvp-bc-copy">
-                            <div className="mvp-bc-lbl">Shared Solver</div>
-                            <div className="mvp-bc-sub num">{tdxStatus.solverLabel}</div>
-                          </div>
-                        </div>
-
-                        <ArrowRight size={13} className="td-muted mvp-bc-arrow" />
-
-                        <div className="mvp-bc-node active">
-                          <span className="mvp-bc-ico-badge">
-                            <Wallet size={15} />
-                          </span>
-                          <div className="mvp-bc-copy">
-                            <div className="mvp-bc-lbl">
-                              {primaryShieldPos ? `Fresh W_${primaryShieldPos.walletIndex}` : "Fresh Wallet W"}
-                            </div>
-                            <div className="mvp-bc-sub num">
-                              {primaryShieldPos ? shortAddr(primaryShieldPos.walletAddressW, 4, 4) : "0 prior txs"}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="mvp-shield-metrics num">
-                        <div>
-                          <span className="mvp-sm-k">Prior history</span>
-                          <span className="mvp-sm-v">0 prior txs</span>
-                        </div>
-                        <div>
-                          <span className="mvp-sm-k">Funding trace</span>
-                          <span className="mvp-sm-v">0 funding link</span>
-                        </div>
-                        <div>
-                          <span className="mvp-sm-k">Cluster overlap</span>
-                          <span className="mvp-sm-v">0 wallet cluster</span>
-                        </div>
-                      </div>
-
-                      {shieldPositions.length > 0 ? (
-                        <div className="mvp-shield-proofs">
-                          {shieldPositions.slice(0, 4).map((p) => {
-                            const ch = CHAIN_META[p.chain];
-                            return (
-                              <div key={`sp-${p.id}`} className="mvp-shield-proof-row num">
-                                <span className="mvp-pos-tokcell">
-                                  <img src={ch.icon} alt={ch.short} width={13} height={13} />
-                                  <span className="td-sym">{p.tokenSymbol}</span>
-                                  <span className="td-muted">
-                                    W_{p.walletIndex} · {shortAddr(p.walletAddressW, 5, 4)}
-                                  </span>
-                                </span>
-                                <span className="mvp-shield-links">
-                                  <a
-                                    href={p.buyExplorerUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="mvp-shield-txbtn"
-                                  >
-                                    <span>Buy proof</span>
-                                    <ExternalLink size={11} />
-                                  </a>
-                                  {p.sellExplorerUrl && (
-                                    <a
-                                      href={p.sellExplorerUrl}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="mvp-shield-txbtn"
-                                    >
-                                      <span>Exit proof</span>
-                                      <ExternalLink size={11} />
-                                    </a>
-                                  )}
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : (
-                        <div className="mvp-shield-empty" data-testid="privacy-shield-empty">
-                          No fills on {token?.symbol ?? "this token"} yet. Each buy delivers to a fresh wallet with zero funding link back to your shielded vault.
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="mvp-shield-col">
-                      <div className="mvp-shield-head">
-                        <span className="mvp-shield-title">Stealth &amp; settlement breakdown</span>
-                        <span className="num td-muted">
-                          {props.execMode === "split" ? "Stealth Split active" : "Direct mode active"}
-                        </span>
-                      </div>
-
-                      <div className="mvp-shield-facts">
-                        <div className="mvp-sf-row">
-                          <Split size={14} className="mvp-sf-ico" />
-                          <div className="mvp-sf-body">
-                            <div className="mvp-sf-head">
-                              <span>Wallet dispersion</span>
-                              <span className="mvp-sf-val num">
-                                {props.execMode === "split" ? "2-3 fresh wallets" : "1 fresh wallet"}
-                              </span>
-                            </div>
-                            <div className="mvp-sf-desc">
-                              Direct fills into 1 fresh wallet. Stealth Split breaks orders into 2-3 odd sizes with staggered timing.
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="mvp-sf-row">
-                          <img
-                            src="/logos/near-intents.jpg"
-                            alt=""
-                            width={14}
-                            height={14}
-                            className="mvp-sf-logo"
-                          />
-                          <div className="mvp-sf-body">
-                            <div className="mvp-sf-head">
-                              <span>Private intents.far settlement</span>
-                              <span className="mvp-sf-val num">$0.000 public link</span>
-                            </div>
-                            <div className="mvp-sf-desc">
-                              Payment settles inside shielded NEAR Intents balance while solver fills from shared float.
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="mvp-sf-row">
-                          <KeyRound size={14} className="mvp-sf-ico" />
-                          <div className="mvp-sf-body">
-                            <div className="mvp-sf-head">
-                              <span>Zero custody</span>
-                              <span className="mvp-sf-val num">Browser-only key</span>
-                            </div>
-                            <div className="mvp-sf-desc">
-                              Fresh wallet W keys derive in browser memory and never leave your device.
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="mvp-sf-row" data-testid="mvp-shield-enclave-row">
-                          <Cpu size={14} className="mvp-sf-ico" />
-                          <div className="mvp-sf-body">
-                            <div className="mvp-sf-head">
-                              <span>Hardware enclave</span>
-                              <span className="mvp-sf-val num">{tdxStatus.valueText}</span>
-                            </div>
-                            <div className="mvp-sf-desc">
-                              <span>{tdxStatus.detailText}</span>
-                              {tdxStatus.verified && tdxStatus.verificationUrl && (
-                                <>
-                                  {" "}
-                                  <a
-                                    href={tdxStatus.verificationUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="mvp-sf-link"
-                                  >
-                                    Verify full DCAP quote on Phala Trust Center ↗
-                                  </a>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                <ProofPanel
+                  chain={token?.chain ?? "solana"}
+                  symbol={token?.symbol ?? "a token"}
+                  positions={shieldPositions}
+                  solver={solverStatus}
+                  onOpen={(view) => props.onOpenProof?.(view)}
+                />
               )}
 
               {/* Mobile Info Tab: About <TOKEN> + Flat Monochrome Token Safety Grid */}
@@ -1615,18 +1403,7 @@ export function MvpTerminal(props: MvpTerminalProps) {
       </div>
 
       <footer className="mvp-ticker-bar">
-        <div className="mvp-ticker-left num">
-          {tickerDisplay.map((t) => {
-            const tri = formatTriPct(t.change24hPct);
-            return (
-              <span key={t.symbol} className="mvp-ticker-item">
-                <span className="mvp-ticker-sym">{t.symbol}</span>
-                <span className="mvp-ticker-price">{t.priceUsd > 0 ? formatTokenPrice(t.priceUsd) : EMPTY_DASH}</span>
-                {t.priceUsd > 0 && <span className={tri.cls}>{tri.text}</span>}
-              </span>
-            );
-          })}
-        </div>
+        <PriceStrip majors={MAJORS} tickers={props.tickers} trending={props.catalog} />
         <FooterLinks className="mvp-footer-links" testId="mvp-footer-links" />
         <div className="mvp-mob-actionbar" data-testid="mobile-action-bar">
           <button

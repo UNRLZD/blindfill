@@ -27,9 +27,9 @@ export interface MvpChartLayer {
 
 export const mvpChartLayers = new Map<string, MvpChartLayer>();
 
-const MONO = "'Chivo Mono', ui-monospace, monospace";
+const FIGURES = "'UNRLZD Figures', 'Schibsted Grotesk', sans-serif";
 const ACC = "#50e397";
-const SELL = "#f16a6a";
+const SELL = "#ff5d4d";
 const PAPER = "#f4f4f2";
 const DARK = "#0a0a0a";
 const PILL_H = 22;
@@ -88,7 +88,7 @@ function paintEntryLineAndPill(
     }
   }
 
-  ctx.font = `600 10.5px ${MONO}`;
+  ctx.font = `600 10.5px ${FIGURES}`;
   const baseW = ctx.measureText(baseLabel).width;
   const pctW = pctStr ? ctx.measureText(pctStr).width + 2 : 0;
   const padX = 9;
@@ -170,7 +170,7 @@ function paintMarkerBubble(
 
   // Crisp centered B / S letter
   ctx.fillStyle = DARK;
-  ctx.font = `700 10.5px ${MONO}`;
+  ctx.font = `700 10.5px ${FIGURES}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(isBuy ? "B" : "S", x, y + 0.5);
@@ -178,7 +178,7 @@ function paintMarkerBubble(
   // Subtle +N count badge if multiple fills landed on the same candle
   if (cluster.count > 1) {
     const tag = `+${cluster.count - 1}`;
-    ctx.font = `700 8px ${MONO}`;
+    ctx.font = `700 8px ${FIGURES}`;
     const tw = Math.ceil(ctx.measureText(tag).width) + 6;
     const th = 11;
     const bx = x + r * 0.55;
