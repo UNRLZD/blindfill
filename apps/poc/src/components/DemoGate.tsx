@@ -86,7 +86,7 @@ export function DemoGate(props: { onAuthenticated: (s: DemoAuthSession) => void 
       const msg = formatUserError(err).message;
       if (/already linked to a different browser/i.test(msg)) {
         setShowImport(true);
-        setError("Linked to another browser — paste your session key or load backup .json below.");
+        setError("Linked to another browser — paste your session key or load backup .json above.");
         requestAnimationFrame(() => keyInputRef.current?.focus());
       } else {
         setError(msg);
