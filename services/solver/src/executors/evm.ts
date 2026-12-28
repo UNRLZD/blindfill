@@ -19,7 +19,7 @@ import {
   quotePancakeSwapSell,
   readErc20Allowance,
 } from "./fourmeme.js";
-import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type ExecutedBuyResult, type ExecutedSellResult } from "./interface.js";
+import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type ExecutedBuyResult, type ExecutedSellResult, type PreparedBuyStorage } from "./interface.js";
 import { redactRpcUrl } from "./near.js";
 import { getLiveNativeUsdPrice, type NativeAsset } from "./price-cache.js";
 
@@ -717,7 +717,12 @@ export class EvmExecutor implements ChainExecutor {
     return { txHash, blockNumber };
   }
 
-  async executeBuy(quote: BuyQuoteResult, recipientW: string): Promise<ExecutedBuyResult> {
+  async executeBuy(
+    quote: BuyQuoteResult,
+    recipientW: string,
+    _preparedStorage?: PreparedBuyStorage,
+    onBroadcast?: (txHash: string) => void,
+  ): Promise<ExecutedBuyResult> {
     const t0 = performance.now();
     const ctx = quote.rawContext as EvmBuyContext;
     const dust = BigInt(ctx.gasDustWei);
@@ -771,6 +776,7 @@ export class EvmExecutor implements ChainExecutor {
         });
         return this.sendRawTxSafe(rawSigned);
       });
+      onBroadcast?.(buyTxHash);
 
       let checks;
       let postTokBal;
@@ -903,6 +909,7 @@ export class EvmExecutor implements ChainExecutor {
 
       return this.sendRawTxSafe(rawSigned);
     });
+    onBroadcast?.(txHash);
     let checks;
     let postTokBal;
     try {

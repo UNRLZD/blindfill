@@ -6,10 +6,13 @@ import {
   DepositRequest,
   PrivatePaymentRequest,
   RailAccount,
+  RailStatusSnapshot,
+  RailTokenInfo,
   SignedFarIntent,
   TokenBalance,
   TxReceipt,
   UnsignedPrivatePayment,
+  UnsignedWithdrawIntent,
   WithdrawRequest,
 } from "../types.js";
 import type { PrivacyRail } from "./interface.js";
@@ -17,6 +20,13 @@ import type { PrivacyRail } from "./interface.js";
 const DEFAULT_ONECLICK_URL = "https://1click.chaindefuser.com";
 const DEFAULT_NEAR_RPC = "https://free.rpc.fastnear.com";
 const DEFAULT_SALT = "252812b3";
+
+const MEMO_REQUIRED_ORIGIN_RE = /^(?:nep141|nep245|1cs_v1):(?:xlm|stellar|xrp|ripple|ton)(?:[.\-:]|$)/i;
+
+/** Returns true when a 1Click origin asset belongs to a shared-address memo chain (Stellar, XRP, TON). */
+export function isMemoRequiredOriginAsset(originAsset: string): boolean {
+  return MEMO_REQUIRED_ORIGIN_RE.test(originAsset.trim());
+}
 
 export interface ConfidentialIntentsOptions {
   /** Direct 1Click base URL (or POC server proxy URL so API keys stay server-side). */
@@ -36,6 +46,7 @@ interface QuoteApiResult {
   readonly quoteRequest?: Record<string, unknown>;
   readonly quote?: {
     readonly depositAddress?: string;
+    readonly depositMemo?: string;
     readonly amountIn?: string;
     readonly amountOut?: string;
     readonly minAmountOut?: string;
@@ -178,30 +189,51 @@ export class ConfidentialIntentsRail implements PrivacyRail {
     }));
   }
 
+  async getRailTokens(): Promise<readonly RailTokenInfo[]> {
+    const r = await this.request<RailTokenInfo[] | { tokens?: RailTokenInfo[]; message?: string }>("GET", "/v0/tokens");
+    if (!r.ok) {
+      const msg = !Array.isArray(r.data) ? r.data?.message : undefined;
+      throw new Error(`Rail tokens query failed (${r.status}): ${msg ?? "unknown"}`);
+    }
+    if (Array.isArray(r.data)) return r.data;
+    return Array.isArray(r.data?.tokens) ? r.data.tokens : [];
+  }
+
   async getDepositInstructions(req: DepositRequest): Promise<DepositInstructions> {
+    const swapType = req.swapType ?? "EXACT_INPUT";
+    const refundType = req.refundType ?? (req.refundTo ? "ORIGIN_CHAIN" : "CONFIDENTIAL_INTENTS");
+    const refundTo = req.refundTo ?? req.account.accountId;
+    const memoRequired = req.depositMode === "MEMO" || isMemoRequiredOriginAsset(req.originAsset);
     const r = await this.request<QuoteApiResult>("POST", "/v0/quote", {
       dry: false,
-      swapType: "EXACT_INPUT",
+      swapType,
       slippageTolerance: req.slippageBps ?? 100,
       originAsset: req.originAsset,
       destinationAsset: req.destinationAsset,
       amount: req.amount,
       depositType: "ORIGIN_CHAIN",
+      ...(memoRequired ? { depositMode: "MEMO" } : {}),
       recipient: req.account.accountId,
       recipientType: "CONFIDENTIAL_INTENTS",
-      refundTo: req.refundTo,
-      refundType: "ORIGIN_CHAIN",
+      refundTo,
+      refundType,
       deadline: new Date(Date.now() + 30 * 60_000).toISOString(),
     });
     const q = r.data.quote;
-    if (!r.ok || !q?.depositAddress || !q.amountIn || !q.amountOut || !q.minAmountOut) {
+    const hasExactAmounts = Boolean(q?.amountIn && q.amountOut && q.minAmountOut);
+    if (!r.ok || !q?.depositAddress || (swapType === "EXACT_INPUT" && !hasExactAmounts)) {
       throw new Error(`Deposit quote failed (${r.status}): ${JSON.stringify(r.data).slice(0, 200)}`);
+    }
+    const depositMemo = typeof q.depositMemo === "string" && q.depositMemo.trim().length > 0 ? q.depositMemo.trim() : undefined;
+    if (memoRequired && !depositMemo) {
+      throw new Error(`Deposit quote for memo-required asset ${req.originAsset} did not return depositMemo`);
     }
     return {
       depositAddress: q.depositAddress,
-      amountIn: q.amountIn,
-      expectedOut: q.amountOut,
-      minAmountOut: q.minAmountOut,
+      ...(depositMemo ? { depositMemo } : {}),
+      amountIn: q.amountIn ?? req.amount,
+      expectedOut: q.amountOut ?? "0",
+      minAmountOut: q.minAmountOut ?? "0",
       timeEstimateSec: q.timeEstimate ?? 25,
       expiresAt: q.deadline,
     };
@@ -273,27 +305,57 @@ export class ConfidentialIntentsRail implements PrivacyRail {
     return { intentHash: r.data.intentHash, ackMs: r.ms };
   }
 
-  async waitForStatus(depositAddress: string, timeoutMs = 45_000): Promise<TxReceipt> {
+  async getRailStatus(depositAddress: string, depositMemo?: string): Promise<RailStatusSnapshot> {
+    const qs = new URLSearchParams({ depositAddress });
+    if (depositMemo && depositMemo.trim().length > 0) {
+      qs.set("depositMemo", depositMemo.trim());
+    }
+    const r = await this.request<{
+      status?: string;
+      updatedAt?: string;
+      message?: string;
+      swapDetails?: {
+        amountInFormatted?: string;
+        amountOutFormatted?: string;
+        destinationChainTxHashes?: Array<{ hash: string }>;
+        intentHashes?: string[];
+      };
+    }>("GET", `/v0/status?${qs.toString()}`);
+    if (!r.ok) {
+      throw new Error(`1Click status failed (${r.status}): ${r.data?.message ?? "unknown"}`);
+    }
+    return {
+      status: r.data.status ?? "PENDING_DEPOSIT",
+      intentHash: r.data.swapDetails?.intentHashes?.[0],
+      destinationTxHashes: (r.data.swapDetails?.destinationChainTxHashes ?? []).map((x) => x.hash),
+      amountInFormatted: r.data.swapDetails?.amountInFormatted,
+      amountOutFormatted: r.data.swapDetails?.amountOutFormatted,
+      updatedAt: r.data.updatedAt,
+    };
+  }
+
+  async waitForStatus(depositAddress: string, timeoutMs = 45_000, depositMemo?: string): Promise<TxReceipt> {
     const t0 = performance.now();
     while (performance.now() - t0 < timeoutMs) {
-      const r = await this.request<{
-        status?: string;
-        swapDetails?: { destinationChainTxHashes?: Array<{ hash: string }>; intentHashes?: string[] };
-      }>("GET", `/v0/status?depositAddress=${encodeURIComponent(depositAddress)}`);
-      if (r.ok && r.data.status && ["SUCCESS", "REFUNDED", "FAILED"].includes(r.data.status)) {
-        return {
-          status: r.data.status as "SUCCESS" | "REFUNDED" | "FAILED",
-          intentHash: r.data.swapDetails?.intentHashes?.[0],
-          destinationTxHashes: (r.data.swapDetails?.destinationChainTxHashes ?? []).map((x) => x.hash),
-          settlementMs: Math.round(performance.now() - t0),
-        };
+      try {
+        const snap = await this.getRailStatus(depositAddress, depositMemo);
+        if (["SUCCESS", "REFUNDED", "FAILED"].includes(snap.status)) {
+          return {
+            status: snap.status as "SUCCESS" | "REFUNDED" | "FAILED",
+            intentHash: snap.intentHash,
+            destinationTxHashes: snap.destinationTxHashes,
+            settlementMs: Math.round(performance.now() - t0),
+          };
+        }
+      } catch {
+        // Keep polling until timeout
       }
       await new Promise((res) => setTimeout(res, 150));
     }
     throw new Error(`1Click status timeout after ${timeoutMs}ms`);
   }
 
-  async withdrawToAddress(req: WithdrawRequest): Promise<TxReceipt> {
+  async prepareWithdraw(req: Omit<WithdrawRequest, "signIntent">): Promise<UnsignedWithdrawIntent> {
     const qRes = await this.request<QuoteApiResult>("POST", "/v0/quote", {
       dry: false,
       swapType: "EXACT_INPUT",
@@ -324,9 +386,27 @@ export class ConfidentialIntentsRail implements PrivacyRail {
     const payload = gRes.data.intent?.payload;
     if (!gRes.ok || !payload) throw new Error("Withdraw generate-intent failed");
     verifyTransferIntentPayload(payload, req.from.accountId, q.depositAddress, req.originAsset, req.amount);
-    const signed = await req.signIntent(payload);
-    const sub = await this.submitPaymentIntent(signed);
-    const final = await this.waitForStatus(q.depositAddress, 90_000);
+    return {
+      quoteId: qRes.data.correlationId ?? q.depositAddress,
+      depositAddress: q.depositAddress,
+      payload,
+      amountIn: q.amountIn,
+      expectedOut: q.amountOut ?? "0",
+      minAmountOut: q.minAmountOut ?? "0",
+      timeEstimateSec: q.timeEstimate ?? 30,
+      expiresAt: q.deadline,
+    };
+  }
+
+  async submitWithdraw(signedData: SignedFarIntent): Promise<{ intentHash: string; ackMs: number }> {
+    return this.submitPaymentIntent(signedData);
+  }
+
+  async withdrawToAddress(req: WithdrawRequest): Promise<TxReceipt> {
+    const prepared = await this.prepareWithdraw(req);
+    const signed = await req.signIntent(prepared.payload);
+    const sub = await this.submitWithdraw(signed);
+    const final = await this.waitForStatus(prepared.depositAddress, 90_000);
     return { ...final, intentHash: final.intentHash ?? sub.intentHash };
   }
 }

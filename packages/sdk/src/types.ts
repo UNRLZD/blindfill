@@ -23,17 +23,51 @@ export interface DepositRequest {
   readonly originAsset: string;
   readonly destinationAsset: string;
   readonly amount: string;
-  readonly refundTo: string;
+  readonly refundTo?: string;
+  readonly refundType?: "ORIGIN_CHAIN" | "CONFIDENTIAL_INTENTS";
+  readonly swapType?: "EXACT_INPUT" | "FLEX_INPUT";
+  readonly depositMode?: "SIMPLE" | "MEMO";
   readonly slippageBps?: number;
 }
 
 export interface DepositInstructions {
   readonly depositAddress: string;
+  readonly depositMemo?: string;
   readonly amountIn: string;
   readonly expectedOut: string;
   readonly minAmountOut: string;
   readonly timeEstimateSec: number;
   readonly expiresAt?: string;
+}
+
+export interface UnsignedWithdrawIntent {
+  readonly quoteId: string;
+  readonly depositAddress: string;
+  readonly payload: string;
+  readonly amountIn: string;
+  readonly expectedOut: string;
+  readonly minAmountOut: string;
+  readonly timeEstimateSec: number;
+  readonly expiresAt?: string;
+}
+
+export interface RailStatusSnapshot {
+  readonly status: "PENDING_DEPOSIT" | "KNOWN_DEPOSIT_TX" | "PROCESSING" | "SUCCESS" | "REFUNDED" | "FAILED" | string;
+  readonly intentHash?: string;
+  readonly destinationTxHashes: readonly string[];
+  readonly amountInFormatted?: string;
+  readonly amountOutFormatted?: string;
+  readonly updatedAt?: string;
+}
+
+export interface RailTokenInfo {
+  readonly assetId: string;
+  readonly symbol: string;
+  readonly decimals: number;
+  readonly blockchain: string;
+  readonly contractAddress?: string;
+  readonly price?: number;
+  readonly [key: string]: unknown;
 }
 
 export interface PrivatePaymentRequest {
@@ -104,7 +138,10 @@ export interface SolverQuoteRequest {
   readonly side: "buy" | "sell";
   readonly tokenIn: string;
   readonly tokenOut: string;
-  readonly amountIn: string;
+  /** Net swap amount in 6-decimal USDC micro-units. Provide either `amountIn` or `payTotal`. */
+  readonly amountIn?: string;
+  /** Exact total 6-decimal USDC micro-units leaving user balance (includes fee + refundable overhead). */
+  readonly payTotal?: string;
   readonly slippageBps: number;
   readonly userFarId?: string;
   readonly builderCode?: string;
@@ -178,6 +215,22 @@ export interface SolverFillResponse {
   readonly creditedIntentHash?: string;
   readonly creditedUsd?: number;
   readonly traceSteps: readonly TraceStep[];
+}
+
+export type FillEvent =
+  | { readonly state: "INTENT_SUBMITTED" | "PAID" | "BUY_STARTED"; readonly at: number }
+  | { readonly state: "BUY_BROADCAST"; readonly txHash: string; readonly at: number }
+  | { readonly state: "FILLED"; readonly fill: SolverFillResponse; readonly at: number }
+  | { readonly state: "REFUND_SUBMITTED" | "REFUNDED"; readonly code?: string; readonly at: number }
+  | { readonly state: "FAILED"; readonly code?: string; readonly at: number }
+  | { readonly state: "UNCERTAIN"; readonly txHash: string | null; readonly at: number };
+
+export interface FillStatusSnapshot {
+  readonly quoteId: string;
+  readonly state: FillEvent["state"];
+  readonly events: readonly FillEvent[];
+  readonly fill?: SolverFillResponse;
+  readonly updatedAtMs: number;
 }
 
 export interface AttestationReport {

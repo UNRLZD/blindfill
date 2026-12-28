@@ -61,7 +61,12 @@ export interface ChainExecutor {
   sendNativeToDeposit?(depositAddress: string, amountRaw: bigint): Promise<{ txHash: string }>;
   quoteBuy(tokenAddress: string, usdAmount: number, slippageBps: number, tokenUsdPrice: number): Promise<BuyQuoteResult>;
   prepareBuyStorage?(quote: BuyQuoteResult, recipientW: string): Promise<PreparedBuyStorage>;
-  executeBuy(quote: BuyQuoteResult, recipientW: string, preparedStorage?: PreparedBuyStorage): Promise<ExecutedBuyResult>;
+  executeBuy(
+    quote: BuyQuoteResult,
+    recipientW: string,
+    preparedStorage?: PreparedBuyStorage,
+    onBroadcast?: (txHash: string) => void,
+  ): Promise<ExecutedBuyResult>;
   prepareSell(req: {
     readonly quoteId: string;
     readonly tokenAddress: string;

@@ -144,6 +144,8 @@ async function main() {
     inviteSpecs: config.betaInviteCodes,
     maxSwapUsd: config.betaMaxSwapUsd,
     maxSwapsPerHour: config.betaMaxSwapsPerHour,
+    maxAccountsPerMultiCode: config.betaMaxAccountsPerMultiCode,
+    persistDebounceMs: 250,
     journalDir: config.journalDir,
   });
 
@@ -175,7 +177,7 @@ async function main() {
     relayApiKey: secrets.relayApiKey,
     founderAdminToken: process.env.FOUNDER_ADMIN_TOKEN,
     demoModeOnly: process.env.DEMO_MODE_ONLY !== "false",
-    demoInitialFundUsd: Number(process.env.DEMO_INITIAL_FUND_USD ?? "4"),
+    demoInitialFundUsd: Number(process.env.DEMO_INITIAL_FUND_USD ?? "10"),
     settlement,
     demoFaucetTransport,
     ledger,
@@ -187,6 +189,7 @@ async function main() {
     autoRebalancer,
     attestationProvider,
     settlementHealthMonitor,
+    trustProxy: process.env.TRUST_PROXY !== "false" && process.env.TRUST_PROXY !== "0",
   });
 
   await refreshFloats();
@@ -195,6 +198,7 @@ async function main() {
     autoRebalancer.start();
   }
   server.on("close", () => {
+    betaAuth.flush();
     settlementHealthMonitor.stop();
     autoRebalancer.stop();
   });

@@ -14,7 +14,7 @@ import { createAssociatedTokenAccountIdempotentInstruction, createCloseAccountIn
 import bs58 from "bs58";
 import { CHAIN_DEFAULTS, EXPLORER_TX_URL } from "../config.js";
 import { RebalancePreSubmitError } from "../settlement/oneclick-far.js";
-import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type ExecutedBuyResult, type ExecutedSellResult } from "./interface.js";
+import { BroadcastError, type BuyQuoteResult, type ChainExecutor, type ExecutedBuyResult, type ExecutedSellResult, type PreparedBuyStorage } from "./interface.js";
 import { getLiveNativeUsdPrice } from "./price-cache.js";
 
 const SOL_MINT = "So11111111111111111111111111111111111111112";
@@ -508,6 +508,7 @@ export class SolanaExecutor implements ChainExecutor {
 
   private async sendAndConfirm(
     tx: VersionedTransaction,
+    onBroadcast?: (txHash: string) => void,
   ): Promise<{ sig: string; confirmedRpcUrl: string; checks: { rpc: string; ok: boolean }[] }> {
     const raw = tx.serialize();
     const b64 = Buffer.from(raw).toString("base64");
@@ -526,6 +527,7 @@ export class SolanaExecutor implements ChainExecutor {
         }),
       ]);
     await sendOnce();
+    onBroadcast?.(sig);
     const timer = setInterval(sendOnce, 2_000);
     const t0 = performance.now();
     try {
@@ -692,7 +694,12 @@ export class SolanaExecutor implements ChainExecutor {
     return new VersionedTransaction(msg);
   }
 
-  async executeBuy(quote: BuyQuoteResult, recipientW: string): Promise<ExecutedBuyResult> {
+  async executeBuy(
+    quote: BuyQuoteResult,
+    recipientW: string,
+    _preparedStorage?: PreparedBuyStorage,
+    onBroadcast?: (txHash: string) => void,
+  ): Promise<ExecutedBuyResult> {
     const t0 = performance.now();
     const ctx = quote.rawContext as { amountLamports: string; slippageBps: number };
     const mint = new PublicKey(quote.tokenOut);
@@ -796,7 +803,7 @@ export class SolanaExecutor implements ChainExecutor {
     let checks: { rpc: string; ok: boolean }[];
     let tokAmt = 0n;
     try {
-      const confirmed = await this.sendAndConfirm(buyTx);
+      const confirmed = await this.sendAndConfirm(buyTx, onBroadcast);
       sig = confirmed.sig;
       confirmedRpcUrl = confirmed.confirmedRpcUrl;
       checks = confirmed.checks;
