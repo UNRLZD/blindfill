@@ -27,7 +27,7 @@ services:
       DSTACK_SOCKET_PATH: /var/run/dstack.sock
       TLS_CERT_PATH: ${TLS_CERT_PATH:-/evidences/cert-${DOMAIN:-solver.unrealized.trade}.pem}
       TLS_PUBKEY_SHA256: ${TLS_PUBKEY_SHA256:-}
-      CORS_ORIGINS: ${CORS_ORIGINS:-https://confidential.unrealized.trade,https://blindfill.unrealized.trade,https://unrealized.trade,https://bnb.unrealized.trade,https://alpha.unrealized.trade}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://confidential.unrealized.trade},https://blindfill.unrealized.trade,https://unrealized.trade,https://bnb.unrealized.trade,https://alpha.unrealized.trade,https://admin.unrealized.trade
       BLINDFILL_TRUST_PROXY: ${BLINDFILL_TRUST_PROXY:-1}
       BETA_MAX_ACCOUNTS_PER_MULTI_CODE: ${BETA_MAX_ACCOUNTS_PER_MULTI_CODE:-500}
       ONECLICK_API_KEY: ${ONECLICK_API_KEY}
