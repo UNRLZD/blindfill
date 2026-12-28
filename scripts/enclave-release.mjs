@@ -28,6 +28,7 @@ const SIBLING_REPOS = {
   blindfill: BLINDFILL_ROOT,
   bnb: resolve(BLINDFILL_ROOT, "..", "blindfill-bnb"),
   terminal: resolve(BLINDFILL_ROOT, "..", "NEAR trading terminal"),
+  beta: resolve(BLINDFILL_ROOT, "..", "blindfill-beta"),
 };
 
 const HEX_64_RE = /^[0-9a-f]{64}$/;
@@ -56,7 +57,7 @@ function replaceConstant(content, pattern, replacement, label) {
 }
 
 /**
- * Syncs all 4 runtime client files from the canonical pin object.
+ * Syncs all 5 runtime client files from the canonical pin object.
  * Returns the list of modified file paths.
  */
 export function syncRuntimeClients(pin, repos = SIBLING_REPOS) {
@@ -147,8 +148,8 @@ export function syncRuntimeClients(pin, repos = SIBLING_REPOS) {
   }
 
   // 4. UNRLZD/terminal — apps/admin/src/blindfill/api.ts
-  const adminApiPath = join(repos.terminal, "apps/admin/src/blindfill/api.ts");
-  if (existsSync(adminApiPath)) {
+  const adminApiPath = repos.terminal ? join(repos.terminal, "apps/admin/src/blindfill/api.ts") : null;
+  if (adminApiPath && existsSync(adminApiPath)) {
     const orig = readFileSync(adminApiPath, "utf8");
     let next = replaceConstant(
       orig,
@@ -171,6 +172,36 @@ export function syncRuntimeClients(pin, repos = SIBLING_REPOS) {
     if (next !== orig) {
       writeFileSync(adminApiPath, next, "utf8");
       updated.push(adminApiPath);
+    }
+  }
+
+  // 5. UNRLZD/blindfill-beta — apps/terminal/src/private/report.ts (RELEASE: mrtd, rtmr3, updatedAt)
+  const betaReportPath = repos.beta ? join(repos.beta, "apps/terminal/src/private/report.ts") : null;
+  if (betaReportPath && existsSync(betaReportPath)) {
+    const orig = readFileSync(betaReportPath, "utf8");
+    let next = replaceConstant(
+      orig,
+      /(mrtd:\s*")[0-9a-f]{96}(")/,
+      `$1${pin.mrtd}$2`,
+      "blindfill-beta/apps/terminal/src/private/report.ts mrtd",
+    );
+    next = replaceConstant(
+      next,
+      /(rtmr3:\s*")[0-9a-f]{96}(")/,
+      `$1${pin.rtmr3}$2`,
+      "blindfill-beta/apps/terminal/src/private/report.ts rtmr3",
+    );
+    if (typeof pin.updatedAt === "string" && pin.updatedAt.trim()) {
+      next = replaceConstant(
+        next,
+        /(updatedAt:\s*")[^"]+(")/,
+        `$1${pin.updatedAt.trim()}$2`,
+        "blindfill-beta/apps/terminal/src/private/report.ts updatedAt",
+      );
+    }
+    if (next !== orig) {
+      writeFileSync(betaReportPath, next, "utf8");
+      updated.push(betaReportPath);
     }
   }
 
@@ -198,8 +229,8 @@ export function scanRepoForDrift(repoPath, pin) {
     );
 
   const solverDigestRe = /blindfill-solver@(sha256:[0-9a-f]{64})/g;
-  const composeLitRe = /(?:PINNED_TDX_COMPOSE_HASH|composeHash|compose_hash)[^\n]{0,40}?([0-9a-f]{64})/gi;
-  const rtmr3LitRe = /(?:PINNED_TDX_RTMR3|rtmr3|RTMR3)[^\n]{0,40}?([0-9a-f]{96})/gi;
+  const composeLitRe = /(?:PINNED_TDX_COMPOSE_HASH|composeHash|compose_hash)(?:[^\n]{0,40}?|:\s*["'])([0-9a-f]{64})/gi;
+  const rtmr3LitRe = /(?:PINNED_TDX_RTMR3|rtmr3|RTMR3)(?:[^\n]{0,40}?|:\s*["'])([0-9a-f]{96})/gi;
 
   for (const rel of files) {
     const abs = join(repoPath, rel);
@@ -299,12 +330,16 @@ async function runCheck({ skipLive = false } = {}) {
     }
   }
 
-  // Verify all 4 runtime clients match enclave-pin.json
+  // Verify all 5 runtime clients match enclave-pin.json
   const clientChecks = [
     { path: join(SIBLING_REPOS.blindfill, "apps/poc/src/api.ts"), keys: [pin.mrtd, pin.composeHash, pin.rtmr3] },
     { path: join(SIBLING_REPOS.blindfill, "packages/sdk/bin/blindfill.mjs"), keys: [pin.mrtd, pin.composeHash, pin.rtmr3] },
     { path: join(SIBLING_REPOS.bnb, "src/lib/constants.ts"), keys: [pin.mrtd, pin.composeHash, pin.rtmr3] },
     { path: join(SIBLING_REPOS.terminal, "apps/admin/src/blindfill/api.ts"), keys: [pin.mrtd, pin.composeHash, pin.rtmr3] },
+    {
+      path: join(SIBLING_REPOS.beta, "apps/terminal/src/private/report.ts"),
+      keys: [pin.mrtd, pin.rtmr3, ...(typeof pin.updatedAt === "string" && pin.updatedAt.trim() ? [pin.updatedAt.trim()] : [])],
+    },
   ];
   for (const c of clientChecks) {
     if (!existsSync(c.path)) {
@@ -319,7 +354,7 @@ async function runCheck({ skipLive = false } = {}) {
     }
   }
 
-  // Whole-repo drift scan across all 3 repos
+  // Whole-repo drift scan across all checked-out sibling repos
   for (const [name, repoPath] of Object.entries(SIBLING_REPOS)) {
     if (!existsSync(repoPath)) {
       warnings.push(`Sibling repo not found: ${name} (${repoPath})`);
@@ -415,7 +450,7 @@ async function runSync() {
   console.log(`Updated ${PIN_PATH}`);
   const changed = syncRuntimeClients(nextPin);
   for (const f of changed) console.log(`Synced ${f}`);
-  if (changed.length === 0) console.log("All 4 runtime clients already match live enclave.");
+  if (changed.length === 0) console.log("All 5 runtime clients already match live enclave.");
 }
 
 async function runDeploy(digest) {
