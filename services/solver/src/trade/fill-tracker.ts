@@ -31,6 +31,17 @@ export class FillTracker {
     return rec.events.some((ev) => isFillEventTerminal(ev));
   }
 
+  /** Returns true if this account currently has a non-terminal in-flight buy/sell or settling credit. */
+  hasActiveFillForAccount(farAccountId: string): boolean {
+    const norm = farAccountId.trim().toLowerCase();
+    for (const rec of this.records.values()) {
+      if (rec.farAccountId === norm && rec.events.length > 0 && !this.isTerminal(rec)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   prune(nowMs = Date.now()): void {
     for (const [qid, rec] of this.records.entries()) {
       if (rec.subscribers.size === 0 && nowMs - rec.updatedAtMs > FILL_TRACKER_TTL_MS) {

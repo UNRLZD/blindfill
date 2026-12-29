@@ -51,6 +51,8 @@ export interface InviteTelemetryRow {
   readonly firstLoginAt: string | null;
   readonly lastActiveAt: string | null;
   readonly hasBoundKey: boolean;
+  readonly portableKey?: boolean;
+  readonly resetEpoch?: number;
   readonly farAccountIdPrefix: string | null;
 }
 
@@ -59,9 +61,26 @@ interface PersistedInviteUsage {
   fundedInitialUsd: number;
   swapTimestampsMs: number[];
   boundFarAccountId?: string;
+  portableKey?: boolean;
+  resetEpoch?: number;
   firstLoginAtMs?: number;
   lastActiveAtMs?: number;
   totalSwapCount?: number;
+}
+
+export interface ReclaimableDemoKey {
+  readonly inviteId: string;
+  readonly code: string;
+  readonly rootBytes: Uint8Array;
+  readonly farAccountId: string;
+  readonly resetEpoch: number;
+}
+
+export interface ResetDemoInviteResult {
+  readonly inviteId: string;
+  readonly code: string;
+  readonly resetEpoch: number;
+  readonly hadBoundKey: boolean;
 }
 
 const FAR_ACCOUNT_ID_RE = /^[0-9a-f]{64}$/i;
@@ -105,6 +124,7 @@ export class DemoGuard {
   private readonly persistedUsage = new Map<string, PersistedInviteUsage>();
   private readonly persistedDynamic = new Map<string, PersistedDynamicDemoInvite>();
   private readonly inFlightFunding = new Set<string>();
+  private readonly inFlightReclaim = new Set<string>();
   private readonly statePath?: string;
   private readonly dynamicPath?: string;
   private paused = false;
@@ -112,6 +132,7 @@ export class DemoGuard {
   readonly maxBudgetUsd: number;
   readonly maxSwapUsd: number;
   readonly maxSwapsPerHour: number;
+  readonly portableDemoKeys: boolean;
 
   private sealKey(): Buffer {
     return createHash("sha256").update("blindfill-demo-code-v1:").update(this.masterSecret).digest();
@@ -148,12 +169,14 @@ export class DemoGuard {
     readonly maxBudgetUsd?: number;
     readonly maxSwapUsd?: number;
     readonly maxSwapsPerHour?: number;
+    readonly portableDemoKeys?: boolean;
     readonly stateDir?: string;
   }) {
     this.masterSecret = opts.masterSecret;
     this.maxBudgetUsd = opts.maxBudgetUsd ?? 10;
     this.maxSwapUsd = opts.maxSwapUsd ?? 5;
     this.maxSwapsPerHour = opts.maxSwapsPerHour ?? 30;
+    this.portableDemoKeys = Boolean(opts.portableDemoKeys);
     for (let i = 0; i < opts.inviteCodes.length; i++) {
       const code = opts.inviteCodes[i]!;
       const id = `invite-${i + 1}-${createHmac("sha256", this.masterSecret).update(code).digest("hex").slice(0, 8)}`;
@@ -212,12 +235,19 @@ export class DemoGuard {
             typeof v.firstLoginAtMs === "number" && Number.isFinite(v.firstLoginAtMs) ? v.firstLoginAtMs : undefined;
           const lastActiveAtMs =
             typeof v.lastActiveAtMs === "number" && Number.isFinite(v.lastActiveAtMs) ? v.lastActiveAtMs : undefined;
+          const resetEpoch =
+            typeof v.resetEpoch === "number" && Number.isInteger(v.resetEpoch) && v.resetEpoch > 0
+              ? v.resetEpoch
+              : undefined;
+          const portableKey = v.portableKey === true ? true : undefined;
           this.persistedUsage.set(k, {
             spentUsd: typeof v.spentUsd === "number" && Number.isFinite(v.spentUsd) ? v.spentUsd : 0,
             fundedInitialUsd: typeof v.fundedInitialUsd === "number" && Number.isFinite(v.fundedInitialUsd) ? v.fundedInitialUsd : 0,
             swapTimestampsMs,
             totalSwapCount,
             ...(bound ? { boundFarAccountId: bound } : {}),
+            ...(portableKey ? { portableKey } : {}),
+            ...(resetEpoch !== undefined ? { resetEpoch } : {}),
             ...(firstLoginAtMs !== undefined ? { firstLoginAtMs } : {}),
             ...(lastActiveAtMs !== undefined ? { lastActiveAtMs } : {}),
           });
@@ -304,9 +334,17 @@ export class DemoGuard {
 
     const trimmedClientId = typeof clientFarAccountId === "string" ? clientFarAccountId.trim() : "";
     const existingUsage = this.persistedUsage.get(matchedId);
+    const resetEpoch = existingUsage?.resetEpoch ?? 0;
     // Preserve pre-existing funded legacy invites (`fundedInitialUsd > 0 && !boundFarAccountId`) even when
     // browsers start sending `clientFarAccountId`, so already-funded accounts (e.g. vcCode/qaCode) are never orphaned.
-    const preserveLegacyFunded = Boolean(existingUsage && existingUsage.fundedInitialUsd > 0 && !existingUsage.boundFarAccountId);
+    const preserveLegacyFunded = Boolean(
+      existingUsage && existingUsage.fundedInitialUsd > 0 && !existingUsage.boundFarAccountId && !existingUsage.portableKey && resetEpoch === 0,
+    );
+    const usePortableDeterministic = Boolean(
+      !existingUsage?.boundFarAccountId &&
+        !preserveLegacyFunded &&
+        (existingUsage?.portableKey || this.portableDemoKeys),
+    );
 
     if (trimmedClientId.length > 0) {
       if (!FAR_ACCOUNT_ID_RE.test(trimmedClientId)) {
@@ -314,7 +352,7 @@ export class DemoGuard {
       }
     }
 
-    if (trimmedClientId.length > 0 && !preserveLegacyFunded) {
+    if (trimmedClientId.length > 0 && !preserveLegacyFunded && !usePortableDeterministic) {
       const normalizedClientId = trimmedClientId.toLowerCase();
       const baseSwapTimestamps = existingUsage?.swapTimestampsMs ?? [];
       const usage: PersistedInviteUsage = {
@@ -323,6 +361,7 @@ export class DemoGuard {
         swapTimestampsMs: baseSwapTimestamps,
         totalSwapCount: existingUsage?.totalSwapCount ?? baseSwapTimestamps.length,
         boundFarAccountId: existingUsage?.boundFarAccountId ?? normalizedClientId,
+        ...(resetEpoch > 0 ? { resetEpoch } : {}),
         firstLoginAtMs: existingUsage?.firstLoginAtMs ?? nowMs,
         lastActiveAtMs: nowMs,
       };
@@ -375,6 +414,8 @@ export class DemoGuard {
       swapTimestampsMs: baseSwapTimestamps,
       totalSwapCount: existingUsage?.totalSwapCount ?? baseSwapTimestamps.length,
       ...(existingUsage?.boundFarAccountId ? { boundFarAccountId: existingUsage.boundFarAccountId } : {}),
+      ...(usePortableDeterministic ? { portableKey: true } : {}),
+      ...(resetEpoch > 0 ? { resetEpoch } : {}),
       firstLoginAtMs: existingUsage?.firstLoginAtMs ?? nowMs,
       lastActiveAtMs: nowMs,
     };
@@ -384,11 +425,22 @@ export class DemoGuard {
     const existing = this.sessionsByInvite.get(matchedId);
     if (existing && existing.disposableRootHex !== "") return existing;
 
-    // Legacy CLI / test fallback when clientFarAccountId is omitted: derive isolated disposable demo root per invite.
-    const rawRoot = createHmac("sha256", this.masterSecret).update(`disposable-root:${matchedId}`).digest();
-    const disposableRoot = expandRootSeed(new Uint8Array(rawRoot), "demo-invite-root");
+    // Portable incognito-safe demo root (32-byte / 64-hex, works across all 4 clients & CLI)
+    // OR legacy 64-byte root when preserving pre-existing legacy invites / default test mode.
+    const disposableRoot = usePortableDeterministic
+      ? new Uint8Array(
+          createHmac("sha256", this.masterSecret)
+            .update(`demo-portable-root:${matchedId}:v${resetEpoch}`)
+            .digest(),
+        )
+      : expandRootSeed(
+          new Uint8Array(createHmac("sha256", this.masterSecret).update(`disposable-root:${matchedId}`).digest()),
+          "demo-invite-root",
+        );
     const far = deriveFarAccount(disposableRoot);
-    const sessionToken = createHmac("sha256", this.masterSecret).update(`session:${matchedId}:${nowMs}`).digest("hex");
+    const sessionToken = createHmac("sha256", this.masterSecret)
+      .update(`session:${matchedId}:v${resetEpoch}:${nowMs}`)
+      .digest("hex");
     const isBoundElsewhere = Boolean(usage.boundFarAccountId && usage.boundFarAccountId !== far.account.accountId.toLowerCase());
 
     const session: DemoSession = {
@@ -409,6 +461,136 @@ export class DemoGuard {
     return session;
   }
 
+  private resolveConfiguredInvite(codeOrInviteId: string): { readonly inviteId: string; readonly code: string } | null {
+    const trimmed = codeOrInviteId.trim();
+    if (!trimmed) return null;
+    for (const row of this.configuredInvites) {
+      if (row.inviteId === trimmed || row.code === trimmed) {
+        return { inviteId: row.inviteId, code: row.code };
+      }
+    }
+    return null;
+  }
+
+  /** Returns true when the invite is currently bound to a browser-only key that the enclave does not hold. */
+  isBrowserBound(codeOrInviteId: string): boolean {
+    const matched = this.resolveConfiguredInvite(codeOrInviteId);
+    if (!matched) return false;
+    return Boolean(this.persistedUsage.get(matched.inviteId)?.boundFarAccountId);
+  }
+
+  /** Atomically locks an invite during admin reclaim/reset so concurrent logins cannot race and fund it. */
+  tryBeginReclaim(codeOrInviteId: string): { readonly inviteId: string; readonly code: string } | null {
+    const matched = this.resolveConfiguredInvite(codeOrInviteId);
+    if (!matched) return null;
+    if (this.inFlightFunding.has(matched.inviteId) || this.inFlightReclaim.has(matched.inviteId)) {
+      throw new Error("Invite has an in-flight funding or reclaim operation — retry in a few seconds");
+    }
+    this.inFlightReclaim.add(matched.inviteId);
+    return matched;
+  }
+
+  endReclaim(inviteId: string): void {
+    this.inFlightReclaim.delete(inviteId);
+  }
+
+  /** Returns current resetEpoch (0 for never-reset invites). */
+  getResetEpoch(codeOrInviteId: string): number {
+    const matched = this.resolveConfiguredInvite(codeOrInviteId);
+    if (!matched) return 0;
+    return this.persistedUsage.get(matched.inviteId)?.resetEpoch ?? 0;
+  }
+
+  /** Returns the enclave-derived root for any portable or legacy server-derived invite so unused faucet USDC can be reclaimed. */
+  getReclaimableDemoRoot(codeOrInviteId: string, epochOverride?: number): ReclaimableDemoKey | null {
+    const matched = this.resolveConfiguredInvite(codeOrInviteId);
+    if (!matched) return null;
+    const usage = this.persistedUsage.get(matched.inviteId);
+    if (epochOverride !== undefined) {
+      if (!Number.isInteger(epochOverride) || epochOverride < 0) return null;
+      const rootBytes =
+        epochOverride === 0 && !usage?.portableKey && !this.portableDemoKeys
+          ? expandRootSeed(
+              new Uint8Array(createHmac("sha256", this.masterSecret).update(`disposable-root:${matched.inviteId}`).digest()),
+              "demo-invite-root",
+            )
+          : new Uint8Array(
+              createHmac("sha256", this.masterSecret)
+                .update(`demo-portable-root:${matched.inviteId}:v${epochOverride}`)
+                .digest(),
+            );
+      const far = deriveFarAccount(rootBytes);
+      return {
+        inviteId: matched.inviteId,
+        code: matched.code,
+        rootBytes,
+        farAccountId: far.account.accountId,
+        resetEpoch: epochOverride,
+      };
+    }
+    if (!usage || usage.boundFarAccountId || (usage.fundedInitialUsd <= 0 && !usage.firstLoginAtMs)) return null;
+    const resetEpoch = usage.resetEpoch ?? 0;
+    const isPortable = Boolean(usage.portableKey || (this.portableDemoKeys && resetEpoch > 0));
+    const rootBytes = isPortable
+      ? new Uint8Array(
+          createHmac("sha256", this.masterSecret)
+            .update(`demo-portable-root:${matched.inviteId}:v${resetEpoch}`)
+            .digest(),
+        )
+      : expandRootSeed(
+          new Uint8Array(createHmac("sha256", this.masterSecret).update(`disposable-root:${matched.inviteId}`).digest()),
+          "demo-invite-root",
+        );
+    const far = deriveFarAccount(rootBytes);
+    return {
+      inviteId: matched.inviteId,
+      code: matched.code,
+      rootBytes,
+      farAccountId: far.account.accountId,
+      resetEpoch,
+    };
+  }
+
+  /**
+   * Resets a demo invite cleanly so it can be reused with a fresh key (`resetEpoch + 1`) and fresh faucet budget.
+   * Purges all active in-memory sessions and clears `boundFarAccountId`.
+   */
+  resetInvite(codeOrInviteId: string): ResetDemoInviteResult {
+    const matched = this.resolveConfiguredInvite(codeOrInviteId);
+    if (!matched) {
+      throw new Error(`Unknown demo invite: ${codeOrInviteId}`);
+    }
+    if (this.inFlightFunding.has(matched.inviteId)) {
+      throw new Error("Invite is currently funding — retry reset in a few seconds");
+    }
+    const prev = this.persistedUsage.get(matched.inviteId);
+    const nextEpoch = (prev?.resetEpoch ?? 0) + 1;
+    const hadBoundKey = Boolean(prev?.boundFarAccountId);
+    this.sessionsByInvite.delete(matched.inviteId);
+    for (const [tok, sess] of this.sessionsByToken.entries()) {
+      if (sess.inviteId === matched.inviteId) this.sessionsByToken.delete(tok);
+    }
+    for (const [k, sess] of this.sessionsByInviteAndAccount.entries()) {
+      if (sess.inviteId === matched.inviteId) this.sessionsByInviteAndAccount.delete(k);
+    }
+    const nextUsage: PersistedInviteUsage = {
+      spentUsd: 0,
+      fundedInitialUsd: 0,
+      swapTimestampsMs: [],
+      totalSwapCount: 0,
+      resetEpoch: nextEpoch,
+      ...(this.portableDemoKeys ? { portableKey: true } : {}),
+    };
+    this.persistedUsage.set(matched.inviteId, nextUsage);
+    this.persistUsage();
+    return {
+      inviteId: matched.inviteId,
+      code: matched.code,
+      resetEpoch: nextEpoch,
+      hadBoundKey,
+    };
+  }
+
   getSession(token: string | undefined): DemoSession | null {
     if (!token) return null;
     return this.sessionsByToken.get(token) ?? null;
@@ -416,7 +598,7 @@ export class DemoGuard {
 
   /** Atomically claims initial invite funding lock BEFORE awaiting network I/O (prevents parallel login drain & cross-browser double-funding). */
   tryBeginFunding(inviteId: string, farAccountId?: string): boolean {
-    if (this.inFlightFunding.has(inviteId)) return false;
+    if (this.inFlightFunding.has(inviteId) || this.inFlightReclaim.has(inviteId)) return false;
     const cur = this.sessionsByInvite.get(inviteId);
     const usage = this.persistedUsage.get(inviteId);
     if (!cur && !usage) return false;
@@ -451,6 +633,8 @@ export class DemoGuard {
       swapTimestampsMs,
       totalSwapCount: prevUsage?.totalSwapCount ?? swapTimestampsMs.length,
       ...(prevUsage?.boundFarAccountId ? { boundFarAccountId: prevUsage.boundFarAccountId } : {}),
+      ...(prevUsage?.portableKey ? { portableKey: true } : {}),
+      ...(prevUsage?.resetEpoch ? { resetEpoch: prevUsage.resetEpoch } : {}),
       ...(prevUsage?.firstLoginAtMs !== undefined ? { firstLoginAtMs: prevUsage.firstLoginAtMs } : {}),
       lastActiveAtMs: nowMs,
     };
@@ -511,6 +695,8 @@ export class DemoGuard {
       swapTimestampsMs: nextTimestamps,
       totalSwapCount: prevTotalSwapCount + 1,
       ...(prevUsage?.boundFarAccountId ? { boundFarAccountId: prevUsage.boundFarAccountId } : {}),
+      ...(prevUsage?.portableKey ? { portableKey: true } : {}),
+      ...(prevUsage?.resetEpoch ? { resetEpoch: prevUsage.resetEpoch } : {}),
       ...(prevUsage?.firstLoginAtMs !== undefined ? { firstLoginAtMs: prevUsage.firstLoginAtMs } : {}),
       lastActiveAtMs: nowMs,
     };
@@ -565,6 +751,8 @@ export class DemoGuard {
         firstLoginAt: usage?.firstLoginAtMs != null ? new Date(usage.firstLoginAtMs).toISOString() : null,
         lastActiveAt: usage?.lastActiveAtMs != null ? new Date(usage.lastActiveAtMs).toISOString() : null,
         hasBoundKey: Boolean(boundFarAccountId),
+        portableKey: Boolean(!boundFarAccountId && (usage?.portableKey || this.portableDemoKeys)),
+        ...(usage?.resetEpoch ? { resetEpoch: usage.resetEpoch } : {}),
         farAccountIdPrefix: boundFarAccountId ? boundFarAccountId.slice(0, 12) : null,
       };
     });

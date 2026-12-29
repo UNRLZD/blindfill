@@ -107,6 +107,7 @@ export interface SolverConfig {
   readonly demoMaxSessionUsd: number;
   readonly demoMaxSwapUsd: number;
   readonly demoMaxSwapsPerHour: number;
+  readonly demoPortableKeys?: boolean;
   readonly betaInviteCodes: readonly string[];
   readonly betaMaxSwapUsd: number;
   readonly betaMaxSwapsPerHour: number;
@@ -173,9 +174,10 @@ export function loadConfigFromEnv(env: Record<string, string | undefined> = proc
     farUsdcAssetId: env.FAR_USDC_ASSET ?? DEFAULT_FAR_USDC,
     solverSpreadBps: Number(env.SOLVER_SPREAD_BPS ?? "25"),
     fees,
-    demoMaxSessionUsd: Number(env.DEMO_MAX_SESSION_USD ?? "10"),
+    demoMaxSessionUsd: Number(env.DEMO_MAX_SESSION_USD ?? "5"),
     demoMaxSwapUsd: Number(env.DEMO_MAX_SWAP_USD ?? "5"),
     demoMaxSwapsPerHour: Number(env.DEMO_MAX_SWAPS_PER_HOUR ?? "30"),
+    demoPortableKeys: env.DEMO_PORTABLE_KEYS === "true" || env.DEMO_PORTABLE_KEYS === "1",
     betaInviteCodes: betaInviteRaw.split(",").map((s) => s.trim()).filter(Boolean),
     betaMaxSwapUsd: parseBoundedPositiveNum(env.BETA_MAX_SWAP_USD, 500, 1, 50_000),
     betaMaxSwapsPerHour: Math.floor(parseBoundedPositiveNum(env.BETA_MAX_SWAPS_PER_HOUR, 120, 1, 10_000)),

@@ -691,7 +691,7 @@ describe("BlindFill POC app", () => {
       [
         "Run:",
         `BLINDFILL_DEMO_ROOT=${root} npx -y ${pinnedPkg} --code=${code} --json`,
-        "Verify the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $10 demo session, and share the explorer links.",
+        "Verify the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $5 demo session, and share the explorer links.",
       ].join("\n"),
     );
     expect(agentTrade).not.toContain("git clone");

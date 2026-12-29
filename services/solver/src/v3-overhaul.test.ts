@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { Keypair } from "@solana/web3.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { keccak256, parseEther } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
@@ -16,6 +20,7 @@ import { DemoGuard } from "./demo-guard.js";
 import { EvmExecutor } from "./executors/evm.js";
 import { BroadcastError } from "./executors/interface.js";
 import { resetNativePriceCacheForTests, warmNativeUsdPrices } from "./executors/price-cache.js";
+import { AsyncKeyedMutex } from "./fs-atomic.js";
 import { FloatLedger } from "./ledger/float-ledger.js";
 import { createSolverServer } from "./server.js";
 import { OneClickFarTransport, type JournalObligation } from "./settlement/oneclick-far.js";
@@ -849,5 +854,239 @@ describe("Phase 2 Solver v3 Overhaul — Speed, Security & Modular Architecture"
     const internal = (far as unknown as { inFlight: Map<string, JournalObligation> }).inFlight.get("sell_q1");
     expect(internal?.state).toBe("SELL_CREDIT_PENDING");
     expect(internal?.refundDepositAddress).toBeUndefined();
+  });
+
+  it("portable $5 demo invites work across incognito browsers without losing keys, and POST /v1/admin/demo-invites/reclaim sweeps & resets cleanly", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "bf-portable-demo-"));
+    const demoGuard = new DemoGuard({
+      masterSecret: "test-portable-secret-123",
+      inviteCodes: ["PORTABLE-DEMO-01", "LEGACY-BOUND-01"],
+      maxBudgetUsd: 5,
+      maxSwapUsd: 5,
+      portableDemoKeys: true,
+      stateDir: tmpDir,
+    });
+
+    // Seed LEGACY-BOUND-01 as an existing browser-bound invite before upgrade
+    const legacyBoundGuard = new DemoGuard({
+      masterSecret: "test-portable-secret-123",
+      inviteCodes: ["PORTABLE-DEMO-01", "LEGACY-BOUND-01"],
+      maxBudgetUsd: 10,
+      portableDemoKeys: false,
+      stateDir: tmpDir,
+    });
+    const oldBrowserFar = "b".repeat(64);
+    const oldSess = legacyBoundGuard.authenticateInvite("LEGACY-BOUND-01", oldBrowserFar);
+    expect(oldSess.disposableRootHex).toBe("");
+    expect(oldSess.boundFarAccountId).toBe(oldBrowserFar);
+    legacyBoundGuard.markFunded(oldSess.sessionToken, 10);
+
+    // Reload with portableDemoKeys=true + $5 cap
+    const reloadedGuard = new DemoGuard({
+      masterSecret: "test-portable-secret-123",
+      inviteCodes: ["PORTABLE-DEMO-01", "LEGACY-BOUND-01"],
+      maxBudgetUsd: 5,
+      maxSwapUsd: 5,
+      portableDemoKeys: true,
+      stateDir: tmpDir,
+    });
+
+    // 1) Existing browser-bound invite stays preserved until explicitly reset
+    const preservedBound = reloadedGuard.authenticateInvite("LEGACY-BOUND-01", oldBrowserFar);
+    expect(preservedBound.disposableRootHex).toBe("");
+    expect(preservedBound.boundFarAccountId).toBe(oldBrowserFar);
+
+    // 2) Brand-new portable invite returns consistent 64-hex root across DIFFERENT incognito browsers (never locks!)
+    const incogA = reloadedGuard.authenticateInvite("PORTABLE-DEMO-01", "1".repeat(64));
+    expect(incogA.disposableRootHex).toMatch(/^[0-9a-f]{64}$/);
+    expect(incogA.boundFarAccountId).toBeUndefined();
+    expect(incogA.budgetCapUsd).toBe(5);
+    expect(reloadedGuard.tryBeginFunding(incogA.inviteId, incogA.farAccountId)).toBe(true);
+    reloadedGuard.finishFunding(incogA.inviteId, 5, true);
+
+    const incogB = reloadedGuard.authenticateInvite("PORTABLE-DEMO-01", "2".repeat(64));
+    expect(incogB.disposableRootHex).toBe(incogA.disposableRootHex);
+    expect(incogB.farAccountId).toBe(incogA.farAccountId);
+    expect(reloadedGuard.tryBeginFunding(incogB.inviteId, incogB.farAccountId)).toBe(false);
+
+    // 3) Admin reclaim endpoint: 403 without admin token; reclaims & resets portable + resets old browser-bound to portable!
+    const faucetFarId = "f".repeat(64);
+    const origFetch = globalThis.fetch;
+    let submittedTransfer = false;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("fastnear.com") || u.includes("rpc.mainnet.near.org")) {
+        return new Response(
+          JSON.stringify({ result: { result: Array.from(new TextEncoder().encode('"252812b3"')) } }),
+          { status: 200 },
+        );
+      }
+      if (u.startsWith("https://1click.chaindefuser.com/")) {
+        if (u.endsWith("/v0/auth/authenticate")) {
+          return new Response(JSON.stringify({ accessToken: "jwt-1" }), { status: 200 });
+        }
+        if (u.includes("/v0/account/balances")) {
+          return new Response(
+            JSON.stringify({
+              balances: [{ tokenId: DEFAULT_FAR_USDC, available: "4750000" }],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.endsWith("/v0/quote")) {
+          const reqBody = JSON.parse(String(init?.body ?? "{}")) as { recipient?: string; amount?: string };
+          expect(reqBody.recipient).toBe(faucetFarId);
+          expect(reqBody.amount).toBe("4750000");
+          return new Response(
+            JSON.stringify({
+              quote: {
+                depositAddress: "reclaim_dep_1",
+                amountIn: "4750000",
+                amountOut: "4750000",
+                minAmountOut: "4750000",
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.endsWith("/v0/generate-intent")) {
+          const reqBody = JSON.parse(String(init?.body ?? "{}")) as { signerId?: string };
+          return new Response(
+            JSON.stringify({
+              intent: {
+                standard: "raw_ed25519",
+                payload: JSON.stringify({
+                  verifying_contract: "intents.far",
+                  signer_id: reqBody.signerId,
+                  deadline: new Date(Date.now() + 60_000).toISOString(),
+                  nonce: "n1",
+                  intents: [{ intent: "transfer", receiver_id: "reclaim_dep_1", tokens: { [DEFAULT_FAR_USDC]: "4750000" } }],
+                }),
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.endsWith("/v0/submit-intent")) {
+          submittedTransfer = true;
+          return new Response(JSON.stringify({ intentHash: "ih_reclaim_1" }), { status: 200 });
+        }
+        if (u.includes("/v0/status")) {
+          return new Response(JSON.stringify({ status: "SUCCESS", swapDetails: { intentHashes: ["ih_reclaim_1"] } }), {
+            status: 200,
+          });
+        }
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const { config: testCfg } = loadConfigFromEnv({
+      BLINDFILL_INVITE_CODES: "PORTABLE-DEMO-01,LEGACY-BOUND-01",
+    });
+    const { server } = createSolverServer({
+      config: testCfg,
+      oneClickApiKey: "test-key",
+      founderAdminToken: "admin-secret-999",
+      demoModeOnly: true,
+      demoInitialFundUsd: 5,
+      settlement: {
+        mode: "far",
+        getSolverFarId: () => "e".repeat(64),
+        preparePaymentForQuote: vi.fn(),
+        submitUserPayment: vi.fn(),
+        waitFinality: vi.fn(),
+        creditUserPrivateBalance: vi.fn(),
+        refundUserPayment: vi.fn(),
+      } as never,
+      demoFaucetTransport: {
+        getSolverFarId: () => faucetFarId,
+        getSolverPrivateUsdcBalance: async () => 50_000_000n,
+        creditUserPrivateBalance: vi.fn(),
+      },
+      ledger: new FloatLedger(),
+      demoGuard: reloadedGuard,
+      executors: {},
+      chainMutex: new AsyncKeyedMutex(),
+      attestationProvider: { getAttestation: async () => ({ teeVerified: true, mode: "tdx" }) as never },
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      const denied = await fetch(`${base}/v1/admin/demo-invites/reclaim`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ codes: ["PORTABLE-DEMO-01"] }),
+      });
+      expect(denied.status).toBe(403);
+
+      const okRes = await fetch(`${base}/v1/admin/demo-invites/reclaim`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-admin-token": "admin-secret-999" },
+        body: JSON.stringify({ codes: ["PORTABLE-DEMO-01", "LEGACY-BOUND-01"], reset: true }),
+      });
+      expect(okRes.status).toBe(200);
+      const body = (await okRes.json()) as {
+        totalReclaimedUsd: number;
+        results: Array<{ code: string; reclaimedUsd: number; reclaimStatus: string; reset: boolean; resetEpoch: number }>;
+      };
+      expect(submittedTransfer).toBe(true);
+      expect(body.totalReclaimedUsd).toBe(4.75);
+      expect(body.results[0]).toMatchObject({
+        code: "PORTABLE-DEMO-01",
+        reclaimedUsd: 4.75,
+        reclaimStatus: "reclaimed",
+        reset: true,
+        resetEpoch: 1,
+      });
+      expect(body.results[1]).toMatchObject({
+        code: "LEGACY-BOUND-01",
+        reclaimedUsd: 0,
+        reclaimStatus: "browser_bound",
+        reset: true,
+        resetEpoch: 1,
+      });
+
+      // Stale retry with old expectedResetEpoch=0 is rejected cleanly (never double-resets a newly reused invite!)
+      const staleRes = await fetch(`${base}/v1/admin/demo-invites/reclaim`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-admin-token": "admin-secret-999" },
+        body: JSON.stringify({ codes: ["PORTABLE-DEMO-01"], reset: true, expectedResetEpoch: 0 }),
+      });
+      expect(staleRes.status).toBe(200);
+      const staleBody = (await staleRes.json()) as {
+        results: Array<{ reset: boolean; reclaimStatus: string; resetEpoch: number }>;
+      };
+      expect(staleBody.results[0]).toMatchObject({ reset: false, reclaimStatus: "failed", resetEpoch: 1 });
+
+      // Earlier-epoch recovery (`epoch: 0`) sweeps late funds from epoch 0 without advancing resetEpoch!
+      const priorRes = await fetch(`${base}/v1/admin/demo-invites/reclaim`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-admin-token": "admin-secret-999" },
+        body: JSON.stringify({ codes: ["PORTABLE-DEMO-01"], epoch: 0 }),
+      });
+      expect(priorRes.status).toBe(200);
+      const priorBody = (await priorRes.json()) as {
+        totalReclaimedUsd: number;
+        results: Array<{ reset: boolean; reclaimStatus: string; reclaimedUsd: number }>;
+      };
+      expect(priorBody.results[0]).toMatchObject({ reset: false, reclaimStatus: "reclaimed", reclaimedUsd: 4.75 });
+
+      // After reset: BOTH codes produce brand-new portable 64-hex keys and are eligible for fresh $5 funding!
+      const fresh1 = reloadedGuard.authenticateInvite("PORTABLE-DEMO-01", "3".repeat(64));
+      expect(fresh1.disposableRootHex).toMatch(/^[0-9a-f]{64}$/);
+      expect(fresh1.disposableRootHex).not.toBe(incogA.disposableRootHex);
+      expect(reloadedGuard.tryBeginFunding(fresh1.inviteId, fresh1.farAccountId)).toBe(true);
+
+      const fresh2 = reloadedGuard.authenticateInvite("LEGACY-BOUND-01", "4".repeat(64));
+      expect(fresh2.disposableRootHex).toMatch(/^[0-9a-f]{64}$/);
+      expect(fresh2.boundFarAccountId).toBeUndefined();
+      expect(reloadedGuard.tryBeginFunding(fresh2.inviteId, fresh2.farAccountId)).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+      server.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

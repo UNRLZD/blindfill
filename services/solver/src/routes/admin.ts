@@ -1,5 +1,12 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { b58Decode, type ChainId } from "@unrlzd/blindfill";
+import {
+  b58Decode,
+  ConfidentialIntentsRail,
+  deriveFarAccount,
+  verifyTransferIntentPayload,
+  type ChainId,
+} from "@unrlzd/blindfill";
+import { redactErrorText } from "../errors.js";
 import { atomicWriteJson } from "../fs-atomic.js";
 import { isValidAdminToken, logEvent, readBody, sendJson } from "../http/json.js";
 import type { SolverContext } from "./context.js";
@@ -133,6 +140,226 @@ export async function handleAdminRoutes(
     const minted = trimmedCodes.map((c) => demoGuard.addInvite(c));
     logEvent(30, "founder demo invites minted", { count: minted.length });
     sendJson(res, 200, { minted }, cors);
+    return true;
+  }
+
+  if (req.method === "POST" && path === "/v1/admin/demo-invites/reclaim") {
+    if (!isValidAdminToken(req, deps.founderAdminToken)) {
+      sendJson(res, 403, { error: "Forbidden" }, cors);
+      return true;
+    }
+    const body = await readBody<{
+      code?: string;
+      codes?: readonly string[];
+      inviteId?: string;
+      inviteIds?: readonly string[];
+      reset?: boolean;
+      expectedResetEpoch?: number;
+      epoch?: number;
+    }>(req);
+    const targetsRaw = [
+      ...(Array.isArray(body.codes) ? body.codes : typeof body.code === "string" ? [body.code] : []),
+      ...(Array.isArray(body.inviteIds) ? body.inviteIds : typeof body.inviteId === "string" ? [body.inviteId] : []),
+    ]
+      .map((s) => (typeof s === "string" ? s.trim() : ""))
+      .filter(Boolean);
+    const targets = [...new Set(targetsRaw)];
+    if (targets.length === 0 || targets.length > 50) {
+      sendJson(res, 400, { error: "Provide between 1 and 50 demo invite codes or inviteIds" }, cors);
+      return true;
+    }
+    const epochOverride =
+      typeof body.epoch === "number" && Number.isInteger(body.epoch) && body.epoch >= 0 ? body.epoch : undefined;
+    const expectedResetEpoch =
+      typeof body.expectedResetEpoch === "number" &&
+      Number.isInteger(body.expectedResetEpoch) &&
+      body.expectedResetEpoch >= 0
+        ? body.expectedResetEpoch
+        : undefined;
+    const shouldReset = epochOverride !== undefined ? false : body.reset !== false;
+    const faucetFarId = deps.demoFaucetTransport?.getSolverFarId() ?? deps.settlement.getSolverFarId();
+    const rail = new ConfidentialIntentsRail({
+      apiKey: deps.oneClickApiKey || undefined,
+      nearRpcUrl: config.nearRpcs[0],
+    });
+
+    const results: Array<{
+      readonly target: string;
+      readonly inviteId: string | null;
+      readonly code: string | null;
+      readonly reclaimedUsd: number;
+      readonly reclaimStatus: "reclaimed" | "empty" | "browser_bound" | "failed" | "not_found";
+      readonly reset: boolean;
+      readonly resetEpoch?: number;
+      readonly note: string;
+    }> = [];
+
+    for (const target of targets) {
+      let lockedInvite: { readonly inviteId: string; readonly code: string } | null = null;
+      try {
+        lockedInvite = demoGuard.tryBeginReclaim(target);
+      } catch (err) {
+        results.push({
+          target,
+          inviteId: null,
+          code: null,
+          reclaimedUsd: 0,
+          reclaimStatus: "failed",
+          reset: false,
+          note: redactErrorText(err).slice(0, 120),
+        });
+        continue;
+      }
+
+      if (!lockedInvite) {
+        results.push({
+          target,
+          inviteId: null,
+          code: null,
+          reclaimedUsd: 0,
+          reclaimStatus: "not_found",
+          reset: false,
+          note: `Unknown demo invite: ${target}`,
+        });
+        continue;
+      }
+
+      try {
+        const curEpoch = demoGuard.getResetEpoch(lockedInvite.inviteId);
+        if (expectedResetEpoch !== undefined && curEpoch !== expectedResetEpoch) {
+          results.push({
+            target,
+            inviteId: lockedInvite.inviteId,
+            code: lockedInvite.code,
+            reclaimedUsd: 0,
+            reclaimStatus: "failed",
+            reset: false,
+            resetEpoch: curEpoch,
+            note: `Invite epoch already changed (expected ${expectedResetEpoch}, current ${curEpoch}) — refresh before retrying`,
+          });
+          continue;
+        }
+
+        const reclaimable = demoGuard.getReclaimableDemoRoot(lockedInvite.inviteId, epochOverride);
+        const isBound = demoGuard.isBrowserBound(lockedInvite.inviteId);
+        let reclaimedUsd = 0;
+        let reclaimStatus: "reclaimed" | "empty" | "browser_bound" | "failed" | "not_found" = isBound
+          ? "browser_bound"
+          : "empty";
+        let note = "";
+
+        if (reclaimable && ctx.fillTracker.hasActiveFillForAccount(reclaimable.farAccountId)) {
+          reclaimable.rootBytes.fill(0);
+          results.push({
+            target,
+            inviteId: lockedInvite.inviteId,
+            code: lockedInvite.code,
+            reclaimedUsd: 0,
+            reclaimStatus: "failed",
+            reset: false,
+            resetEpoch: curEpoch,
+            note: "Invite has an active in-flight trade or settling credit — retry in a few seconds",
+          });
+          continue;
+        }
+
+        if (reclaimable) {
+          try {
+            const far = deriveFarAccount(reclaimable.rootBytes);
+            await rail.authenticate(far.account, (p) => far.signRawPayload(p));
+            const bals = await rail.getPrivateBalance(far.account);
+            const hit = bals.find(
+              (b) => b.tokenId === config.farUsdcAssetId || b.tokenId.endsWith(`:${config.farUsdcAssetId}`),
+            );
+            const availUnits = BigInt(hit?.available ?? 0);
+            if (availUnits >= 10_000n) {
+              const unsigned = await rail.createPaymentIntent({
+                from: far.account,
+                toFarAccountId: faucetFarId,
+                assetId: config.farUsdcAssetId,
+                amount: availUnits.toString(),
+              });
+              verifyTransferIntentPayload(
+                unsigned.payload,
+                far.account.accountId,
+                unsigned.depositAddress,
+                config.farUsdcAssetId,
+                availUnits.toString(),
+              );
+              const signed = far.signRawPayload(unsigned.payload);
+              await rail.submitPaymentIntent(signed);
+              const receipt = await rail.waitForStatus(unsigned.depositAddress, 25_000);
+              if (receipt.status !== "SUCCESS") {
+                reclaimStatus = "failed";
+                note = `Reclaim transfer ended ${receipt.status} — invite NOT reset so funds remain recoverable`;
+              } else {
+                reclaimedUsd = Number((Number(availUnits) / 1e6).toFixed(4));
+                reclaimStatus = "reclaimed";
+                note = `Swept $${reclaimedUsd.toFixed(2)} back to demo faucet`;
+              }
+            } else {
+              reclaimStatus = "empty";
+              note = "No remaining private USDC to reclaim";
+            }
+          } catch (err) {
+            reclaimStatus = "failed";
+            note = `Reclaim failed (${redactErrorText(err).slice(0, 120)}) — invite NOT reset`;
+          } finally {
+            reclaimable.rootBytes.fill(0);
+          }
+        } else {
+          note = isBound
+            ? "Browser-bound key (no server key held)"
+            : "Unfunded or already reset (no server balance to reclaim)";
+        }
+
+        if (shouldReset && reclaimStatus !== "failed") {
+          try {
+            const resetRes = demoGuard.resetInvite(lockedInvite.inviteId);
+            results.push({
+              target,
+              inviteId: resetRes.inviteId,
+              code: resetRes.code,
+              reclaimedUsd,
+              reclaimStatus,
+              reset: true,
+              resetEpoch: resetRes.resetEpoch,
+              note: note ? `${note}; invite reset` : "Invite reset",
+            });
+          } catch (err) {
+            results.push({
+              target,
+              inviteId: lockedInvite.inviteId,
+              code: lockedInvite.code,
+              reclaimedUsd,
+              reclaimStatus,
+              reset: false,
+              note: redactErrorText(err).slice(0, 120),
+            });
+          }
+        } else {
+          results.push({
+            target,
+            inviteId: lockedInvite.inviteId,
+            code: lockedInvite.code,
+            reclaimedUsd,
+            reclaimStatus,
+            reset: false,
+            note,
+          });
+        }
+      } finally {
+        demoGuard.endReclaim(lockedInvite.inviteId);
+      }
+    }
+
+    const totalReclaimedUsd = Number(results.reduce((sum, r) => sum + r.reclaimedUsd, 0).toFixed(4));
+    logEvent(30, "founder demo invites reclaim/reset", {
+      count: results.length,
+      totalReclaimedUsd,
+      resetCount: results.filter((r) => r.reset).length,
+    });
+    sendJson(res, 200, { totalReclaimedUsd, results }, cors);
     return true;
   }
 

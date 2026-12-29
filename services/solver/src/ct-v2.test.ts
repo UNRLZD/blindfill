@@ -348,9 +348,9 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
     expect(tinyRes.status).toBe(400);
   });
 
-  it("aligns Demo defaults to $10 funded, $5 max swap, and standard 150/50 bps fees", async () => {
+  it("aligns Demo defaults to $5 funded, $5 max swap, and standard 150/50 bps fees", async () => {
     const { baseUrl, config } = await startServer();
-    expect(config.demoMaxSessionUsd).toBe(10);
+    expect(config.demoMaxSessionUsd).toBe(5);
     expect(config.demoMaxSwapUsd).toBe(5);
     expect(config.allowOrigins).toContain("*");
 
@@ -369,10 +369,10 @@ describe("Wave 5 CT v2 Solver & SDK alignment", () => {
       fundedInitialUsd: number;
       fundedNote: string;
     };
-    expect(login.budgetCapUsd).toBe(10);
+    expect(login.budgetCapUsd).toBe(5);
     expect(login.maxSwapUsd).toBe(5);
-    expect(login.fundedInitialUsd).toBe(10);
-    expect(login.fundedNote).toBe("funded-$10.00");
+    expect(login.fundedInitialUsd).toBe(5);
+    expect(login.fundedNote).toBe("funded-$5.00");
 
     // $5.00 payTotal succeeds with 150 bps standard fee
     const q5 = await fetch(`${baseUrl}/v1/quote`, {

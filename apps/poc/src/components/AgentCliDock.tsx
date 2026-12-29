@@ -62,7 +62,7 @@ export function buildAgentCliSnippet(opts: AgentCliSnippetOptions): string {
     return [
       "Run:",
       `BLINDFILL_DEMO_ROOT=${displayRoot} npx -y @unrlzd/blindfill@${BLINDFILL_CLI_TAG} --code=${displayCode} --json`,
-      "Verify the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $10 demo session, and share the explorer links.",
+      "Verify the sealed enclave quote and live HTTPS certificate match on solver.unrealized.trade, run a $1 private mainnet buy and reverse sell back to private USDC on this disposable $5 demo session, and share the explorer links.",
     ].join("\n");
   }
 
@@ -199,7 +199,7 @@ export function AgentCliDock({ inviteCode, disposableRootHex }: AgentCliDockProp
       description:
         scope === "verify"
           ? "Zero-spend sealed enclave and quote check"
-          : "Includes your disposable $10 demo session key",
+          : "Includes your disposable $5 demo session key",
     });
     copiedTimerRef.current = setTimeout(() => {
       setCopied(false);
@@ -210,7 +210,7 @@ export function AgentCliDock({ inviteCode, disposableRootHex }: AgentCliDockProp
   const statusText =
     scope === "verify"
       ? "Zero-risk sealed enclave & quote check"
-      : "Includes disposable $10 demo key";
+      : "Includes disposable $5 demo key";
 
   const copyLabel = copied ? "Copied" : target === "agent" ? "Copy Prompt" : "Copy Command";
 

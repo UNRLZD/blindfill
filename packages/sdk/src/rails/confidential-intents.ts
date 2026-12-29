@@ -182,7 +182,10 @@ export class ConfidentialIntentsRail implements PrivacyRail {
       session.token,
     );
     if (!r.ok) throw new Error(`Balance query failed (${r.status}): ${r.data.message ?? "unknown"}`);
-    return (r.data.balances ?? []).map((b) => ({
+    if (!Array.isArray(r.data?.balances)) {
+      throw new Error("Balance query returned malformed payload (missing balances array)");
+    }
+    return r.data.balances.map((b) => ({
       tokenId: b.tokenId,
       available: b.available,
       source: "private" as const,

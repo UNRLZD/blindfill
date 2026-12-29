@@ -20,7 +20,7 @@ export async function handleAuthRoutes(
         : "existing-session";
     if (deps.demoFaucetTransport && demoGuard.tryBeginFunding(session.inviteId, session.farAccountId)) {
       let ok = false;
-      const targetUsd = Math.min(session.budgetCapUsd, deps.demoInitialFundUsd ?? 10);
+      const targetUsd = Math.min(session.budgetCapUsd, deps.demoInitialFundUsd ?? 5);
       const units = BigInt(Math.round(targetUsd * 1_000_000));
       try {
         const avail = await deps.demoFaucetTransport.getSolverPrivateUsdcBalance(config.farUsdcAssetId);
@@ -35,7 +35,7 @@ export async function handleAuthRoutes(
         demoGuard.finishFunding(session.inviteId, targetUsd, ok);
       }
     }
-    const cur = demoGuard.getSession(session.sessionToken)!;
+    const cur = demoGuard.getSession(session.sessionToken) ?? session;
     sendJson(
       res,
       200,

@@ -140,6 +140,7 @@ async function main() {
     maxBudgetUsd: config.demoMaxSessionUsd,
     maxSwapUsd: config.demoMaxSwapUsd,
     maxSwapsPerHour: config.demoMaxSwapsPerHour,
+    portableDemoKeys: config.demoPortableKeys,
     stateDir: config.journalDir,
   });
   const betaMasterSecret =
@@ -185,7 +186,7 @@ async function main() {
     relayApiKey: secrets.relayApiKey,
     founderAdminToken: process.env.FOUNDER_ADMIN_TOKEN,
     demoModeOnly: process.env.DEMO_MODE_ONLY !== "false",
-    demoInitialFundUsd: Number(process.env.DEMO_INITIAL_FUND_USD ?? "10"),
+    demoInitialFundUsd: Number(process.env.DEMO_INITIAL_FUND_USD ?? "5"),
     settlement,
     demoFaucetTransport,
     ledger,
