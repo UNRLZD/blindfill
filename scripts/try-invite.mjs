@@ -15,5 +15,8 @@ function isDirectRun() {
 }
 
 if (isDirectRun()) {
-  await main();
+  const result = await main();
+  if (result?.nymStarted) {
+    process.exit(process.exitCode ?? 0);
+  }
 }

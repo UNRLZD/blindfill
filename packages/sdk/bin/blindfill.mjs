@@ -80,6 +80,8 @@ Options:
   --rtmr3 <hex>              Override pinned 96-char Intel TDX hardware RTMR3 hex
   --compose-hash <hex>       Override pinned 64-char Phala dstack composeHash hex
   --via-proxy <url>          HTTP/HTTPS proxy URL for TLS peer cert CONNECT tunnel
+  --nym                      Route HTTP/RPC calls fail-closed through Nym 3-hop Mixnet
+  --nym-ipr <addr>           Optional Nym exit IPR address when using --nym
   --dry                      Verify attestation, login, quote, and payload only (0 spend)
   --buy-only                 Stop after buy fill without selling back to intents.far
   --json                     Emit single JSON object on stdout; logs go to stderr
@@ -111,6 +113,110 @@ class CliUsageError extends Error {
   }
 }
 
+class MixGuardBypassBlockedError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "MixGuardBypassBlockedError";
+    this.code = "MIXGUARD_BYPASS_BLOCKED";
+  }
+}
+
+const NYM_IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const NYM_NUMERIC_HOST_RE = /^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+))*$/i;
+const NYM_VALID_IP_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f:]{3,45})$/i;
+
+function buildNymAllowedHosts(solverUrl, env = process.env) {
+  const hosts = new Set(["solver.unrealized.trade", "confidential.unrealized.trade", "api.ipify.org"]);
+  try {
+    const parsedSolver = new URL(solverUrl);
+    if (parsedSolver.hostname) hosts.add(parsedSolver.hostname.toLowerCase());
+  } catch {
+    // parseArgs rejects invalid URLs before MixGuard runs
+  }
+  for (const chain of Object.keys(DEFAULT_PUBLIC_RPCS)) {
+    for (const rpcUrl of resolveRpcUrls(chain, env)) {
+      try {
+        const parsed = new URL(rpcUrl);
+        if (parsed.hostname) hosts.add(parsed.hostname.toLowerCase());
+      } catch {
+        // ignore invalid override entries
+      }
+    }
+  }
+  return hosts;
+}
+
+function validateNymCliUrl(rawUrl, allowedHosts) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl));
+  } catch {
+    throw new MixGuardBypassBlockedError(`MixGuard blocked malformed URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new MixGuardBypassBlockedError(
+      `MixGuard blocked non-HTTPS protocol "${parsed.protocol}" (only https: allowed with --nym).`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new MixGuardBypassBlockedError("MixGuard blocked URL containing embedded userinfo credentials.");
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host.includes(":") || host.startsWith("[") || host.endsWith("]")) {
+    throw new MixGuardBypassBlockedError(`MixGuard blocked literal IPv6/empty host "${host}".`);
+  }
+  if (NYM_IPV4_LITERAL_RE.test(host) || NYM_NUMERIC_HOST_RE.test(host)) {
+    throw new MixGuardBypassBlockedError(`MixGuard blocked literal IPv4/numeric host "${host}".`);
+  }
+  if (!allowedHosts.has(host)) {
+    throw new MixGuardBypassBlockedError(`MixGuard blocked unallowlisted host "${host}" under --nym.`);
+  }
+  return parsed;
+}
+
+function createCliNymFetch({ mixFetchFn, isReady, allowedHosts }) {
+  let routedRequests = 0;
+  let blockedAttempts = 0;
+  const guardedFetch = async (input, init = {}) => {
+    if (!isReady() || typeof mixFetchFn !== "function") {
+      blockedAttempts += 1;
+      throw new MixGuardBypassBlockedError(
+        "Nym Mixnet tunnel is not ready — clearnet fallback is blocked.",
+      );
+    }
+    const isReq = typeof Request !== "undefined" && input instanceof Request;
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input?.url;
+    let validated;
+    try {
+      validated = validateNymCliUrl(rawUrl, allowedHosts);
+    } catch (err) {
+      if (err instanceof MixGuardBypassBlockedError) blockedAttempts += 1;
+      throw err;
+    }
+    const method = (init?.method ?? (isReq ? input.method : "GET")).toUpperCase();
+    const guardedInit = isReq
+      ? {
+          method,
+          headers: init?.headers !== undefined ? new Headers(init.headers) : new Headers(input.headers),
+          body:
+            method === "GET" || method === "HEAD"
+              ? undefined
+              : init?.body !== undefined
+                ? init.body
+                : input.body != null
+                  ? await input.clone().arrayBuffer()
+                  : undefined,
+          signal: init?.signal !== undefined ? init.signal : input.signal,
+          redirect: "error",
+        }
+      : { ...init, redirect: "error" };
+    routedRequests += 1;
+    return mixFetchFn(validated.toString(), guardedInit);
+  };
+  guardedFetch.getStats = () => ({ routedRequests, blockedAttempts });
+  return guardedFetch;
+}
+
 function parseArgs(argv, env) {
   const opts = {
     code: typeof env.BLINDFILL_INVITE_CODE === "string" ? env.BLINDFILL_INVITE_CODE.trim() : "",
@@ -122,6 +228,8 @@ function parseArgs(argv, env) {
     rtmr3: PINNED_TDX_RTMR3,
     composeHash: PINNED_TDX_COMPOSE_HASH,
     viaProxy: null,
+    nym: false,
+    nymIpr: null,
     dry: false,
     buyOnly: false,
     json: false,
@@ -140,6 +248,7 @@ function parseArgs(argv, env) {
     "--rtmr3",
     "--compose-hash",
     "--via-proxy",
+    "--nym-ipr",
     "--key-dir",
   ]);
   let i = 0;
@@ -160,6 +269,11 @@ function parseArgs(argv, env) {
     }
     if (raw === "--dry") {
       opts.dry = true;
+      i += 1;
+      continue;
+    }
+    if (raw === "--nym") {
+      opts.nym = true;
       i += 1;
       continue;
     }
@@ -221,6 +335,8 @@ function parseArgs(argv, env) {
       opts.composeHash = val.replace(/^0x/i, "").trim().toLowerCase();
     } else if (flag === "--via-proxy") {
       opts.viaProxy = normalizeProxyUrlString(val);
+    } else if (flag === "--nym-ipr") {
+      opts.nymIpr = val.trim();
     } else if (flag === "--key-dir") {
       opts.keyDir = val.trim();
     }
@@ -281,6 +397,18 @@ function parseArgs(argv, env) {
 
   if (!opts.keyDir) {
     throw new CliUsageError("--key-dir must be a non-empty directory path");
+  }
+  if (opts.nymIpr !== null && !opts.nym) {
+    throw new CliUsageError("--nym-ipr requires --nym");
+  }
+  if (opts.nym && opts.viaProxy !== null) {
+    throw new CliUsageError("--via-proxy cannot be combined with --nym");
+  }
+  if (opts.nym && opts.nymIpr !== null && !opts.nymIpr) {
+    throw new CliUsageError("--nym-ipr must be a non-empty IPR address");
+  }
+  if (opts.nym && parsedSolver.protocol !== "https:") {
+    throw new CliUsageError("--nym requires an https:// --solver URL (fail-closed MixGuard blocks http://)");
   }
 
   return opts;
@@ -433,8 +561,8 @@ async function loadSdk() {
   }
 }
 
-async function fetchJson(url, init = {}, timeoutMs = 15_000) {
-  const res = await fetch(url, {
+async function fetchJson(url, init = {}, timeoutMs = 15_000, fetchFn = fetch) {
+  const res = await fetchFn(url, {
     ...init,
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -1366,6 +1494,10 @@ async function readPrivateUsdcBalance(rail, far) {
 async function main() {
   const startedAt = performance.now();
   const secrets = new Set();
+  let nymDisconnect = null;
+  let nymStarted = false;
+  let nymSummary = null;
+  let activeFetch = fetch;
   if (typeof process.env.BLINDFILL_DEMO_ROOT === "string") {
     const rawEnvRoot = process.env.BLINDFILL_DEMO_ROOT.trim();
     if (rawEnvRoot) {
@@ -1439,7 +1571,85 @@ async function main() {
   try {
     const sdk = await loadSdk();
 
-    // Step 1: Hardware Attestation + Live TLS Socket Check
+    let nymGuarded = null;
+    if (opts.nym) {
+      log("[0/5] Connecting Nym 3-hop Mixnet tunnel (fail-closed MixGuard active)");
+      let nymMod;
+      try {
+        nymMod = await import("@nymproject/mix-fetch");
+      } catch (err) {
+        if (err && (err.code === "ERR_MODULE_NOT_FOUND" || err.code === "MODULE_NOT_FOUND")) {
+          throw new Error(
+            "--nym requires optional package @nymproject/mix-fetch@3.1.2. Run via: npx -y -p @nymproject/mix-fetch@3.1.2 -p @unrlzd/blindfill@0.2.5 blindfill ...",
+          );
+        }
+        throw err;
+      }
+      const allowedHosts = buildNymAllowedHosts(opts.solver, process.env);
+      let tunnelReady = false;
+      nymDisconnect = nymMod.disconnectMixTunnel;
+      nymGuarded = createCliNymFetch({
+        mixFetchFn: nymMod.mixFetch,
+        isReady: () => tunnelReady,
+        allowedHosts,
+      });
+      // Immediately switch activeFetch to fail-closed guard BEFORE handshake completes
+      activeFetch = nymGuarded;
+
+      const tNym = performance.now();
+      nymStarted = true;
+      let setupTimer;
+      await Promise.race([
+        nymMod.setupMixTunnel({
+          clientId: "blindfill-cli",
+          connectTimeoutMs: 60_000,
+          ...(opts.nymIpr ? { preferredIpr: opts.nymIpr } : {}),
+        }),
+        new Promise((_, reject) => {
+          setupTimer = setTimeout(() => reject(new Error("Nym Mixnet handshake timed out after 75s")), 75_000);
+        }),
+      ]).finally(() => clearTimeout(setupTimer));
+      const handshakeMs = Math.round(performance.now() - tNym);
+      if (typeof nymMod.getTunnelState === "function") {
+        const ts = await nymMod.getTunnelState();
+        if (ts?.state !== "ready") {
+          throw new Error(`Nym tunnel entered unexpected state "${ts?.state ?? "unknown"}"`);
+        }
+      }
+      tunnelReady = true;
+
+      let nymExitIp = null;
+      let exitIpMs = null;
+      const tIp = performance.now();
+      try {
+        const ipRes = await nymGuarded("https://api.ipify.org?format=json", {
+          method: "GET",
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (ipRes.ok) {
+          const ipData = await ipRes.json();
+          if (typeof ipData?.ip === "string" && NYM_VALID_IP_RE.test(ipData.ip.trim())) {
+            nymExitIp = ipData.ip.trim();
+            exitIpMs = Math.round(performance.now() - tIp);
+          }
+        }
+      } catch {
+        // Record exitIp=null honestly if api.ipify.org timed out over mixnet
+      }
+
+      nymSummary = {
+        enabled: true,
+        handshakeMs,
+        exitIp: nymExitIp,
+        exitIpMs,
+        clearnetFallbackBlocked: true,
+      };
+      log(
+        `      nym ready in ${handshakeMs}ms | exitIp=${nymExitIp ?? "unavailable"}${exitIpMs !== null ? ` (${exitIpMs}ms)` : ""} | clearnetFallbackBlocked=true`,
+      );
+    }
+
+    // Step 1: Hardware Attestation + Live TLS Socket Check (skipped on clearnet when --nym is active)
     log(`[1/5] Verifying solver attestation (${opts.solver})`);
     if (!opts.allowNonTee && !opts.solver.startsWith("https://")) {
       throw new Error(
@@ -1447,9 +1657,12 @@ async function main() {
       );
     }
 
+    const attTimeoutMs = opts.nym ? 25_000 : 10_000;
     const [attestation, tlsInspect] = await Promise.all([
-      fetchJson(`${opts.solver}/v1/attestation`, { method: "GET" }, 10_000),
-      inspectLiveTlsSpkiSha256(opts.solver, { proxyUrl: opts.viaProxy, env: process.env }),
+      fetchJson(`${opts.solver}/v1/attestation`, { method: "GET" }, attTimeoutMs, activeFetch),
+      opts.nym
+        ? Promise.resolve({ spkiSha256: null, error: null, viaProxy: false, skippedForNym: true })
+        : inspectLiveTlsSpkiSha256(opts.solver, { proxyUrl: opts.viaProxy, env: process.env }),
     ]);
 
     const parsedSolverUrl = new URL(opts.solver);
@@ -1492,16 +1705,23 @@ async function main() {
             attestation.measurementSha384.trim().toLowerCase() === opts.mrtd,
     );
 
-    const liveBoundReportData = computeExpectedReportDataHex(
-      tlsInspect.spkiSha256,
-      attestation.solverFarId,
-      attestation.chainAddresses,
-    );
+    const liveBoundReportData = opts.nym
+      ? computeExpectedReportDataHex(
+          attestation.tlsPubkeySha256,
+          attestation.solverFarId,
+          attestation.chainAddresses,
+        )
+      : computeExpectedReportDataHex(
+          tlsInspect.spkiSha256,
+          attestation.solverFarId,
+          attestation.chainAddresses,
+        );
     const reportDataVerified = Boolean(
       binaryQuote && liveBoundReportData && binaryQuote.reportData === liveBoundReportData,
     );
     const tlsCertMatchesReportData = Boolean(
-      reportDataVerified &&
+      !opts.nym &&
+        reportDataVerified &&
         typeof attestation.tlsPubkeySha256 === "string" &&
         tlsInspect.spkiSha256 &&
         tlsInspect.spkiSha256.toLowerCase() === attestation.tlsPubkeySha256.trim().toLowerCase(),
@@ -1551,13 +1771,21 @@ async function main() {
       ) {
         throw new Error(`Refusing solver attestation with missing chainAddresses.${opts.chain}`);
       }
-      if (tlsInspect.error) {
-        throw new Error(`Refusing solver: live TLS peer certificate inspection failed (${tlsInspect.error})`);
-      }
-      if (!opts.allowGatewayTls && !tlsCertMatchesReportData) {
-        throw new Error(
-          `Refusing solver: live TLS SPKI (${tlsInspect.spkiSha256 ?? "null"}) does not match attested binary report_data tlsPubkeySha256 (${attestation.tlsPubkeySha256 ?? "null"}). Pass --allow-gateway-tls only if testing a raw Phala TEE Gateway URL.`,
-        );
+      if (opts.nym) {
+        if (!reportDataVerified) {
+          throw new Error(
+            "Refusing solver under --nym: attested binary report_data does not match solver TLS SPKI + account + chainAddresses",
+          );
+        }
+      } else {
+        if (tlsInspect.error) {
+          throw new Error(`Refusing solver: live TLS peer certificate inspection failed (${tlsInspect.error})`);
+        }
+        if (!opts.allowGatewayTls && !tlsCertMatchesReportData) {
+          throw new Error(
+            `Refusing solver: live TLS SPKI (${tlsInspect.spkiSha256 ?? "null"}) does not match attested binary report_data tlsPubkeySha256 (${attestation.tlsPubkeySha256 ?? "null"}). Pass --allow-gateway-tls only if testing a raw Phala TEE Gateway URL.`,
+          );
+        }
       }
     }
 
@@ -1584,6 +1812,13 @@ async function main() {
       tlsPubkeySha256: attestation.tlsPubkeySha256 ?? null,
       liveTlsSpkiSha256: tlsInspect.spkiSha256,
       tlsCertMatchesReportData,
+      ...(opts.nym
+        ? {
+            tlsTransport: "nym-rustls-exit-tunnel",
+            tlsBinding: "webpki-over-nym-tunnel",
+            tlsPeerSocketSkippedForNymPrivacy: true,
+          }
+        : {}),
       ...(tlsInspect.viaProxy ? { tlsViaProxy: true } : {}),
       ...(binaryQuoteError && opts.allowNonTee ? { clientQuoteVerifyError: binaryQuoteError } : {}),
       ...(tlsInspect.error ? { tlsInspectError: tlsInspect.error } : {}),
@@ -1620,7 +1855,8 @@ async function main() {
           clientFarAccountId: localFar.account.accountId,
         }),
       },
-      25_000,
+      opts.nym ? 35_000 : 25_000,
+      activeFetch,
     );
     if (typeof login.sessionToken === "string" && login.sessionToken) {
       secrets.add(login.sessionToken);
@@ -1689,7 +1925,8 @@ async function main() {
                 clientFarAccountId: expectedBound,
               }),
             },
-            25_000,
+            opts.nym ? 35_000 : 25_000,
+            activeFetch,
           );
           if (typeof boundLogin.sessionToken === "string" && boundLogin.sessionToken) {
             secrets.add(boundLogin.sessionToken);
@@ -1725,11 +1962,13 @@ async function main() {
     const client = new sdk.BlindFillClient({
       solverUrl: opts.solver,
       demoToken: quoteSessionToken,
+      fetchFn: activeFetch,
     });
     const rail = new sdk.ConfidentialIntentsRail({
       baseUrl: `${opts.solver}/v1/rail`,
-      nearRpcUrl: `${opts.solver}/v1/rpc-proxy/near`,
+      nearRpcUrl: opts.nym ? "https://free.rpc.fastnear.com" : `${opts.solver}/v1/rpc-proxy/near`,
       headers: { "x-demo-token": quoteSessionToken },
+      fetchFn: activeFetch,
     });
 
     const balanceUsd = activeFar ? await readPrivateUsdcBalance(rail, activeFar) : null;
@@ -1742,8 +1981,10 @@ async function main() {
     // Step 4: Token Selection, Live Quote & Local Payload Verification
     log(`[4/5] Fetching live ${opts.chain} token & verifying buy quote ($${opts.usd.toFixed(2)})`);
     const isLocalSolver = /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(opts.solver);
-    const catalogUrl = isLocalSolver ? `${opts.solver}/v1/tokens` : "https://confidential.unrealized.trade/api/catalog";
-    const catalog = await fetchJson(catalogUrl, { method: "GET" }, 15_000);
+    const catalogUrl = isLocalSolver
+      ? `${opts.solver}/v1/tokens`
+      : "https://confidential.unrealized.trade/api/catalog";
+    const catalog = await fetchJson(catalogUrl, { method: "GET" }, opts.nym ? 25_000 : 15_000, activeFetch);
     const token = selectToken(Array.isArray(catalog.tokens) ? catalog.tokens : [], opts.chain);
 
     const requestedRaw = BigInt(Math.round(opts.usd * 1_000_000));
@@ -1849,6 +2090,15 @@ async function main() {
         fundedNote: login.fundedNote ?? null,
         balanceUsd,
         ...(balanceSkippedReason ? { balanceSkippedReason } : {}),
+        ...(nymSummary
+          ? {
+              nym: {
+                ...nymSummary,
+                routedRequests: nymGuarded?.getStats().routedRequests ?? 0,
+                blockedAttempts: nymGuarded?.getStats().blockedAttempts ?? 0,
+              },
+            }
+          : {}),
         attestation: attestationSummary,
         token: tokenSummary,
         quote: quoteSummary,
@@ -1876,7 +2126,7 @@ async function main() {
         chain: opts.chain,
         startIndex: usedWalletIndex,
         maxProbes: MAX_FRESH_WALLET_PROBES,
-        probeOptions: { assetAddr: token.address },
+        probeOptions: { assetAddr: token.address, fetchFn: activeFetch, ...(opts.nym ? { timeoutMs: 25_000 } : {}) },
       });
       freshWallet = selected.wallet;
       usedWalletIndex = selected.walletIndex;
@@ -2017,6 +2267,15 @@ async function main() {
       fundedNote: login.fundedNote ?? null,
       balanceBeforeUsd: balanceUsd,
       balanceAfterUsd,
+      ...(nymSummary
+        ? {
+            nym: {
+              ...nymSummary,
+              routedRequests: nymGuarded?.getStats().routedRequests ?? 0,
+              blockedAttempts: nymGuarded?.getStats().blockedAttempts ?? 0,
+            },
+          }
+        : {}),
       attestation: attestationSummary,
       token: tokenSummary,
       quote: quoteSummary,
@@ -2041,17 +2300,31 @@ async function main() {
       process.stderr.write(`Error: ${safeMsg}\n`);
     }
     process.exitCode = 1;
+  } finally {
+    if (nymStarted && typeof nymDisconnect === "function") {
+      let discTimer;
+      await Promise.race([
+        nymDisconnect().catch(() => {}),
+        new Promise((resolve) => {
+          discTimer = setTimeout(resolve, 5_000);
+        }),
+      ]).finally(() => clearTimeout(discTimer));
+    }
   }
+  return { nymStarted };
 }
 
 export {
   assertSupportedNodeVersion,
+  buildNymAllowedHosts,
   computeExpectedReportDataHex,
+  createCliNymFetch,
   DEMO_ROOT_MIN_WALLET_INDEX,
   inspectLiveTlsSpkiSha256,
   loadOrCreateDeviceKey,
   main,
   MAX_FRESH_WALLET_PROBES,
+  MixGuardBypassBlockedError,
   normalizeProxyUrlString,
   openHttpConnectTunnel,
   parseArgs,
@@ -2062,6 +2335,7 @@ export {
   resolveProxyUrl,
   selectFreshWallet,
   shouldBypassProxy,
+  validateNymCliUrl,
 };
 
 function isDirectRun() {
@@ -2074,5 +2348,9 @@ function isDirectRun() {
 }
 
 if (isDirectRun()) {
-  await main();
+  const result = await main();
+  if (result?.nymStarted) {
+    // @nymproject/mix-tunnel keeps up to ~3h wasmtimer handles alive in Node 22
+    process.exit(process.exitCode ?? 0);
+  }
 }

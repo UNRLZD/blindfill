@@ -12,9 +12,12 @@ import { pathToFileURL } from "node:url";
 import { buildSyntheticTdxQuoteV4, createSyntheticDcapChain } from "./tdx-quote-verify.test.mjs";
 import {
   assertSupportedNodeVersion,
+  buildNymAllowedHosts,
+  createCliNymFetch,
   DEMO_ROOT_MIN_WALLET_INDEX,
   inspectLiveTlsSpkiSha256,
   MAX_FRESH_WALLET_PROBES,
+  MixGuardBypassBlockedError,
   normalizeProxyUrlString,
   parseArgs,
   PINNED_TDX_COMPOSE_HASH,
@@ -23,6 +26,7 @@ import {
   resolveProxyUrl,
   selectFreshWallet,
   shouldBypassProxy,
+  validateNymCliUrl,
 } from "./try-invite.mjs";
 
 const CLI_PATH = join(import.meta.dirname, "try-invite.mjs");
@@ -2140,5 +2144,99 @@ describe("scripts/try-invite.mjs CLI", () => {
       assert.match(badJson.error, /non-zero native value/i);
       assert.equal(mock.state.calls.includes("POST /v1/sell-submit"), false);
     }
+  });
+
+  it("(w) parses --nym / --nym-ipr, rejects http:// under --nym, and enforces fail-closed CLI MixGuard", async () => {
+    const parsed = parseArgs(["--code", INVITE_CODE, "--chain", "bnb", "--nym", "--nym-ipr", "addr123"], {});
+    assert.equal(parsed.nym, true);
+    assert.equal(parsed.nymIpr, "addr123");
+
+    assert.throws(
+      () => parseArgs(["--code", INVITE_CODE, "--solver", "http://127.0.0.1:8080", "--nym"], {}),
+      /requires an https:\/\//i,
+    );
+    assert.throws(
+      () => parseArgs(["--code", INVITE_CODE, "--nym-ipr", "abc"], {}),
+      /--nym-ipr requires --nym/i,
+    );
+    assert.throws(
+      () => parseArgs(["--code", INVITE_CODE, "--nym", "--via-proxy", "http://127.0.0.1:8080"], {}),
+      /--via-proxy cannot be combined with --nym/i,
+    );
+
+    const allowed = buildNymAllowedHosts("https://solver.unrealized.trade", {});
+    assert.equal(allowed.has("solver.unrealized.trade"), true);
+    assert.equal(allowed.has("bsc-rpc.publicnode.com"), true);
+    assert.equal(allowed.has("api.ipify.org"), true);
+
+    for (const bad of [
+      "http://solver.unrealized.trade/v1/attestation",
+      "https://1.2.3.4/v1/quote",
+      "https://2130706433/v1/quote",
+      "https://[::1]/healthz",
+      "https://user:pass@solver.unrealized.trade/v1/quote",
+      "https://evil.example/v1/quote",
+    ]) {
+      assert.throws(() => validateNymCliUrl(bad, allowed), MixGuardBypassBlockedError);
+    }
+
+    // Fail-closed when tunnel is not ready: 0 clearnet calls
+    let clearnetCalls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      clearnetCalls += 1;
+      throw new Error("must not call clearnet fetch");
+    };
+    try {
+      const guardedNotReady = createCliNymFetch({
+        mixFetchFn: async () => new Response("{}", { status: 200 }),
+        isReady: () => false,
+        allowedHosts: allowed,
+      });
+      await assert.rejects(
+        () => guardedNotReady("https://solver.unrealized.trade/v1/attestation"),
+        MixGuardBypassBlockedError,
+      );
+      assert.equal(guardedNotReady.getStats().blockedAttempts, 1);
+      assert.equal(clearnetCalls, 0);
+
+      // Ready tunnel routes through mixFetch with redirect: "error"
+      const seen = [];
+      const guardedReady = createCliNymFetch({
+        mixFetchFn: async (url, init) => {
+          seen.push({ url, redirect: init?.redirect });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        },
+        isReady: () => true,
+        allowedHosts: allowed,
+      });
+      const okRes = await guardedReady("https://solver.unrealized.trade/v1/attestation");
+      assert.equal(okRes.ok, true);
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].url, "https://solver.unrealized.trade/v1/attestation");
+      assert.equal(seen[0].redirect, "error");
+      assert.equal(guardedReady.getStats().routedRequests, 1);
+      assert.equal(clearnetCalls, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("(x) fails closed with actionable error when --nym is run without @nymproject/mix-fetch installed", async () => {
+    const res = await runCli([
+      "--code",
+      INVITE_CODE,
+      "--chain",
+      "bnb",
+      "--nym",
+      "--dry",
+      "--json",
+      "--key-dir",
+      join(tmpRoot, "nym-missing"),
+    ]);
+    assert.notEqual(res.code, 0);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, false);
+    assert.match(parsed.error, /npx -y -p @nymproject\/mix-fetch@3\.1\.2 -p @unrlzd\/blindfill@0\.2\.5/);
   });
 });
