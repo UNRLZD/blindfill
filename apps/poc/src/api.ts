@@ -1509,6 +1509,70 @@ export async function readFarUsdcBalance(session: DemoAuthSession): Promise<numb
   return Number(hit?.available ?? 0) / 1_000_000;
 }
 
+/** Subscribes to `/v1/fills/:quoteId/events` SSE and resolves `true` as soon as `CREDIT_SETTLED` arrives. */
+export async function waitForSellCreditSettled(
+  session: DemoAuthSession,
+  quoteId: string,
+  signal?: AbortSignal,
+  timeoutMs = 16_000,
+): Promise<boolean> {
+  if (!quoteId) return false;
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  if (signal) {
+    if (signal.aborted) return false;
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  try {
+    const r = await fetch(`${SOLVER_URL}/v1/fills/${encodeURIComponent(quoteId)}/events`, {
+      method: "GET",
+      headers: {
+        accept: "text/event-stream",
+        "x-demo-token": session.sessionToken,
+      },
+      signal: ctrl.signal,
+    });
+    if (!r.ok || !r.body) return false;
+    reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const raw = line.slice(5).trim();
+        if (!raw) continue;
+        try {
+          const ev = JSON.parse(raw) as { state?: string; fill?: { creditStatus?: string } };
+          if (ev.state === "CREDIT_SETTLED") return true;
+          if (ev.state === "FILLED" && ev.fill?.creditStatus === "settled") return true;
+        } catch {
+          // ignore malformed SSE line
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+    ctrl.abort();
+    try {
+      await reader?.cancel().catch(() => {});
+    } catch {}
+    try {
+      reader?.releaseLock();
+    } catch {}
+  }
+}
+
 export interface LiveExecutionCallbacks {
   onTraceUpdate(steps: TraceStep[], rawSignedPayload?: string): void;
   onWalletAttempted?(index: number): void;
@@ -1768,7 +1832,7 @@ export async function executePrivateSell(params: {
   readonly sellAmountRaw?: string;
   readonly slippageBps?: number;
   readonly cb: LiveExecutionCallbacks;
-}): Promise<SolverFillResponse> {
+}): Promise<SolverFillResponse & { readonly sellQuoteId?: string }> {
   const { session, position, cb } = params;
   const effectiveSlippageBps = clampSlippageBps(
     params.slippageBps ?? DEFAULT_SELL_SLIPPAGE_BPS,
@@ -1837,5 +1901,5 @@ export async function executePrivateSell(params: {
     throw markPostSendError(err, "sell");
   }
   cb.onTraceUpdate([...steps, ...fill.traceSteps]);
-  return fill;
+  return { ...fill, sellQuoteId: prep.quoteId };
 }

@@ -14,6 +14,7 @@ import {
   fetchTickers,
   prewarmSolverConnection,
   readFarUsdcBalance,
+  waitForSellCreditSettled,
   type CatalogToken,
   type DemoAuthSession,
   type PositionRecord,
@@ -121,6 +122,9 @@ export function App() {
   const [slippageBps, setSlippageBpsState] = useState<number>(() => loadSlippageBps());
   const [usdInput, setUsdInput] = useState<string>("1.00");
   const [farUsdc, setFarUsdc] = useState<number | null>(null);
+  const balanceEpochRef = useRef(0);
+  const settlingWatchAbortRef = useRef<AbortController | null>(null);
+  const settlingActiveRef = useRef(false);
   const [positions, setPositions] = useState<PositionRecord[]>([]);
   const [walletIndex, setWalletIndex] = useState<number>(0);
 
@@ -350,6 +354,9 @@ export function App() {
         document.removeEventListener("visibilitychange", onVisibility);
       }
       healthCtrl?.abort();
+      settlingWatchAbortRef.current?.abort();
+      settlingWatchAbortRef.current = null;
+      settlingActiveRef.current = false;
     };
   }, [session]);
 
@@ -686,8 +693,12 @@ export function App() {
     const completedSteps: TraceStep[] = [];
     let totalCreditedUsd = 0;
     let hasCreditedUsd = false;
-    let lastFill: SolverFillResponse | null = null;
+    let lastFill: (SolverFillResponse & { readonly sellQuoteId?: string }) | null = null;
+    const settlingQuoteIds: string[] = [];
     let completedLegs = 0;
+    const preSellBal = farUsdc;
+    let startedSettlingWatch = false;
+    const sellStartEpoch = balanceEpochRef.current;
 
     try {
       for (let i = 0; i < plan.length; i++) {
@@ -720,6 +731,9 @@ export function App() {
 
         completedSteps.push(...lastLegSteps);
         lastFill = fill;
+        if ((fill as { creditStatus?: string }).creditStatus === "settling" && fill.sellQuoteId) {
+          settlingQuoteIds.push(fill.sellQuoteId);
+        }
         completedLegs += 1;
 
         if (fill.creditedUsd !== undefined && Number.isFinite(fill.creditedUsd)) {
@@ -749,9 +763,11 @@ export function App() {
         txHash: lastFill?.txHash,
       });
 
-      const isSettlingCredit = (lastFill as { creditStatus?: string } | null)?.creditStatus === "settling";
+      const isSettlingCredit =
+        settlingQuoteIds.length > 0 ||
+        (lastFill as { creditStatus?: string } | null)?.creditStatus === "settling";
       const creditLabel = isSettlingCredit
-        ? "Sold — crediting private balance (~1–2 s)"
+        ? "Sold — crediting private balance (~2–3 s)"
         : hasCreditedUsd
           ? `$${totalCreditedUsd.toFixed(2)} to private cash in ${(elapsed / 1000).toFixed(1)}s`
           : `Settled in ${(elapsed / 1000).toFixed(1)}s`;
@@ -759,23 +775,97 @@ export function App() {
         ? `Sold ${effectivePct}% of ${first.tokenSymbol} from ${plan.length} wallets`
         : `Sold ${effectivePct}% of ${first.tokenSymbol}`;
       say({ phase: "done", title, detail: creditLabel, txUrl: lastFill?.explorerUrl });
-      if (isSettlingCredit) {
-        setTimeout(() => {
-          void readFarUsdcBalance(session)
-            .then((bal) => {
+      if (isSettlingCredit || hasCreditedUsd) {
+        startedSettlingWatch = true;
+        settlingActiveRef.current = true;
+        balanceEpochRef.current += 1;
+        settlingWatchAbortRef.current?.abort();
+        const watchCtrl = new AbortController();
+        settlingWatchAbortRef.current = watchCtrl;
+        const targetBal =
+          preSellBal !== null && hasCreditedUsd && totalCreditedUsd > 0.01
+            ? preSellBal + Math.max(0.005, totalCreditedUsd * 0.85)
+            : null;
+        const trackedQuoteIds = [...settlingQuoteIds];
+
+        void (async () => {
+          let creditedConfirmed = false;
+          const tryRefresh = async (confirmToastOnRead: boolean): Promise<boolean> => {
+            if (watchCtrl.signal.aborted) return true;
+            const epoch = ++balanceEpochRef.current;
+            try {
+              const bal = await readFarUsdcBalance(session);
+              if (watchCtrl.signal.aborted || balanceEpochRef.current !== epoch) return false;
               setFarUsdc(bal);
-              say({
-                phase: "done",
-                title,
-                detail: hasCreditedUsd
-                  ? `Credited +$${totalCreditedUsd.toFixed(2)} to private balance`
-                  : "Credited to private balance",
-                txUrl: lastFill?.explorerUrl,
-              });
-            })
-            .catch(() => {});
-        }, 1_800);
-        setTimeout(() => void readFarUsdcBalance(session).then(setFarUsdc).catch(() => {}), 4_000);
+              const moved = targetBal === null ? confirmToastOnRead : bal >= targetBal;
+              if (moved && !creditedConfirmed) {
+                creditedConfirmed = true;
+                settlingActiveRef.current = false;
+                if (isSettlingCredit) {
+                  say({
+                    phase: "done",
+                    title,
+                    detail: hasCreditedUsd
+                      ? `Credited +$${totalCreditedUsd.toFixed(2)} to private balance`
+                      : "Credited to private balance",
+                    txUrl: lastFill?.explorerUrl,
+                  });
+                }
+                watchCtrl.abort();
+                return true;
+              }
+            } catch {
+              // retry on next tick
+            }
+            return false;
+          };
+
+          const sleepAbortable = (ms: number) =>
+            new Promise<void>((resolve) => {
+              if (watchCtrl.signal.aborted) return resolve();
+              const t = setTimeout(resolve, ms);
+              watchCtrl.signal.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(t);
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+
+          // Track 1: Live SSE CREDIT_SETTLED across ALL settling legs + immediate post-settlement read retries
+          const sseTrack = (async () => {
+            if (!isSettlingCredit || trackedQuoteIds.length === 0) return;
+            const results = await Promise.all(
+              trackedQuoteIds.map((qid) => waitForSellCreditSettled(session, qid, watchCtrl.signal, 16_000)),
+            );
+            if (!results.every(Boolean) || watchCtrl.signal.aborted || creditedConfirmed) return;
+            for (const waitMs of [0, 700, 1_500, 2_800, 4_500]) {
+              if (waitMs > 0) await sleepAbortable(waitMs);
+              if (watchCtrl.signal.aborted || creditedConfirmed) return;
+              if (await tryRefresh(waitMs >= 1_500)) return;
+            }
+          })();
+
+          // Track 2: Resilient fallback poll in case SSE is buffered or closes early
+          const pollTrack = (async () => {
+            for (const waitMs of [2_200, 2_000, 2_500, 3_500, 5_000, 7_000]) {
+              await sleepAbortable(waitMs);
+              if (watchCtrl.signal.aborted || creditedConfirmed) return;
+              if (await tryRefresh(false)) return;
+            }
+            if (!watchCtrl.signal.aborted && !creditedConfirmed) {
+              await tryRefresh(true);
+              settlingActiveRef.current = false;
+            }
+          })();
+
+          await Promise.allSettled([sseTrack, pollTrack]);
+          if (settlingWatchAbortRef.current === watchCtrl) {
+            settlingActiveRef.current = false;
+          }
+        })();
       }
     } catch (err) {
       const formatted = formatUserError(err);
@@ -801,7 +891,13 @@ export function App() {
       }
     } finally {
       setBusySellId(null);
-      void readFarUsdcBalance(session).then(setFarUsdc).catch(() => {});
+      void readFarUsdcBalance(session)
+        .then((bal) => {
+          if (!startedSettlingWatch && !settlingActiveRef.current && balanceEpochRef.current === sellStartEpoch) {
+            setFarUsdc(bal);
+          }
+        })
+        .catch(() => {});
     }
   }
 
