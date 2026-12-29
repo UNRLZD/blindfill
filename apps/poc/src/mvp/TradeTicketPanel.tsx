@@ -93,7 +93,7 @@ function PressureRow(props: {
 }
 
 /** logos drawn to their own edge; the others are marks and get room around them */
-const FILLED_LOGO = /\/(?:usdc|jupiter|aerodrome|letsbonk)\./;
+const FILLED_LOGO = /\/(?:usdc|near-intents|jupiter|aerodrome|letsbonk)\./;
 
 /** The way a trade goes, always on the form: its four stops by name, and under them one line that says what is happening now, how it ended, or the stop it failed at and why. */
 export function VisualFillStepper(props: {
@@ -134,7 +134,7 @@ export function VisualFillStepper(props: {
   }, [props.errorStage, props.error]);
 
   const path = [
-    { id: "vault", label: "Private cash", logo: "/logos/usdc.svg" },
+    { id: "vault", label: "Private cash", logo: "/logos/near-intents.jpg" },
     { id: "solver", label: "Solver", logo: null },
     { id: "dex", label: props.dexLabel, logo: props.dexLogo },
     { id: "wallet", label: props.selling ? "Wallet" : props.split ? "New wallets" : "New wallet", logo: null },
