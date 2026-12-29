@@ -2223,20 +2223,40 @@ describe("scripts/try-invite.mjs CLI", () => {
   });
 
   it("(x) fails closed with actionable error when --nym is run without @nymproject/mix-fetch installed", async () => {
-    const res = await runCli([
-      "--code",
-      INVITE_CODE,
-      "--chain",
-      "bnb",
-      "--nym",
-      "--dry",
-      "--json",
-      "--key-dir",
-      join(tmpRoot, "nym-missing"),
-    ]);
+    const hookPath = join(tmpRoot, "block-nym-import.mjs");
+    writeFileSync(
+      hookPath,
+      [
+        'import { registerHooks } from "node:module";',
+        "registerHooks({",
+        "  resolve(specifier, context, nextResolve) {",
+        '    if (specifier === "@nymproject/mix-fetch") {',
+        '      const err = new Error("Cannot find package \'@nymproject/mix-fetch\'");',
+        '      err.code = "ERR_MODULE_NOT_FOUND";',
+        "      throw err;",
+        "    }",
+        "    return nextResolve(specifier, context);",
+        "  },",
+        "});",
+      ].join("\n"),
+    );
+    const res = await runCli(
+      [
+        "--code",
+        INVITE_CODE,
+        "--chain",
+        "bnb",
+        "--nym",
+        "--dry",
+        "--json",
+        "--key-dir",
+        join(tmpRoot, "nym-missing"),
+      ],
+      { NODE_OPTIONS: `--import=${hookPath}` },
+    );
     assert.notEqual(res.code, 0);
     const parsed = JSON.parse(res.stdout);
     assert.equal(parsed.ok, false);
-    assert.match(parsed.error, /npx -y -p @nymproject\/mix-fetch@3\.1\.2 -p @unrlzd\/blindfill@0\.2\.5/);
+    assert.match(parsed.error, /npx -y -p @nymproject\/mix-fetch@3\.1\.2 -p @unrlzd\/blindfill@latest/);
   });
 });

@@ -2,7 +2,7 @@
 
 Browser and Node ESM SDK for confidential multi-chain spot execution on NEAR Confidential Intents (`intents.far`) and BlindFill Fast-Fill Solvers.
 
-The compiled bundle is `~8 KB` gzipped, verified on every build by `pnpm size-check`. Its only runtime dependencies are `@noble/curves` and `@noble/hashes`, with support for `bnb`, `solana`, `base`, `robinhood`, and `near`. Full documentation lives at [docs.unrealized.trade/blindfill](https://docs.unrealized.trade/blindfill/). Dual-licensed under `MIT OR Apache-2.0`.
+The compiled bundle is `~12.5 KB` gzipped, verified on every build by `pnpm size-check`. Its only runtime dependencies are `@noble/curves` and `@noble/hashes`, with optional `@nymproject/mix-fetch@3.1.2` support for 3-hop Nym Mixnet routing (`0 KB` added to core SDK), and execution support for `bnb`, `solana`, `base`, `robinhood`, and `near`. Full documentation lives at [docs.unrealized.trade/blindfill](https://docs.unrealized.trade/blindfill/). Dual-licensed under `MIT OR Apache-2.0`.
 
 ## Installation
 
@@ -18,11 +18,14 @@ Run the bundled CLI directly with `npx` (Node `>= 22.12`, zero git clone require
 # Verify enclave attestation, login, live $1 mainnet quote, and payment payload ($0 spent)
 npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --dry --json
 
+# Same zero-spend probe routed over 3-hop Nym Mixnet (fail-closed, zero clearnet fallback)
+npx -y -p @nymproject/mix-fetch@3.1.2 -p @unrlzd/blindfill@latest blindfill --chain=bnb --code <YOUR_INVITE_CODE> --nym --dry --json
+
 # Run a live $1 private mainnet buy and reverse sell back to private USDC
 npx -y @unrlzd/blindfill@latest --code <YOUR_INVITE_CODE> --json
 ```
 
-Pass `--chain <bnb|solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), `--buy-only` to skip the reverse exit, or `--help` to view all options. For an already-bound browser demo session, pass `BLINDFILL_DEMO_ROOT=<64-or-128-char-hex>` in the environment alongside `--code`. Device-local keys and `walletIndex` counters persist in `~/.blindfill-cli/` (`0600` files in a `0700` directory).
+Pass `--chain <bnb|solana|base|robinhood|near>` (default `solana`), `--usd <0.25-5>` (default `1`), `--nym` (plus optional `--nym-ipr <address>`) to route auth, attestation, quotes, fills, and `intents.far` calls through a fail-closed 3-hop Nym Mixnet tunnel, `--buy-only` to skip the reverse exit, or `--help` to view all options. For an already-bound browser demo session, pass `BLINDFILL_DEMO_ROOT=<64-or-128-char-hex>` in the environment alongside `--code`. Device-local keys and `walletIndex` counters persist in `~/.blindfill-cli/` (`0600` files in a `0700` directory).
 
 ## Key Derivation and Local Signers
 
@@ -82,6 +85,7 @@ const client = new BlindFillClient({
   builder: { builderCode: "my-terminal", builderFeeBps: 15 },
   priceOracle: oracle,
   maxPriceDeviationBps: 800,
+  // Optional: pass a Nym mixFetch wrapper as `fetchFn` for 3-hop IP-layer privacy
 })
 
 const quote = await client.quote({

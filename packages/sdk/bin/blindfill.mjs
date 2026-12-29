@@ -1568,6 +1568,23 @@ async function main() {
     }
   };
 
+  let origConsoleLog = null;
+  let origConsoleInfo = null;
+  let origConsoleDebug = null;
+  if (opts.json && opts.nym) {
+    // Keep stdout pure JSON when @nymproject/mix-tunnel logs [smolmix] diagnostics
+    origConsoleLog = console.log;
+    origConsoleInfo = console.info;
+    origConsoleDebug = console.debug;
+    const toStderr = (...args) => {
+      const text = args.map((a) => (typeof a === "string" ? a : String(a))).join(" ");
+      process.stderr.write(`${redactSecrets(text, secrets)}\n`);
+    };
+    console.log = toStderr;
+    console.info = toStderr;
+    console.debug = toStderr;
+  }
+
   try {
     const sdk = await loadSdk();
 
@@ -1580,7 +1597,7 @@ async function main() {
       } catch (err) {
         if (err && (err.code === "ERR_MODULE_NOT_FOUND" || err.code === "MODULE_NOT_FOUND")) {
           throw new Error(
-            "--nym requires optional package @nymproject/mix-fetch@3.1.2. Run via: npx -y -p @nymproject/mix-fetch@3.1.2 -p @unrlzd/blindfill@0.2.5 blindfill ...",
+            "--nym requires optional package @nymproject/mix-fetch@3.1.2. Run via: npx -y -p @nymproject/mix-fetch@3.1.2 -p @unrlzd/blindfill@latest blindfill ...",
           );
         }
         throw err;
@@ -2310,6 +2327,9 @@ async function main() {
         }),
       ]).finally(() => clearTimeout(discTimer));
     }
+    if (origConsoleLog) console.log = origConsoleLog;
+    if (origConsoleInfo) console.info = origConsoleInfo;
+    if (origConsoleDebug) console.debug = origConsoleDebug;
   }
   return { nymStarted };
 }
