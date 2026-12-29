@@ -2,9 +2,9 @@
   "appId": "61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
   "solverUrl": "https://solver.unrealized.trade",
   "trustCenterUrl": "https://trust.phala.com/app/61efc8efa1af05aded750b9ad0f7ca27e4601a3d",
-  "ghcrDigest": "sha256:4f78cff3525ff45b5d1d21cb543717c0ea924ab13bfa40b635580c18947eb9ee",
+  "ghcrDigest": "sha256:6fa7ebcec66d0c93ea189ea9ac33561edfdf69a07fb6380d3b26f64bea733428",
   "mrtd": "2a674327c50218dba880066b349b8d559d749ed68dce33fd651c184a877d084b07a9e583767a7ad5da13ed91deec2b70",
-  "composeHash": "d7f20931e7792f7ca5f39b6a040f5b6f3a48a481c1bf4a73fe2b2e04f485e5dc",
-  "rtmr3": "e7133a5aa0b404d8c8dd4a60712bf3aa7adfdc52c26a41df648ccb0439eed1d3ff0d7ea3f93c26b8893ee083c2f6883a",
-  "updatedAt": "2026-12-28T22:41:38Z"
+  "composeHash": "c0601ca9da2987421d33ed10e4a3f7662ef21de79d87c765b0fef650197d7a5d",
+  "rtmr3": "5c0277be54b6b77589607c1a04ba4622ae0d119eb5af3b31504ee58b2d54c4a7b6c5ebeba80c6a168c8f8d77a96c8360",
+  "updatedAt": "2026-12-29T08:47:16Z"
 }
