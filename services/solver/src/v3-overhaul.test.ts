@@ -1089,4 +1089,237 @@ describe("Phase 2 Solver v3 Overhaul — Speed, Security & Modular Architecture"
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("retries chained multi-step EVM sell sweeps across RPCs when a lagging node returns stale insufficient funds, and reads bonus balance at minBlock", async () => {
+    const { FOURMEME_HELPER_3, FOURMEME_HELPER_ABI, FOURMEME_MANAGER_V2 } = await import("./executors/fourmeme.js");
+    const { encodeFunctionResult } = await import("viem");
+
+    const solverPriv = "0x" + "77".repeat(32);
+    const wPriv = "0x" + "88".repeat(32);
+    const wAcct = privateKeyToAccount(wPriv as `0x${string}`);
+    const memeAddr = "0x" + "ab".repeat(18) + "ffff";
+    const zeroAddr = "0x0000000000000000000000000000000000000000";
+
+    // Track per-RPC simulated state to reproduce the exact publicnode 1-block stale-node race
+    const origFetch = globalThis.fetch;
+    let sellTokenConfirmedBlock = 0;
+    let sweepAttempts = 0;
+    let sweepBonusExecuted = false;
+    let standaloneInsufficientAttempts = 0;
+    let staleMode = "chained";
+    const minedReceipts = new Map<string, { status: string; blockNumber: string }>();
+
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.includes("coingecko") || url.includes("binance.com/api/v3/ticker") || url.includes("coinbase")) {
+        return new Response(JSON.stringify({ price: "600.00", binancecoin: { usd: 600 } }), { status: 200 });
+      }
+      const rpc = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string; params: unknown[] };
+      const ok = (result: unknown) =>
+        new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }), { status: 200 });
+      const err = (code: number, message: string) =>
+        new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, error: { code, message } }), { status: 200 });
+
+      const isPrimary = url.includes("bsc-stale-a.invalid");
+
+      if (rpc.method === "eth_call") {
+        const call = rpc.params[0] as { to: string; data: string };
+        const toLower = call.to.toLowerCase();
+        const sel = call.data.slice(0, 10).toLowerCase();
+        if (toLower === FOURMEME_HELPER_3.toLowerCase() && sel === "0x1f69565f") {
+          return ok(
+            encodeFunctionResult({
+              abi: FOURMEME_HELPER_ABI,
+              functionName: "getTokenInfo",
+              result: [2n, FOURMEME_MANAGER_V2, zeroAddr, 100n, 100n, 0n, 1n, 800n, 1000n, parseEther("5"), parseEther("18"), false],
+            }),
+          );
+        }
+        if (toLower === FOURMEME_HELPER_3.toLowerCase() && sel !== "0x1f69565f") {
+          // trySell -> expected 0.00205 BNB (~$1.23)
+          return ok(
+            encodeFunctionResult({
+              abi: FOURMEME_HELPER_ABI,
+              functionName: "trySell",
+              result: [FOURMEME_MANAGER_V2, zeroAddr, 2_050_000_000_000_000n, 20_000_000_000_000n],
+            }),
+          );
+        }
+        if (sel === "0x70a08231") {
+          // token balanceOf(W) = 1000 tokens
+          return ok(`0x${parseEther("1000").toString(16).padStart(64, "0")}`);
+        }
+        if (sel === "0xdd62ed3e") {
+          // allowance(W, TokenManager2) = 0 -> requires approve step (nonce 0)
+          return ok("0x0");
+        }
+      }
+      if (rpc.method === "eth_getBlockByNumber") return ok({ baseFeePerGas: "0x5f5e100" }); // 0.1 gwei
+      if (rpc.method === "eth_maxPriorityFeePerGas") return ok("0x2faf080"); // 0.05 gwei
+      if (rpc.method === "eth_estimateGas") return ok("0x30d40"); // 200k
+      if (rpc.method === "eth_getTransactionCount") return ok("0x0");
+      if (rpc.method === "eth_blockNumber") {
+        // Primary lags 1 block behind sellTokenConfirmedBlock on first checks; backup is synced!
+        const blk = sellTokenConfirmedBlock > 0 ? (isPrimary ? sellTokenConfirmedBlock - 1 : sellTokenConfirmedBlock + 1) : 142337040;
+        return ok(`0x${blk.toString(16)}`);
+      }
+      if (rpc.method === "eth_getBalance") {
+        const addr = String(rpc.params[0] ?? "").toLowerCase();
+        const blockTag = String(rpc.params[1] ?? "latest");
+        if (addr === wAcct.address.toLowerCase()) {
+          if (sellTokenConfirmedBlock === 0) {
+            return ok(`0x${(350_000_000_000_000n).toString(16)}`); // 0.00035 BNB initial dust
+          }
+          // Explicit blockTag > lagging primary's head -> primary rejects with header not found; backup returns synced post-sell balance!
+          if (isPrimary && blockTag.startsWith("0x") && Number(blockTag) >= sellTokenConfirmedBlock) {
+            return err(-32000, "header not found");
+          }
+          const bal = isPrimary ? 347_545_050_000_000n : 2_385_000_000_000_000n;
+          return ok(`0x${bal.toString(16)}`);
+        }
+        return ok(`0x${parseEther("1").toString(16)}`);
+      }
+      if (rpc.method === "eth_sendRawTransactionSync" || rpc.method === "eth_sendRawTransaction") {
+        const raw = String(rpc.params[0]) as `0x${string}`;
+        const h = keccak256(raw);
+        if (staleMode === "standalone") {
+          standaloneInsufficientAttempts += 1;
+          return err(-32000, "insufficient funds for gas * price + value: have 0 want 200000000000000");
+        }
+        // Identify step by nonce encoded inside raw tx via viem parseTransaction
+        const { parseTransaction } = await import("viem");
+        const parsed = parseTransaction(raw);
+        const nonce = parsed.nonce ?? 0;
+        if (nonce === 0) {
+          // Step 0: approve
+          const rec = { status: "0x1", blockNumber: "0x87b7000" };
+          minedReceipts.set(h, rec);
+          return rpc.method === "eth_sendRawTransactionSync" ? ok({ ...rec, transactionHash: h }) : ok(h);
+        }
+        if (nonce === 1) {
+          // Step 1: Four.meme sellToken -> confirms at block 0x87b7001
+          sellTokenConfirmedBlock = 0x87b7001;
+          const rec = { status: "0x1", blockNumber: "0x87b7001" };
+          minedReceipts.set(h, rec);
+          return rpc.method === "eth_sendRawTransactionSync" ? ok({ ...rec, transactionHash: h }) : ok(h);
+        }
+        if (nonce === 2) {
+          // Step 2: Mandatory BNB sweep! Primary returns exact production stale-node error; backup succeeds!
+          sweepAttempts += 1;
+          if (isPrimary) {
+            return err(-32000, "insufficient funds for gas * price + value: have 347545050000000 want 2279032913349503");
+          }
+          if (rpc.method === "eth_sendRawTransactionSync") {
+            return err(-32601, "Method not found");
+          }
+          const rec = { status: "0x1", blockNumber: "0x87b7002" };
+          minedReceipts.set(h, rec);
+          return ok(h);
+        }
+        // Step 3+: Optional bonus sweep
+        sweepBonusExecuted = true;
+        const rec = { status: "0x1", blockNumber: "0x87b7003" };
+        minedReceipts.set(h, rec);
+        return rpc.method === "eth_sendRawTransactionSync" ? ok({ ...rec, transactionHash: h }) : ok(h);
+      }
+      if (rpc.method === "eth_getTransactionReceipt") {
+        const h = String(rpc.params[0]);
+        return ok(minedReceipts.get(h) ?? null);
+      }
+      if (rpc.method === "eth_getTransactionByHash") {
+        const h = String(rpc.params[0]);
+        return ok(minedReceipts.has(h) ? { hash: h } : null);
+      }
+      throw new Error(`Unexpected RPC ${rpc.method}`);
+    }) as typeof fetch;
+
+    try {
+      const evm = new EvmExecutor({
+        chain: "bnb",
+        chainId: 56,
+        privateKeyHex: solverPriv,
+        rpcs: ["https://bsc-stale-a.invalid", "https://bsc-synced-b.invalid"],
+        dustWei: 350_000_000_000_000n,
+        enableSyncReceipt: true,
+      });
+
+      const prep = await evm.prepareSell({
+        quoteId: "fm_stale_sweep_1",
+        tokenAddress: memeAddr,
+        amountIn: parseEther("1000").toString(),
+        walletAddressW: wAcct.address,
+        slippageBps: 300,
+      });
+      if (prep.signingPayload.kind !== "evm-steps") throw new Error("expected evm-steps");
+      expect(prep.signingPayload.steps.length).toBeGreaterThanOrEqual(4); // approve + sellToken + sweep + sweep-bonus
+
+      const signedTxsHex: string[] = [];
+      for (const s of prep.signingPayload.steps) {
+        signedTxsHex.push(
+          await wAcct.signTransaction({
+            type: "eip1559",
+            chainId: 56,
+            nonce: s.nonce,
+            to: s.to as `0x${string}`,
+            value: BigInt(s.value),
+            data: s.data as `0x${string}`,
+            gas: BigInt(s.gasLimit),
+            maxFeePerGas: BigInt(s.maxFeePerGas),
+            maxPriorityFeePerGas: BigInt(s.maxPriorityFeePerGas),
+          }),
+        );
+      }
+
+      const settled = await evm.submitSell({
+        quoteId: "fm_stale_sweep_1",
+        chain: "bnb",
+        walletAddressW: wAcct.address,
+        userFarId: "a".repeat(64),
+        signedPayload: { kind: "evm-steps", signedTxsHex },
+      });
+
+      expect(sweepAttempts).toBeGreaterThanOrEqual(2); // Failed on stale primary, retried & succeeded on synced backup!
+      expect(sweepBonusExecuted).toBe(true); // Bonus sweep read synced minBlock balance instead of stale primary!
+      expect(settled.proceedsUsd).toBeGreaterThan(1.0);
+
+      // Negative control: standalone Step 0 with NO prior mined block must still fail fast on attempt 1!
+      staleMode = "standalone";
+      sellTokenConfirmedBlock = 0;
+      const prepStandalone = await evm.prepareSell({
+        quoteId: "fm_standalone_fail_1",
+        tokenAddress: memeAddr,
+        amountIn: parseEther("1000").toString(),
+        walletAddressW: wAcct.address,
+        slippageBps: 300,
+      });
+      if (prepStandalone.signingPayload.kind !== "evm-steps") throw new Error("expected evm-steps");
+      const signedStandalone = await Promise.all(
+        prepStandalone.signingPayload.steps.map((s) =>
+          wAcct.signTransaction({
+            type: "eip1559",
+            chainId: 56,
+            nonce: s.nonce,
+            to: s.to as `0x${string}`,
+            value: BigInt(s.value),
+            data: s.data as `0x${string}`,
+            gas: BigInt(s.gasLimit),
+            maxFeePerGas: BigInt(s.maxFeePerGas),
+            maxPriorityFeePerGas: BigInt(s.maxPriorityFeePerGas),
+          }),
+        ),
+      );
+      await expect(
+        evm.submitSell({
+          quoteId: "fm_standalone_fail_1",
+          chain: "bnb",
+          walletAddressW: wAcct.address,
+          userFarId: "a".repeat(64),
+          signedPayload: { kind: "evm-steps", signedTxsHex: signedStandalone },
+        }),
+      ).rejects.toThrow(/insufficient funds/i);
+      expect(standaloneInsufficientAttempts).toBe(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

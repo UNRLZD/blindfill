@@ -620,10 +620,73 @@ export class EvmExecutor implements ChainExecutor {
     return false;
   }
 
-  private async sendRawTxSafe(rawSigned: string, initialAmbiguous = false): Promise<string> {
+  private uniqueRpcs(): string[] {
+    const out: string[] = [];
+    for (const u of this.rpcs) {
+      if (u && !out.includes(u)) out.push(u);
+    }
+    return out;
+  }
+
+  private async readWalletBalanceAtMinBlock(wallet: string, minBlock: number | null): Promise<bigint> {
+    if (minBlock === null) {
+      return BigInt(await this.rpc<string>("eth_getBalance", [wallet, "latest"]));
+    }
+    const candidates = this.uniqueRpcs();
+    const blockTag = `0x${minBlock.toString(16)}`;
+    const deadlineMs = Date.now() + 4_000;
+    const delays = [0, 350, 650, 1_000];
+
+    // Query explicit blockTag >= minBlock atomically across all RPCs in parallel so a load balancer
+    // cannot split eth_blockNumber and eth_getBalance across two different nodes.
+    for (const delayMs of delays) {
+      if (delayMs > 0) {
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) break;
+        await new Promise((r) => setTimeout(r, Math.min(delayMs, remaining)));
+      }
+      if (Date.now() >= deadlineMs) break;
+      try {
+        return await Promise.any(
+          candidates.map(async (url) => BigInt(await this.rpcSingle<string>(url, "eth_getBalance", [wallet, blockTag]))),
+        );
+      } catch {
+        // All RPCs lagging behind minBlock or transiently failed — retry until deadline
+      }
+    }
+    // Fallback if explicit blockTag unsupported/pruned: read latest across RPCs in parallel
+    try {
+      return await Promise.any(
+        candidates.map(async (url) => BigInt(await this.rpcSingle<string>(url, "eth_getBalance", [wallet, "latest"]))),
+      );
+    } catch {
+      return BigInt(await this.rpc<string>("eth_getBalance", [wallet, "latest"]));
+    }
+  }
+
+  private async confirmSeenTx(
+    txHash: string,
+    onBroadcast?: (txHash: string) => void,
+  ): Promise<{ txHash: string; checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }> }> {
+    onBroadcast?.(txHash);
+    try {
+      const checks = await this.verifyFinality(txHash);
+      return { txHash, checks };
+    } catch (e) {
+      throw new BroadcastError((e as Error).message, txHash);
+    }
+  }
+
+  private async sendRawTxSafe(
+    rawSigned: string,
+    initialAmbiguous = false,
+    preferredRpcs?: readonly string[],
+    treatStaleAsRetryable = false,
+  ): Promise<string> {
     const computedHash = keccak256(rawSigned as `0x${string}`);
-    const candidates = this.rpcs[1] && this.rpcs[1] !== this.rpcs[0] ? [this.rpcs[0], this.rpcs[1]] : [this.rpcs[0]];
+    const candidates = preferredRpcs && preferredRpcs.length > 0 ? [...preferredRpcs] : this.uniqueRpcs();
     let hadAmbiguousSend = initialAmbiguous;
+    let sawStale = false;
     let lastErr: unknown;
 
     for (let idx = 0; idx < candidates.length; idx++) {
@@ -649,6 +712,13 @@ export class EvmExecutor implements ChainExecutor {
             return computedHash;
           }
           if (
+            treatStaleAsRetryable &&
+            /insufficient funds|nonce too low|nonce too high|allowance|execution reverted/i.test(msg)
+          ) {
+            sawStale = true;
+            throw Object.assign(rpcErr, { isStaleRpcReject: true });
+          }
+          if (
             idx === 0 &&
             !hadAmbiguousSend &&
             /insufficient funds|nonce too low|invalid sender|execution reverted|intrinsic gas too low/i.test(msg)
@@ -668,7 +738,10 @@ export class EvmExecutor implements ChainExecutor {
           throw this.sanitizeRpcError(e);
         }
         lastErr = e;
-        if (!String((e as Error)?.message ?? "").startsWith("eth_sendRawTransaction (")) {
+        if (
+          !(e as { isStaleRpcReject?: boolean }).isStaleRpcReject &&
+          !String((e as Error)?.message ?? "").startsWith("eth_sendRawTransaction (")
+        ) {
           hadAmbiguousSend = true;
         }
       }
@@ -683,7 +756,11 @@ export class EvmExecutor implements ChainExecutor {
       }
       throw new BroadcastError(this.sanitizeRpcError(lastErr).message, computedHash);
     }
-    throw this.sanitizeRpcError(lastErr);
+    const sanitized = this.sanitizeRpcError(lastErr);
+    if (sawStale) {
+      throw Object.assign(sanitized, { isStaleRpcReject: true });
+    }
+    throw sanitized;
   }
 
   /**
@@ -792,82 +869,110 @@ export class EvmExecutor implements ChainExecutor {
   private async sendAndConfirmRawTx(
     rawSigned: string,
     onBroadcast?: (txHash: string) => void,
+    opts?: { readonly allowStaleRetry?: boolean; readonly isUserWalletTx?: boolean },
   ): Promise<{ txHash: string; checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }> }> {
     const computedHash = keccak256(rawSigned as `0x${string}`);
-    const primaryUrl = this.rpcs[0];
-    let syncAmbiguous = false;
-    if (this.enableSyncReceipt && (this.chain === "bnb" || this.chain === "base") && !this.syncUnsupportedRpcs.has(primaryUrl)) {
-      try {
-        const r = await fetch(primaryUrl, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransactionSync", params: [rawSigned] }),
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (r.ok) {
-          const j = (await r.json()) as {
-            result?: { transactionHash?: string; status?: string; blockNumber?: string } | string;
-            error?: { code?: number; message?: string };
-          };
-          if (j.result && typeof j.result === "object" && typeof j.result.status === "string") {
-            const txHash = typeof j.result.transactionHash === "string" && j.result.transactionHash.startsWith("0x")
-              ? j.result.transactionHash
-              : computedHash;
-            onBroadcast?.(txHash);
-            return {
-              txHash,
-              checks: [{
-                rpc: redactRpcUrl(primaryUrl),
-                ok: j.result.status === "0x1",
-                blockNumber: j.result.blockNumber ? Number(j.result.blockNumber) : null,
-              }],
+    const candidates = this.uniqueRpcs();
+    const allowStaleRetry = Boolean(opts?.allowStaleRetry);
+    const retryDelaysMs = allowStaleRetry ? [0, 350, 600, 900, 1_200] : [0];
+    const DETERMINISTIC_REJECT_RE = /insufficient funds|nonce too low|invalid sender|execution reverted|intrinsic gas too low/i;
+    const STALE_STATE_RE = /insufficient funds|nonce too low|nonce too high|allowance|execution reverted/i;
+    let lastStaleErr: unknown = null;
+
+    for (let attempt = 0; attempt < retryDelaysMs.length; attempt++) {
+      const delayMs = retryDelaysMs[attempt]!;
+      if (delayMs > 0) {
+        await new Promise((r) => setTimeout(r, delayMs));
+        if (await this.isTxSeenOnChain(computedHash, candidates)) {
+          return this.confirmSeenTx(computedHash, onBroadcast);
+        }
+      }
+
+      const startIdx = attempt % candidates.length;
+      const rotated = [...candidates.slice(startIdx), ...candidates.slice(0, startIdx)];
+      const rpcUrl = rotated[0]!;
+      const canRetryMore = allowStaleRetry && attempt + 1 < retryDelaysMs.length;
+      let syncAmbiguous = false;
+      let syncStaleRejected = false;
+
+      if (this.enableSyncReceipt && (this.chain === "bnb" || this.chain === "base") && !this.syncUnsupportedRpcs.has(rpcUrl)) {
+        try {
+          const r = await fetch(rpcUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransactionSync", params: [rawSigned] }),
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (r.ok) {
+            const j = (await r.json()) as {
+              result?: { transactionHash?: string; status?: string; blockNumber?: string } | string;
+              error?: { code?: number; message?: string };
             };
-          }
-          if (j.error) {
-            const msg = j.error.message ?? JSON.stringify(j.error);
-            if (j.error.code === -32601 || /method not found|not supported|unknown method/i.test(msg)) {
-              this.syncUnsupportedRpcs.add(primaryUrl);
-            } else if (/already known|known transaction/i.test(msg)) {
-              onBroadcast?.(computedHash);
-              const checks = await this.verifyFinality(computedHash);
-              return { txHash: computedHash, checks };
-            } else if (/insufficient funds|nonce too low|invalid sender|execution reverted|intrinsic gas too low/i.test(msg)) {
-              this.resetSolverNonce();
-              throw this.sanitizeRpcError(new Error(`eth_sendRawTransactionSync (${redactRpcUrl(primaryUrl)}): ${msg}`));
-            } else {
-              syncAmbiguous = true;
+            if (j.result && typeof j.result === "object" && typeof j.result.status === "string") {
+              const txHash = typeof j.result.transactionHash === "string" && j.result.transactionHash.startsWith("0x")
+                ? j.result.transactionHash
+                : computedHash;
+              onBroadcast?.(txHash);
+              return {
+                txHash,
+                checks: [{
+                  rpc: redactRpcUrl(rpcUrl),
+                  ok: j.result.status === "0x1",
+                  blockNumber: j.result.blockNumber ? Number(j.result.blockNumber) : null,
+                }],
+              };
             }
+            if (j.error) {
+              const msg = j.error.message ?? JSON.stringify(j.error);
+              if (j.error.code === -32601 || /method not found|not supported|unknown method/i.test(msg)) {
+                this.syncUnsupportedRpcs.add(rpcUrl);
+              } else if (/already known|known transaction/i.test(msg)) {
+                return this.confirmSeenTx(computedHash, onBroadcast);
+              } else if (canRetryMore && STALE_STATE_RE.test(msg)) {
+                lastStaleErr = this.sanitizeRpcError(new Error(`eth_sendRawTransactionSync (${redactRpcUrl(rpcUrl)}): ${msg}`));
+                syncStaleRejected = true;
+              } else if (DETERMINISTIC_REJECT_RE.test(msg)) {
+                if (!opts?.isUserWalletTx) this.resetSolverNonce();
+                throw this.sanitizeRpcError(new Error(`eth_sendRawTransactionSync (${redactRpcUrl(rpcUrl)}): ${msg}`));
+              } else {
+                syncAmbiguous = true;
+              }
+            }
+          } else if (r.status >= 500) {
+            syncAmbiguous = true;
           }
-        } else if (r.status >= 500) {
+        } catch (e) {
+          if (e instanceof BroadcastError || (e as Error)?.message?.startsWith("eth_sendRawTransactionSync (")) {
+            throw e;
+          }
           syncAmbiguous = true;
         }
+
+        if (syncStaleRejected) {
+          continue;
+        }
+
+        if (syncAmbiguous) {
+          // Tx may have entered the mempool despite sync timeout/5xx: check chain before falling back to safe re-send
+          if (await this.isTxSeenOnChain(computedHash, candidates)) {
+            return this.confirmSeenTx(computedHash, onBroadcast);
+          }
+        }
+      }
+
+      try {
+        const txHash = await this.sendRawTxSafe(rawSigned, syncAmbiguous, rotated, canRetryMore);
+        return await this.confirmSeenTx(txHash, onBroadcast);
       } catch (e) {
-        if ((e as Error)?.message?.startsWith("eth_sendRawTransactionSync (")) {
-          throw e;
+        if (canRetryMore && (e as { isStaleRpcReject?: boolean })?.isStaleRpcReject) {
+          lastStaleErr = e;
+          continue;
         }
-        syncAmbiguous = true;
-      }
-
-      if (syncAmbiguous) {
-        // Tx may have entered the mempool despite sync timeout/5xx: check chain before falling back to safe re-send
-        const candidates = this.rpcs[1] && this.rpcs[1] !== this.rpcs[0] ? [this.rpcs[0], this.rpcs[1]] : [this.rpcs[0]];
-        if (await this.isTxSeenOnChain(computedHash, candidates)) {
-          onBroadcast?.(computedHash);
-          const checks = await this.verifyFinality(computedHash);
-          return { txHash: computedHash, checks };
-        }
+        throw e;
       }
     }
 
-    const txHash = await this.sendRawTxSafe(rawSigned, syncAmbiguous);
-    onBroadcast?.(txHash);
-    let checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }>;
-    try {
-      checks = await this.verifyFinality(txHash);
-    } catch (e) {
-      throw new BroadcastError((e as Error).message, txHash);
-    }
-    return { txHash, checks };
+    throw this.sanitizeRpcError(lastStaleErr ?? new Error("EVM transaction broadcast failed after stale-RPC retries"));
   }
 
   /**
@@ -1578,11 +1683,12 @@ export class EvmExecutor implements ChainExecutor {
     let sweptCurveWei = 0n;
     let firstBroadcastHash = "";
 
+    let minRequiredBlock: number | null = topUpBlk;
     let checks: Array<{ rpc: string; ok: boolean; blockNumber: number | null }> = [];
     for (let i = 0; i < req.signedPayload.signedTxsHex.length; i++) {
       const exp = pending.expectedSteps[i]!;
       if (pending.optionalFromIndex !== undefined && i >= pending.optionalFromIndex) {
-        const wCurBal = BigInt(await this.rpc<string>("eth_getBalance", [pending.walletW, "latest"]));
+        const wCurBal = await this.readWalletBalanceAtMinBlock(pending.walletW, minRequiredBlock);
         const needWei = exp.value + exp.gasLimit * exp.maxFeePerGas;
         if (wCurBal < needWei) {
           continue;
@@ -1590,16 +1696,24 @@ export class EvmExecutor implements ChainExecutor {
       }
       const rawHex = req.signedPayload.signedTxsHex[i]!;
       try {
-        const res = await this.sendAndConfirmRawTx(rawHex, (h) => {
-          if (!firstBroadcastHash) {
-            firstBroadcastHash = h;
-            onBroadcast?.(h);
-          }
-        });
+        const res = await this.sendAndConfirmRawTx(
+          rawHex,
+          (h) => {
+            if (!firstBroadcastHash) {
+              firstBroadcastHash = h;
+              onBroadcast?.(h);
+            }
+          },
+          { allowStaleRetry: i > 0 || topUpBlk !== null, isUserWalletTx: true },
+        );
         hashes.push(res.txHash);
         checks = res.checks;
         if (!checks.every((c) => c.ok)) {
           throw new BroadcastError(`${this.chain} sell step ${res.txHash} failed on-chain finality check`, res.txHash);
+        }
+        const stepBlk = checks.find((c) => c.blockNumber !== null)?.blockNumber;
+        if (stepBlk !== undefined && stepBlk !== null) {
+          minRequiredBlock = minRequiredBlock === null ? stepBlk : Math.max(minRequiredBlock, stepBlk);
         }
       } catch (e) {
         if (e instanceof BroadcastError) throw e;
