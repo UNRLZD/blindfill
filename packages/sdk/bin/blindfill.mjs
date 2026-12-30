@@ -2126,7 +2126,7 @@ async function main() {
         log(`[5/5] Dry run complete in ${elapsedMs}ms (zero funds spent).`);
       }
       process.exitCode = 0;
-      return;
+      return { nymStarted };
     }
 
     if (!activeFar || !activeRootBytes) {
@@ -2370,7 +2370,16 @@ function isDirectRun() {
 if (isDirectRun()) {
   const result = await main();
   if (result?.nymStarted) {
-    // @nymproject/mix-tunnel keeps up to ~3h wasmtimer handles alive in Node 22
+    // @nymproject/mix-tunnel keeps up to ~3h wasmtimer handles alive in Node 22.
+    // Flush stdout/stderr before forcing clean exit so piped JSON is never truncated.
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, 500);
+      t.unref?.();
+      process.stdout.write("", () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
     process.exit(process.exitCode ?? 0);
   }
 }

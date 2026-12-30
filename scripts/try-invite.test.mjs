@@ -2259,4 +2259,74 @@ describe("scripts/try-invite.mjs CLI", () => {
     assert.equal(parsed.ok, false);
     assert.match(parsed.error, /npx -y -p @nymproject\/mix-fetch@3\.1\.2 -p @unrlzd\/blindfill@latest/);
   });
+
+  it("(y) --nym --dry --json returns { nymStarted: true } and exits cleanly despite dangling Nym WASM timers", async () => {
+    mock.reset();
+    const mockNymPath = join(tmpRoot, "mock-nym-timer.mjs");
+    writeFileSync(
+      mockNymPath,
+      [
+        `const MOCK_HTTP = ${JSON.stringify(mock.httpUrl)};`,
+        "let danglingTimer = null;",
+        "export async function setupMixTunnel() {",
+        "  // Simulate @nymproject/mix-tunnel leaving a ref'd timer handle alive after disconnect",
+        "  danglingTimer = setInterval(() => {}, 60_000);",
+        "}",
+        "export async function getTunnelState() { return { state: 'ready' }; }",
+        "export async function disconnectMixTunnel() { /* intentionally leaves danglingTimer ref'd */ }",
+        "export async function mixFetch(url, init) {",
+        "  const u = new URL(String(url));",
+        "  if (u.hostname === 'api.ipify.org') {",
+        "    return new Response(JSON.stringify({ ip: '198.51.100.42' }), { status: 200, headers: { 'content-type': 'application/json' } });",
+        "  }",
+        "  if (u.pathname === '/api/catalog') {",
+        "    return globalThis.fetch(`${MOCK_HTTP}/v1/tokens`, { method: 'GET' });",
+        "  }",
+        "  const target = `${MOCK_HTTP}${u.pathname}${u.search}`;",
+        "  return globalThis.fetch(target, { method: init?.method ?? 'GET', headers: init?.headers, body: init?.body });",
+        "}",
+      ].join("\n"),
+    );
+    const hookPath = join(tmpRoot, "hook-nym-timer.mjs");
+    writeFileSync(
+      hookPath,
+      [
+        'import { registerHooks } from "node:module";',
+        `const TARGET = ${JSON.stringify(pathToFileURL(mockNymPath).href)};`,
+        "registerHooks({",
+        "  resolve(specifier, context, nextResolve) {",
+        '    if (specifier === "@nymproject/mix-fetch") return { url: TARGET, shortCircuit: true };',
+        "    return nextResolve(specifier, context);",
+        "  },",
+        "});",
+      ].join("\n"),
+    );
+
+    const t0 = Date.now();
+    const res = await runCli(
+      [
+        "--code",
+        INVITE_CODE,
+        "--chain",
+        "bnb",
+        "--nym",
+        "--dry",
+        "--json",
+        "--allow-non-tee",
+        "--solver",
+        "https://solver.unrealized.trade",
+        "--key-dir",
+        join(tmpRoot, "nym-dry-exit"),
+      ],
+      { NODE_OPTIONS: `--import=${hookPath}` },
+    );
+    const elapsedMs = Date.now() - t0;
+    assert.equal(res.code, 0, `expected exit 0, stderr=${res.stderr}`);
+    assert.ok(elapsedMs < 15_000, `expected prompt exit, took ${elapsedMs}ms`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.dryRun, true);
+    assert.equal(parsed.nym?.enabled, true);
+    assert.equal(parsed.nym?.exitIp, "198.51.100.42");
+  });
 });
